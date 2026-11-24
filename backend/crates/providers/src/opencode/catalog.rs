@@ -631,6 +631,88 @@ impl ModelCatalogCache {
             }
         }
 
+        // Include OpenAI models if openai provider is enabled
+        let openai_enabled = store
+            .provider_configs()
+            .get_or_default("openai")
+            .await
+            .map(|c| c.enabled)
+            .unwrap_or(true);
+
+        if openai_enabled {
+            for m in curated_models_for_provider(ProviderKind::OpenAi) {
+                if seen.insert(m.id.to_string()) {
+                    let (supported_levels, default_level) = model_level_capabilities(
+                        ProviderKind::OpenAi,
+                        m.id,
+                        None,
+                        None,
+                    );
+                    let (attachment, reasoning, modalities, tool_call) =
+                        infer_model_capabilities(m.id, None, None, None, None);
+                    let (limit, context_length, max_output_tokens) =
+                        infer_model_limits(m.id, None);
+                    out.push(OpenAiModelEntry {
+                        id: m.id.to_string(),
+                        object: "model",
+                        created: created_sec,
+                        owned_by: "openai".to_string(),
+                        display_name: m.name.to_string(),
+                        supported_levels,
+                        default_level,
+                        attachment,
+                        reasoning,
+                        modalities,
+                        tool_call,
+                        limit,
+                        context_length,
+                        max_output_tokens,
+                    });
+                }
+            }
+        }
+
+        // Include OpenAI Codex models if codex provider is enabled
+        let codex_enabled = store
+            .provider_configs()
+            .get_or_default("codex")
+            .await
+            .map(|c| c.enabled)
+            .unwrap_or(true);
+
+        if codex_enabled {
+            for m in curated_models_for_provider(ProviderKind::Codex) {
+                if seen.insert(m.id.to_string()) {
+                    let (supported_levels, default_level) = model_level_capabilities(
+                        ProviderKind::Codex,
+                        m.id,
+                        None,
+                        None,
+                    );
+                    let (attachment, reasoning, modalities, tool_call) =
+                        infer_model_capabilities(m.id, None, None, None, None);
+                    let (limit, context_length, max_output_tokens) =
+                        infer_model_limits(m.id, None);
+                    out.push(OpenAiModelEntry {
+                        id: m.id.to_string(),
+                        object: "model",
+                        created: created_sec,
+                        owned_by: "codex".to_string(),
+                        display_name: m.name.to_string(),
+                        supported_levels,
+                        default_level,
+                        attachment,
+                        reasoning,
+                        modalities,
+                        tool_call,
+                        limit,
+                        context_length,
+                        max_output_tokens,
+                    });
+                }
+            }
+        }
+
         // Include configured Custom Providers (OpenAI/Anthropic compatible)
         if let Ok(custom_list) = store.custom_providers().list_enabled().await {
             for cp in custom_list {

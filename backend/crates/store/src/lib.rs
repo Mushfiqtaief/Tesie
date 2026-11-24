@@ -23,6 +23,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, SqlitePool};
 use tesie_core::{Result, TesRouteError};
 
+pub use connections::{CreateConnectionInput, UpdateConnectionInput};
+
 use backup::BackupRepo;
 use bridge::BridgeRepo;
 use cache::ResponseCacheRepo;
@@ -472,6 +474,28 @@ impl Store {
                 provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
                 max_requests_per_window, max_tokens_per_window, session_ttl_ms, probe_interval_sec, routing_strategy, updated_at
              ) VALUES ('ovh', 1, 'all', '[]', 60000, 2, NULL, 14400000, 60, 'round-robin', ?)",
+        )
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO provider_configs (
+                provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
+                max_requests_per_window, max_tokens_per_window, session_ttl_ms, probe_interval_sec, routing_strategy, updated_at
+             ) VALUES ('openai', 1, 'all', '[]', 60000, NULL, NULL, 14400000, 30, 'round-robin', ?)",
+        )
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO provider_configs (
+                provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
+                max_requests_per_window, max_tokens_per_window, session_ttl_ms, probe_interval_sec, routing_strategy, updated_at
+             ) VALUES ('codex', 1, 'all', '[]', 60000, NULL, NULL, 14400000, 30, 'round-robin', ?)",
         )
         .bind(now)
         .execute(&self.pool)

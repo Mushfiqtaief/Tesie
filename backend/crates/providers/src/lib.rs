@@ -1,5 +1,7 @@
 pub mod antigravity;
+pub mod codex;
 pub mod custom;
+pub mod openai;
 pub mod opencode;
 pub mod ovh;
 pub mod translator;
@@ -9,9 +11,11 @@ pub use antigravity::{
     partition::{AccountProxyPartition, AssignedProxyBrief},
     AntigravityAccountView, AntigravityEngine,
 };
+pub use codex::{CodexAccountView, CodexEngine};
 pub use custom::{
     discover_favicon_data_uri, fetch_custom_provider_models, CustomProviderEngine,
 };
+pub use openai::OpenAiEngine;
 pub use opencode::catalog::ModelCatalogCache;
 pub use opencode::executor::{
     ActiveRequestInfo, OpenCodeConfig, OpenCodeEngine, ProviderRequest, ProviderStreamResponse,

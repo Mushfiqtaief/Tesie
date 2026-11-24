@@ -30,6 +30,10 @@ pub enum ProviderKind {
     Antigravity,
     #[serde(rename = "ovh")]
     Ovh,
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[serde(rename = "codex")]
+    Codex,
 }
 
 impl ProviderKind {
@@ -38,6 +42,8 @@ impl ProviderKind {
             ProviderKind::OpenCodeFree => "opencode",
             ProviderKind::Antigravity => "antigravity",
             ProviderKind::Ovh => "ovh",
+            ProviderKind::OpenAi => "openai",
+            ProviderKind::Codex => "codex",
         }
     }
 
@@ -46,6 +52,8 @@ impl ProviderKind {
             "oc" | "opencode" => Some(ProviderKind::OpenCodeFree),
             "ag" | "antigravity" => Some(ProviderKind::Antigravity),
             "ovh" => Some(ProviderKind::Ovh),
+            "openai" | "oa" => Some(ProviderKind::OpenAi),
+            "codex" | "cx" | "chatgpt" => Some(ProviderKind::Codex),
             _ => None,
         }
     }
@@ -291,7 +299,11 @@ pub struct ProviderConfig {
 }
 
 pub fn default_routing_strategy_for(provider_id: &str) -> &'static str {
-    if provider_id.eq_ignore_ascii_case("opencode") || provider_id.eq_ignore_ascii_case("ovh") {
+    if provider_id.eq_ignore_ascii_case("opencode")
+        || provider_id.eq_ignore_ascii_case("ovh")
+        || provider_id.eq_ignore_ascii_case("openai")
+        || provider_id.eq_ignore_ascii_case("codex")
+    {
         "round-robin"
     } else {
         "fallback"

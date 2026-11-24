@@ -1041,6 +1041,26 @@ export function App() {
     }
   }
 
+  async function handleCompleteCodexOAuth(payload: {
+    callback_url: string;
+    redirect_uri?: string;
+    code_verifier?: string;
+  }) {
+    await api.completeCodexOAuth(payload);
+    notify("Connected OpenAI Codex account");
+    await loadAll({ silent: true });
+  }
+
+  async function handleImportCodexAccount(payload: {
+    label?: string;
+    email_hint?: string;
+    refresh_token: string;
+  }) {
+    await api.importCodexAccount(payload);
+    notify("Imported OpenAI Codex account");
+    await loadAll({ silent: true });
+  }
+
   async function handleUpdateAccountConnection(
     id: string,
     payload: { name?: string; enabled?: boolean; reset_cooldown?: boolean },
@@ -1603,6 +1623,10 @@ export function App() {
                 onImportAntigravityAccount={handleImportAntigravityAccount}
                 onRefreshAntigravityQuotas={handleRefreshAntigravityQuotas}
                 onRefreshSingleAntigravityQuota={handleRefreshSingleAntigravityQuota}
+                onStartCodexOAuth={api.startCodexOAuth}
+                onPollCodexOAuth={api.pollCodexOAuth}
+                onCompleteCodexOAuth={handleCompleteCodexOAuth}
+                onImportCodexAccount={handleImportCodexAccount}
                 onUpdateAccountConnection={handleUpdateAccountConnection}
                 onDeleteAccountConnection={handleDeleteAccountConnection}
                 onCreateCustomProvider={handleCreateCustomProvider}

@@ -263,6 +263,20 @@ export interface AntigravityAccountView {
   model_cooldowns?: AntigravityModelFailureState[];
 }
 
+export interface CodexAccountView {
+  id: string;
+  name: string;
+  email: string | null;
+  enabled: boolean;
+  status: "ready" | "cooling" | "disabled" | string;
+  plan_type: string | null;
+  chatgpt_account_id: string | null;
+  cooldown_until: number | null;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface StartedOAuthFlow {
   state: string;
   auth_url: string;
@@ -599,13 +613,32 @@ export interface UpdateCustomProviderPayload {
   enabled?: boolean;
 }
 
+export interface ProviderConnectionRecord {
+  id: string;
+  provider_id: string;
+  name: string;
+  email?: string | null;
+  api_key_preview?: string | null;
+  has_api_key?: boolean;
+  auth_data_json?: string | null;
+  quota_json?: string | null;
+  proxy_node_id?: string | null;
+  sticky_proxy_id?: string | null;
+  enabled: boolean;
+  cooldown_until?: number | null;
+  backoff_level?: number;
+  last_error?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface ProviderCatalogItem {
   id: string;
   name: string;
   prefix: string;
-  category: "free" | "oauth" | "custom" | string;
+  category: "free" | "oauth" | "custom" | "apikey" | string;
   is_custom?: boolean;
-  auth_type: "none" | "oauth" | "api_key" | string;
+  auth_type: "none" | "oauth" | "api_key" | "apikey" | string;
   protocol?: string;
   api_type?: string;
   base_url?: string;
@@ -616,7 +649,7 @@ export interface ProviderCatalogItem {
   config: ProviderConfig;
   selection_strategy: RoutingStrategy | string;
   routing_strategy?: RoutingStrategy | string;
-  quota_tracking: "per_ip" | "per_account" | "api_key" | string;
+  quota_tracking: "per_ip" | "per_account" | "api_key" | "per_key" | string;
   quota_refresh_interval_sec: number;
   proxy_test_interval_sec: number;
   health_source: "tesie-core" | string;
@@ -625,7 +658,8 @@ export interface ProviderCatalogItem {
   active_units: number;
   cooling_units: number;
   total_units: number;
-  accounts?: AntigravityAccountView[];
+  accounts?: any[];
+  connections?: ProviderConnectionRecord[];
   custom_provider?: CustomProvider;
   refreshed_at: number;
   models: string[];

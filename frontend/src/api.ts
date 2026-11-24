@@ -12,6 +12,7 @@ import type {
   BridgeStats,
   ClaudeCliStatus,
   CliToolsStatusMap,
+  CodexAccountView,
   CodexCliStatus,
   ComboRecord,
   CreateApiKeyPayload,
@@ -453,9 +454,71 @@ export const api = {
     });
   },
 
+  getCodexAccounts: async (): Promise<CodexAccountView[]> => {
+    const res = await requestJson<{ accounts: CodexAccountView[] }>(
+      "/api/admin/codex/accounts",
+    );
+    return res.accounts || [];
+  },
+
+  startCodexOAuth: async (): Promise<StartedOAuthFlow> => {
+    return requestJson<StartedOAuthFlow>("/api/admin/codex/oauth/start", {
+      method: "POST",
+    });
+  },
+
+  pollCodexOAuth: async (state: string): Promise<OAuthSessionPollStatus> => {
+    return requestJson<OAuthSessionPollStatus>(
+      `/api/admin/codex/oauth/poll/${encodeURIComponent(state)}`,
+    );
+  },
+
+  completeCodexOAuth: async (payload: {
+    callback_url: string;
+    redirect_uri?: string;
+    code_verifier?: string;
+  }): Promise<{ connection: import("./types").ProviderConnectionRecord; accounts: CodexAccountView[] }> => {
+    return requestJson("/api/admin/codex/oauth/complete", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  importCodexAccount: async (payload: {
+    label?: string;
+    email_hint?: string;
+    refresh_token: string;
+  }): Promise<{ connection: import("./types").ProviderConnectionRecord; accounts: CodexAccountView[] }> => {
+    return requestJson("/api/admin/codex/accounts/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  createConnection: async (payload: {
+    provider_id: string;
+    name: string;
+    api_key?: string;
+    auth_data_json?: string;
+    proxy_node_id?: string;
+    enabled?: boolean;
+  }): Promise<{ connection: import("./types").ProviderConnectionRecord }> => {
+    return requestJson("/api/admin/connections", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
   updateConnection: async (
     id: string,
-    payload: { name?: string; enabled?: boolean; reset_cooldown?: boolean },
+    payload: {
+      name?: string;
+      api_key?: string;
+      auth_data_json?: string;
+      enabled?: boolean;
+      proxy_node_id?: string | null;
+      reset_cooldown?: boolean;
+    },
   ): Promise<void> => {
     await requestJson(`/api/admin/connections/${encodeURIComponent(id)}`, {
       method: "PATCH",

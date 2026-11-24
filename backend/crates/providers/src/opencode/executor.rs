@@ -22,7 +22,9 @@ use tesie_store::{now_ms, Store};
 use tracing::{debug, info, warn};
 
 use crate::antigravity::AntigravityEngine;
+use crate::codex::CodexEngine;
 use crate::custom::CustomProviderEngine;
+use crate::openai::OpenAiEngine;
 use crate::ovh::OvhEngine;
 
 use crate::opencode::fingerprint::{
@@ -208,6 +210,8 @@ pub struct OpenCodeEngine {
     antigravity: Arc<AntigravityEngine>,
     custom: Arc<CustomProviderEngine>,
     ovh: Arc<OvhEngine>,
+    openai: Arc<OpenAiEngine>,
+    codex: Arc<CodexEngine>,
     config: OpenCodeConfig,
     conv_sessions: Mutex<HashMap<String, (String, i64)>>,
     active_requests: Arc<Mutex<HashMap<String, ActiveRequestInfo>>>,
@@ -231,6 +235,8 @@ impl OpenCodeEngine {
         let antigravity = Arc::new(AntigravityEngine::new(store.clone(), mihomo.clone()));
         let custom = Arc::new(CustomProviderEngine::new(store.clone(), mihomo.clone()));
         let ovh = Arc::new(OvhEngine::new(store.clone(), mihomo.clone()));
+        let openai = Arc::new(OpenAiEngine::new(store.clone(), mihomo.clone()));
+        let codex = Arc::new(CodexEngine::new(store.clone(), mihomo.clone()));
         Self {
             store,
             mihomo,
@@ -238,6 +244,8 @@ impl OpenCodeEngine {
             antigravity,
             custom,
             ovh,
+            openai,
+            codex,
             config,
             conv_sessions: Mutex::new(HashMap::new()),
             active_requests: Arc::new(Mutex::new(HashMap::new())),
@@ -293,6 +301,14 @@ impl OpenCodeEngine {
 
     pub fn ovh(&self) -> &Arc<OvhEngine> {
         &self.ovh
+    }
+
+    pub fn openai(&self) -> &Arc<OpenAiEngine> {
+        &self.openai
+    }
+
+    pub fn codex(&self) -> &Arc<CodexEngine> {
+        &self.codex
     }
 
     pub fn config(&self) -> &OpenCodeConfig {
@@ -930,6 +946,8 @@ impl OpenCodeEngine {
         out.extend(self.antigravity.active_requests_snapshot());
         out.extend(self.custom.active_requests_snapshot());
         out.extend(self.ovh.active_requests_snapshot());
+        out.extend(self.openai.active_requests_snapshot());
+        out.extend(self.codex.active_requests_snapshot());
         out
     }
 
@@ -945,6 +963,8 @@ impl OpenCodeEngine {
         let (ag_last_ts, ag_err_ts) = self.antigravity.recent_signals();
         let (cu_last, cu_err) = self.custom.recent_signals();
         let (ovh_last, ovh_err) = self.ovh.recent_signals();
+        let (oa_last, oa_err) = self.openai.recent_signals();
+        let (cx_last, cx_err) = self.codex.recent_signals();
 
         let pick_latest = |items: Vec<(String, i64)>| -> Option<String> {
             items.into_iter().max_by_key(|(_, ts)| *ts).map(|(p, _)| p)
@@ -963,6 +983,12 @@ impl OpenCodeEngine {
         if let Some(x) = ovh_last {
             last_candidates.push(x);
         }
+        if let Some(x) = oa_last {
+            last_candidates.push(x);
+        }
+        if let Some(x) = cx_last {
+            last_candidates.push(x);
+        }
 
         let mut err_candidates = Vec::new();
         if let Some(x) = oc_err {
@@ -975,6 +1001,12 @@ impl OpenCodeEngine {
             err_candidates.push(x);
         }
         if let Some(x) = ovh_err {
+            err_candidates.push(x);
+        }
+        if let Some(x) = oa_err {
+            err_candidates.push(x);
+        }
+        if let Some(x) = cx_err {
             err_candidates.push(x);
         }
 
@@ -999,6 +1031,12 @@ impl OpenCodeEngine {
         }
         if provider == ProviderKind::Ovh {
             return self.ovh.execute_chat(req, parsed).await;
+        }
+        if provider == ProviderKind::OpenAi {
+            return self.openai.execute_chat(req, parsed).await;
+        }
+        if provider == ProviderKind::Codex {
+            return self.codex.execute_chat(req, parsed).await;
         }
         let provider_cfg = self
             .store

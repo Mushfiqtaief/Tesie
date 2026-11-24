@@ -1,16 +1,17 @@
 import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useLiveClock } from "../hooks/useLiveClock";
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Bot,
   Brain,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
-  AlertCircle,
   Copy,
   ExternalLink,
   Gauge,
@@ -20,11 +21,13 @@ import {
   Link2,
   Loader2,
   Lock,
+  Mail,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  RotateCw,
   Save,
   Search,
   Sparkles,
@@ -64,6 +67,7 @@ import {
 } from "../components/UiPrimitives";
 import type {
   AntigravityAccountView,
+  CodexAccountView,
   CreateCustomProviderPayload,
   IpQuotaWithProxies,
   OAuthSessionPollStatus,
@@ -195,6 +199,10 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   onDeleteCustomProvider,
   onRefreshCustomFavicon,
   onFetchCustomModels,
+  onStartCodexOAuth,
+  onPollCodexOAuth,
+  onCompleteCodexOAuth,
+  onImportCodexAccount,
 }: {
   providers: ProviderCatalogItem[];
   proxies: ProxyBrief[];
@@ -232,6 +240,18 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   }) => Promise<void>;
   onRefreshAntigravityQuotas: () => Promise<void>;
   onRefreshSingleAntigravityQuota: (id: string) => Promise<void>;
+  onStartCodexOAuth?: () => Promise<StartedOAuthFlow>;
+  onPollCodexOAuth?: (state: string) => Promise<OAuthSessionPollStatus>;
+  onCompleteCodexOAuth?: (payload: {
+    callback_url: string;
+    redirect_uri?: string;
+    code_verifier?: string;
+  }) => Promise<void>;
+  onImportCodexAccount?: (payload: {
+    label?: string;
+    email_hint?: string;
+    refresh_token: string;
+  }) => Promise<void>;
   onUpdateAccountConnection: (
     id: string,
     payload: { name?: string; enabled?: boolean; reset_cooldown?: boolean },
@@ -344,6 +364,156 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   const [fetchingSubpageModels, setFetchingSubpageModels] = useState(false);
   const [refreshingSubpageIcon, setRefreshingSubpageIcon] = useState(false);
 
+  // OpenAI API Key Modal state
+  const [openAiKeyModalOpen, setOpenAiKeyModalOpen] = useState(false);
+  const [openAiKeyName, setOpenAiKeyName] = useState("");
+  const [openAiKeyValue, setOpenAiKeyValue] = useState("");
+  const [openAiBaseUrl, setOpenAiBaseUrl] = useState("");
+  const [openAiOrg, setOpenAiOrg] = useState("");
+  const [openAiProject, setOpenAiProject] = useState("");
+  const [savingOpenAiKey, setSavingOpenAiKey] = useState(false);
+  const [openAiKeyError, setOpenAiKeyError] = useState<string | null>(null);
+
+  async function handleAddOpenAiKeySubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!openAiKeyValue.trim()) return;
+    setSavingOpenAiKey(true);
+    setOpenAiKeyError(null);
+    try {
+      const authData: Record<string, string> = {};
+      if (openAiBaseUrl.trim()) authData.base_url = openAiBaseUrl.trim();
+      if (openAiOrg.trim()) authData.organization = openAiOrg.trim();
+      if (openAiProject.trim()) authData.project = openAiProject.trim();
+
+      await api.createConnection({
+        provider_id: "openai",
+        name: openAiKeyName.trim() || "OpenAI Key",
+        api_key: openAiKeyValue.trim(),
+        auth_data_json: Object.keys(authData).length > 0 ? JSON.stringify(authData) : undefined,
+      });
+
+      setOpenAiKeyName("");
+      setOpenAiKeyValue("");
+      setOpenAiBaseUrl("");
+      setOpenAiOrg("");
+      setOpenAiProject("");
+      setOpenAiKeyModalOpen(false);
+      await onRefreshQuotas();
+    } catch (err) {
+      setOpenAiKeyError(err instanceof Error ? err.message : "Failed to add OpenAI key");
+    } finally {
+      setSavingOpenAiKey(false);
+    }
+  }
+
+  // OpenAI Codex Modal state & OAuth polling
+  const [codexConnectOpen, setCodexConnectOpen] = useState(false);
+  const [codexConnectTab, setCodexConnectTab] = useState<ConnectTab>("browser");
+  const [codexOauthSession, setCodexOauthSession] = useState<StartedOAuthFlow | null>(null);
+  const [codexOauthPolling, setCodexOauthPolling] = useState(false);
+  const [codexOauthError, setCodexOauthError] = useState<string | null>(null);
+  const [codexCallbackInput, setCodexCallbackInput] = useState("");
+  const [codexCompletingCallback, setCodexCompletingCallback] = useState(false);
+  const [codexImportLabel, setCodexImportLabel] = useState("");
+  const [codexImportEmailHint, setCodexImportEmailHint] = useState("");
+  const [codexImportRefreshToken, setCodexImportRefreshToken] = useState("");
+  const [codexImportingToken, setCodexImportingToken] = useState(false);
+  const codexPollTimerRef = useRef<number | null>(null);
+  const codexPopupRef = useRef<Window | null>(null);
+
+  function openCodexConnectModal() {
+    setCodexOauthError(null);
+    setCodexOauthSession(null);
+    setCodexOauthPolling(false);
+    setCodexConnectOpen(true);
+  }
+
+  async function handleStartCodexBrowserOAuth() {
+    setCodexOauthError(null);
+    const popup = window.open("about:blank", "_blank");
+    codexPopupRef.current = popup;
+    try {
+      const flow = onStartCodexOAuth
+        ? await onStartCodexOAuth()
+        : await api.startCodexOAuth();
+      setCodexOauthSession(flow);
+      setCodexOauthPolling(true);
+      if (popup && !popup.closed) {
+        popup.location.href = flow.auth_url;
+      } else {
+        codexPopupRef.current = window.open(flow.auth_url, "_blank");
+      }
+    } catch (err) {
+      try {
+        popup?.close();
+      } catch {
+        // ignore
+      }
+      codexPopupRef.current = null;
+      setCodexOauthError(err instanceof Error ? err.message : "Failed to start OpenAI Codex OAuth");
+    }
+  }
+
+  async function handleCompleteCodexManualCallback(e: React.FormEvent) {
+    e.preventDefault();
+    if (!codexCallbackInput.trim()) return;
+    setCodexCompletingCallback(true);
+    setCodexOauthError(null);
+    try {
+      if (onCompleteCodexOAuth) {
+        await onCompleteCodexOAuth({
+          callback_url: codexCallbackInput.trim(),
+          redirect_uri: codexOauthSession?.redirect_uri,
+        });
+      } else {
+        await api.completeCodexOAuth({
+          callback_url: codexCallbackInput.trim(),
+          redirect_uri: codexOauthSession?.redirect_uri,
+        });
+      }
+      setCodexCallbackInput("");
+      setCodexOauthPolling(false);
+      setCodexOauthSession(null);
+      setCodexConnectOpen(false);
+      await onRefreshQuotas();
+    } catch (err) {
+      setCodexOauthError(err instanceof Error ? err.message : "OAuth code exchange failed");
+    } finally {
+      setCodexCompletingCallback(false);
+    }
+  }
+
+  async function handleImportCodexTokenSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!codexImportRefreshToken.trim()) return;
+    setCodexImportingToken(true);
+    setCodexOauthError(null);
+    try {
+      if (onImportCodexAccount) {
+        await onImportCodexAccount({
+          label: codexImportLabel.trim() || undefined,
+          email_hint: codexImportEmailHint.trim() || undefined,
+          refresh_token: codexImportRefreshToken.trim(),
+        });
+      } else {
+        await api.importCodexAccount({
+          label: codexImportLabel.trim() || undefined,
+          email_hint: codexImportEmailHint.trim() || undefined,
+          refresh_token: codexImportRefreshToken.trim(),
+        });
+      }
+      setCodexImportLabel("");
+      setCodexImportEmailHint("");
+      setCodexImportRefreshToken("");
+      setCodexConnectOpen(false);
+      await onRefreshQuotas();
+    } catch (err) {
+      setCodexOauthError(err instanceof Error ? err.message : "Refresh token import failed");
+    } finally {
+      setCodexImportingToken(false);
+    }
+  }
+
   const pollTimerRef = useRef<number | null>(null);
   const pollCallbackRef = useRef(onPollAntigravityOAuth);
   pollCallbackRef.current = onPollAntigravityOAuth;
@@ -429,10 +599,10 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
     );
   }, [activeProvider]);
 
-  const accounts = useMemo(() => {
+  const accounts: AntigravityAccountView[] = useMemo(() => {
     if (antigravityAccounts.length > 0) return antigravityAccounts;
     const agProv = providers.find((p) => p.id === "antigravity");
-    return agProv?.accounts ?? [];
+    return (agProv?.accounts as AntigravityAccountView[]) ?? [];
   }, [antigravityAccounts, providers]);
 
   const accountsSig = useMemo(
@@ -504,6 +674,70 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
       pollTimerRef.current = null;
     };
   }, [connectOpen, oauthSession, oauthPolling]);
+
+  // Poll pending Codex browser OAuth flow
+  useEffect(() => {
+    if (!codexConnectOpen || !codexOauthSession || !codexOauthPolling) {
+      if (codexPollTimerRef.current) {
+        window.clearInterval(codexPollTimerRef.current);
+        codexPollTimerRef.current = null;
+      }
+      return;
+    }
+
+    const stateId = codexOauthSession.state;
+    let cancelled = false;
+
+    const tick = async () => {
+      try {
+        const st = onPollCodexOAuth
+          ? await onPollCodexOAuth(stateId)
+          : await api.pollCodexOAuth(stateId);
+        if (cancelled) return;
+        if (st.status === "completed") {
+          try {
+            codexPopupRef.current?.close();
+          } catch {
+            // ignore
+          }
+          codexPopupRef.current = null;
+          setCodexOauthPolling(false);
+          setCodexOauthSession(null);
+          setCodexConnectOpen(false);
+          await onRefreshQuotas();
+        } else if (st.status === "error") {
+          setCodexOauthPolling(false);
+          setCodexOauthError(st.error || "Codex OAuth authorization failed");
+        }
+      } catch {
+        // ignore transient poll glitch
+      }
+    };
+
+    void tick();
+    const id = window.setInterval(() => {
+      void tick();
+    }, 1000);
+    codexPollTimerRef.current = id;
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+      codexPollTimerRef.current = null;
+    };
+  }, [codexConnectOpen, codexOauthSession, codexOauthPolling]);
+
+  const codexAccounts: CodexAccountView[] = useMemo(() => {
+    if (activeProvider?.id === "codex" && Array.isArray(activeProvider.accounts)) {
+      return activeProvider.accounts as CodexAccountView[];
+    }
+    const codexProv = providers.find((p) => p.id === "codex");
+    return (codexProv?.accounts as CodexAccountView[]) ?? [];
+  }, [activeProvider, providers]);
+
+  const readyCodexAccounts = useMemo(() => {
+    return codexAccounts.filter((a) => a.enabled && a.status === "ready").length;
+  }, [codexAccounts]);
 
   const externalPoolProxies = useMemo(
     () => proxies.filter((p) => !p.is_direct),
@@ -1020,6 +1254,317 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
     </Modal>
   );
 
+  const openAiKeyModal = (
+    <Modal
+      open={openAiKeyModalOpen}
+      title="Add OpenAI API Key"
+      maxWidth="max-w-lg"
+      onClose={() => setOpenAiKeyModalOpen(false)}
+    >
+      <form onSubmit={handleAddOpenAiKeySubmit} className="space-y-4">
+        {openAiKeyError && (
+          <div className="rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,transparent)] bg-[var(--danger-soft)] px-3.5 py-2.5 text-xs text-[var(--danger)]">
+            {openAiKeyError}
+          </div>
+        )}
+
+        <div>
+          <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+            Key Label / Name (optional)
+          </label>
+          <input
+            type="text"
+            placeholder="e.g. Work Account, Primary Tier 5, Backup Relay"
+            value={openAiKeyName}
+            onChange={(e) => setOpenAiKeyName(e.target.value)}
+            className={INPUT_CLASS}
+          />
+        </div>
+
+        <div>
+          <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+            OpenAI API Key <span className="text-[var(--danger)]">*</span>
+          </label>
+          <input
+            type="password"
+            required
+            placeholder="sk-proj-..."
+            value={openAiKeyValue}
+            onChange={(e) => setOpenAiKeyValue(e.target.value)}
+            className={`${INPUT_CLASS} font-mono`}
+          />
+          <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+            Your key is stored locally in SQLite and routed through Tesie&apos;s smart proxy pool.
+          </p>
+        </div>
+
+        <div>
+          <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+            Custom Base URL (optional)
+          </label>
+          <input
+            type="url"
+            placeholder="https://api.openai.com/v1"
+            value={openAiBaseUrl}
+            onChange={(e) => setOpenAiBaseUrl(e.target.value)}
+            className={`${INPUT_CLASS} font-mono`}
+          />
+          <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+            Leave blank for default <code className="font-mono text-[10.5px]">https://api.openai.com/v1</code>, or specify an Azure/relay endpoint.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+              Organization ID (optional)
+            </label>
+            <input
+              type="text"
+              placeholder="org-..."
+              value={openAiOrg}
+              onChange={(e) => setOpenAiOrg(e.target.value)}
+              className={`${INPUT_CLASS} font-mono`}
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+              Project ID (optional)
+            </label>
+            <input
+              type="text"
+              placeholder="proj-..."
+              value={openAiProject}
+              onChange={(e) => setOpenAiProject(e.target.value)}
+              className={`${INPUT_CLASS} font-mono`}
+            />
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-2">
+          <Button
+            type="button"
+            variant="secondary"
+            size="md"
+            onClick={() => setOpenAiKeyModalOpen(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="submit"
+            variant="primary"
+            size="md"
+            disabled={!openAiKeyValue.trim() || savingOpenAiKey}
+          >
+            {savingOpenAiKey ? "Adding Key…" : "Add API Key"}
+          </Button>
+        </div>
+      </form>
+    </Modal>
+  );
+
+  const codexConnectModal = (
+    <Modal
+      open={codexConnectOpen}
+      title="Connect OpenAI Codex (ChatGPT OAuth)"
+      maxWidth="max-w-xl"
+      onClose={() => {
+        setCodexConnectOpen(false);
+        setCodexOauthPolling(false);
+      }}
+    >
+      <div className="space-y-4">
+        <SegmentedControl<ConnectTab>
+          value={codexConnectTab}
+          onChange={(next) => {
+            setCodexConnectTab(next);
+            setCodexOauthError(null);
+          }}
+          options={[
+            {
+              value: "browser",
+              label: "Browser Sign-In",
+              icon: <ExternalLink className="h-3.5 w-3.5" />,
+            },
+            {
+              value: "callback",
+              label: "Paste Callback URL",
+              icon: <Link2 className="h-3.5 w-3.5" />,
+            },
+            {
+              value: "token",
+              label: "Import Refresh Token",
+              icon: <KeyRound className="h-3.5 w-3.5" />,
+            },
+          ]}
+        />
+
+        {codexOauthError && (
+          <div className="rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,transparent)] bg-[var(--danger-soft)] px-3.5 py-2.5 text-xs text-[var(--danger)]">
+            {codexOauthError}
+          </div>
+        )}
+
+        {codexConnectTab === "browser" && (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)] space-y-2">
+              <p>
+                Sign in with your ChatGPT / OpenAI account. Tesie opens OpenAI's authorization
+                screen with PKCE flow and catches the callback on localhost:1455.
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button
+                  variant="primary"
+                  size="md"
+                  onClick={() => void handleStartCodexBrowserOAuth()}
+                >
+                  <ExternalLink className="h-4 w-4" />
+                  Sign In with OpenAI
+                </Button>
+              </div>
+            </div>
+
+            {codexOauthSession && (
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 text-xs space-y-2">
+                <div className="flex items-center gap-2 text-[var(--accent)] font-medium">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Waiting for OpenAI authentication…</span>
+                </div>
+                <p className="text-[var(--text-muted)] text-[11px]">
+                  If the browser window didn't open automatically, click this authorization URL:
+                </p>
+                <a
+                  href={codexOauthSession.auth_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block truncate font-mono text-[11px] text-[var(--accent)] underline"
+                >
+                  {codexOauthSession.auth_url}
+                </a>
+              </div>
+            )}
+          </div>
+        )}
+
+        {codexConnectTab === "callback" && (
+          <form onSubmit={handleCompleteCodexManualCallback} className="space-y-4">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)]">
+              If the local port (1455) was unreachable or you are on a remote server, paste the full callback URL from your browser address bar after signing in:
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                Callback URL / Authorization Code
+              </label>
+              <input
+                type="text"
+                value={codexCallbackInput}
+                onChange={(e) => setCodexCallbackInput(e.target.value)}
+                placeholder="http://localhost:1455/auth/callback?code=...&state=..."
+                className={INPUT_CLASS}
+                required
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="secondary"
+                size="md"
+                type="button"
+                onClick={() => setCodexConnectOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                size="md"
+                type="submit"
+                disabled={codexCompletingCallback || !codexCallbackInput.trim()}
+              >
+                {codexCompletingCallback ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Exchanging…
+                  </>
+                ) : (
+                  "Complete Connection"
+                )}
+              </Button>
+            </div>
+          </form>
+        )}
+
+        {codexConnectTab === "token" && (
+          <form onSubmit={handleImportCodexTokenSubmit} className="space-y-4">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)]">
+              Import an existing OpenAI Codex / ChatGPT refresh token directly. Tesie will exchange it for access tokens and configure auto-refresh.
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                Account Name / Label (Optional)
+              </label>
+              <input
+                type="text"
+                value={codexImportLabel}
+                onChange={(e) => setCodexImportLabel(e.target.value)}
+                placeholder="e.g. My ChatGPT Plus"
+                className={INPUT_CLASS}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                Email Hint (Optional)
+              </label>
+              <input
+                type="email"
+                value={codexImportEmailHint}
+                onChange={(e) => setCodexImportEmailHint(e.target.value)}
+                placeholder="e.g. user@example.com"
+                className={INPUT_CLASS}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                Refresh Token
+              </label>
+              <textarea
+                value={codexImportRefreshToken}
+                onChange={(e) => setCodexImportRefreshToken(e.target.value)}
+                placeholder="Paste your Codex refresh token here..."
+                rows={4}
+                className={`${INPUT_CLASS} font-mono text-xs resize-none`}
+                required
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="secondary"
+                size="md"
+                type="button"
+                onClick={() => setCodexConnectOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                size="md"
+                type="submit"
+                disabled={codexImportingToken || !codexImportRefreshToken.trim()}
+              >
+                {codexImportingToken ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Importing…
+                  </>
+                ) : (
+                  "Import Codex Account"
+                )}
+              </Button>
+            </div>
+          </form>
+        )}
+      </div>
+    </Modal>
+  );
+
   // ================= PROVIDERS DIRECTORY (NO PROVIDER SELECTED YET) =================
   if (!activeProvider) {
     return (
@@ -1046,6 +1591,8 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {providers.map((prov) => {
               const isAg = prov.id === "antigravity";
+              const isOa = prov.id === "openai";
+              const isCodex = prov.id === "codex";
               const isCustomProv = Boolean(prov.is_custom);
               const readyUnits = prov.active_units;
               const totalUnits = prov.total_units;
@@ -1078,9 +1625,13 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                       <div className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
                         {isAg
                           ? `Cloud Code OAuth · ${stratLabel}`
-                          : isCustomProv
-                            ? `${(prov.protocol || "openai").toUpperCase()} (${prov.api_type || "chat"}) · ${stratLabel}`
-                            : `Anonymous Free Pool · ${stratLabel}`}
+                          : isCodex
+                            ? `ChatGPT OAuth · ${stratLabel}`
+                            : isOa
+                              ? `API Key Pool · ${stratLabel}`
+                              : isCustomProv
+                                ? `${(prov.protocol || "openai").toUpperCase()} (${prov.api_type || "chat"}) · ${stratLabel}`
+                                : `Anonymous Free Pool · ${stratLabel}`}
                       </div>
                     </div>
                   </div>
@@ -1089,12 +1640,24 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                     <div>
                       {!prov.config.enabled ? (
                         <StatusPill tone="neutral">Disabled</StatusPill>
-                      ) : isAg ? (
+                      ) : isAg || isCodex ? (
                         totalUnits === 0 ? (
                           <StatusPill tone="neutral">No accounts</StatusPill>
                         ) : readyUnits > 0 ? (
                           <StatusPill tone="success" dot>
                             {readyUnits}/{totalUnits} ready
+                          </StatusPill>
+                        ) : (
+                          <StatusPill tone="warning" dot>
+                            {totalUnits} cooling
+                          </StatusPill>
+                        )
+                      ) : isOa ? (
+                        totalUnits === 0 ? (
+                          <StatusPill tone="warning" dot>No API keys</StatusPill>
+                        ) : readyUnits > 0 ? (
+                          <StatusPill tone="success" dot>
+                            {readyUnits}/{totalUnits} {totalUnits === 1 ? "key" : "keys"} ready
                           </StatusPill>
                         ) : (
                           <StatusPill tone="warning" dot>
@@ -1136,11 +1699,15 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
         </div>
 
         {customProviderModal}
+        {openAiKeyModal}
+        {codexConnectModal}
       </>
     );
   }
 
   const isAntigravity = activeProvider.id === "antigravity";
+  const isOpenAi = activeProvider.id === "openai";
+  const isCodex = activeProvider.id === "codex";
   const isCustom = Boolean(activeProvider.is_custom);
   const currentRoutingStrategy = normalizeStrategyUi(
     activeProvider.config.routing_strategy ??
@@ -1188,7 +1755,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
             ? proxySelection.selectedProxyIds
             : [],
       };
-      if (!isAntigravity && !isCustom) {
+      if (!isAntigravity && !isCustom && !isOpenAi && !isCodex) {
         payload.window_duration_ms = Math.max(1, Number(winMinutes) || 60) * 60_000;
         payload.max_requests_per_window = maxReqs.trim() ? Number(maxReqs) : null;
         payload.max_tokens_per_window = maxToks.trim() ? Number(maxToks) : null;
@@ -1350,6 +1917,30 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                       {accounts.length} accounts ready
                     </StatusPill>
                   )
+                ) : isCodex ? (
+                  codexAccounts.length === 0 ? (
+                    <StatusPill tone="warning" dot>
+                      Connect account
+                    </StatusPill>
+                  ) : (
+                    <StatusPill tone="success" dot>
+                      {readyCodexAccounts}/{codexAccounts.length} accounts ready
+                    </StatusPill>
+                  )
+                ) : isOpenAi ? (
+                  (activeProvider.connections?.length ?? 0) === 0 ? (
+                    <StatusPill tone="warning" dot>
+                      Add API key
+                    </StatusPill>
+                  ) : (
+                    <StatusPill
+                      tone={activeProvider.active_units > 0 ? "success" : "warning"}
+                      dot
+                    >
+                      {activeProvider.active_units}/{activeProvider.total_units}{" "}
+                      {activeProvider.total_units === 1 ? "key" : "keys"} ready
+                    </StatusPill>
+                  )
                 ) : isCustom ? (
                   <StatusPill
                     tone={activeProvider.active_units > 0 ? "success" : "warning"}
@@ -1383,6 +1974,25 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               <Button variant="primary" size="sm" onClick={openConnectModal}>
                 <Plus className="h-3.5 w-3.5" />
                 Connect Google Account
+              </Button>
+            )}
+            {isCodex && (
+              <Button variant="primary" size="sm" onClick={openCodexConnectModal}>
+                <Plus className="h-3.5 w-3.5" />
+                Connect Account
+              </Button>
+            )}
+            {isOpenAi && (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  setOpenAiKeyError(null);
+                  setOpenAiKeyModalOpen(true);
+                }}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add API Key
               </Button>
             )}
             {isCustom && activeProvider.custom_provider && (
@@ -1503,7 +2113,21 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
         {/* Quiet Inline Strategy Summary + Probe Controls */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-5 py-2.5">
           <div className="text-xs text-[var(--text-muted)] tabular-nums">
-            {isCustom && activeProvider.custom_provider ? (
+            {isCodex ? (
+              <span>
+                <span className="font-medium text-[var(--text-secondary)]">
+                  {routingStrategyLabel(currentRoutingStrategy)}
+                </span>{" "}
+                &middot; ChatGPT OAuth Pool ({codexAccounts.length} accounts) &middot; Responses Stream
+              </span>
+            ) : isOpenAi ? (
+              <span>
+                <span className="font-medium text-[var(--text-secondary)]">
+                  {routingStrategyLabel(currentRoutingStrategy)}
+                </span>{" "}
+                &middot; Multi-key Pool ({activeProvider.connections?.length ?? 0} keys) &middot; OpenAI Chat Format
+              </span>
+            ) : isCustom && activeProvider.custom_provider ? (
               <span>
                 <span className="font-medium text-[var(--text-secondary)]">
                   {routingStrategyLabel(currentRoutingStrategy)}
@@ -1566,7 +2190,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               </div>
             )}
 
-            {!isCustom && (
+            {!isCustom && !isOpenAi && !isCodex && (
               <ProbeSettingsBar
                 compact
                 providerId={activeProvider.id}
@@ -1967,6 +2591,300 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
         </section>
       )}
 
+      {/* OpenAI Codex Connected ChatGPT Accounts & Failover Pool */}
+      {isCodex && (
+        <section className="space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
+            <div className="min-w-0">
+              <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                Connected OpenAI Codex Accounts ({codexAccounts.length})
+              </h3>
+              <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                Multi-account ChatGPT OAuth pooling with automatic token refresh, {currentRoutingStrategy} load balancing, and Responses SSE streaming.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={openCodexConnectModal}
+              >
+                <Plus className="h-4 w-4" />
+                Connect Account
+              </Button>
+            </div>
+          </div>
+
+          {codexAccounts.length === 0 ? (
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+              <EmptyState
+                icon={<Bot className="h-6 w-6" />}
+                title="No OpenAI Codex accounts connected yet"
+                description="Sign in with your ChatGPT Plus / Team / Pro account via OAuth PKCE or import a refresh token to unlock GPT-6, GPT-5, and Codex reasoning models."
+                action={
+                  <Button
+                    variant="primary"
+                    size="md"
+                    onClick={openCodexConnectModal}
+                  >
+                    <Plus className="h-4 w-4" />
+                    Connect First ChatGPT Account
+                  </Button>
+                }
+              />
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-2">
+              {codexAccounts.map((acct, idx) => {
+                const cooling = acct.cooldown_until && acct.cooldown_until > nowMs;
+
+                return (
+                  <div
+                    key={acct.id}
+                    className="relative flex flex-col justify-between gap-4 overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 transition-[border-color,background-color] hover:border-[var(--border-strong)]"
+                  >
+                    {cooling ? (
+                      <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-amber-400 shadow-sm">
+                        <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+                        <span>Cooldown ({formatCountdown(acct.cooldown_until, nowMs)})</span>
+                      </div>
+                    ) : !acct.enabled ? (
+                      <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-zinc-500/35 bg-zinc-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-zinc-400 shadow-sm">
+                        <span className="h-1.5 w-1.5 rounded-full bg-zinc-400" />
+                        <span>Disabled</span>
+                      </div>
+                    ) : (
+                      <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-emerald-500/35 bg-emerald-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-emerald-400 shadow-sm">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]" />
+                        <span>Active &amp; Ready</span>
+                      </div>
+                    )}
+
+                    <div className="flex flex-col gap-2 min-w-0 pr-32">
+                      <div className="flex items-center gap-2">
+                        <span className="rounded-md bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-xs font-semibold text-[var(--text-muted)]">
+                          #{idx + 1}
+                        </span>
+                        <span className="truncate text-[15px] font-semibold text-[var(--text-primary)]">
+                          {acct.name}
+                        </span>
+                        {acct.plan_type && (
+                          <span className="rounded-full bg-[var(--accent)]/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent)] uppercase tracking-wider">
+                            {acct.plan_type}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[var(--text-muted)]">
+                        {acct.email && (
+                          <span className="flex items-center gap-1">
+                            <Mail className="h-3.5 w-3.5" />
+                            {acct.email}
+                          </span>
+                        )}
+                        {acct.chatgpt_account_id && (
+                          <span className="truncate text-[11px] text-[var(--text-subtle)]">
+                            ID: {acct.chatgpt_account_id.slice(0, 16)}…
+                          </span>
+                        )}
+                      </div>
+
+                      {acct.last_error && (
+                        <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-400">
+                          {acct.last_error}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        Added {formatTimeAgo(acct.created_at, nowMs)}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {cooling && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => void onUpdateAccountConnection(acct.id, { reset_cooldown: true })}
+                            title="Reset cooldown immediately"
+                          >
+                            <RotateCw className="h-3 w-3" />
+                            Reset Cooldown
+                          </Button>
+                        )}
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => void onUpdateAccountConnection(acct.id, { enabled: !acct.enabled })}
+                        >
+                          {acct.enabled ? "Disable" : "Enable"}
+                        </Button>
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          onClick={() => void onDeleteAccountConnection(acct.id, acct.name)}
+                          title="Delete account connection"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+      {isOpenAi && (
+        <section className="space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
+            <div className="min-w-0">
+              <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                OpenAI API Keys ({activeProvider.connections?.length ?? 0})
+              </h3>
+              <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                Multi-key {currentRoutingStrategy} pooling with automatic 429 rate limit failover and proxy egress.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  setOpenAiKeyError(null);
+                  setOpenAiKeyModalOpen(true);
+                }}
+              >
+                <Plus className="h-4 w-4" />
+                Add API Key
+              </Button>
+            </div>
+          </div>
+
+          {(activeProvider.connections?.length ?? 0) === 0 ? (
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+              <EmptyState
+                icon={<KeyRound className="h-6 w-6" />}
+                title="No OpenAI API keys added yet"
+                description="Add your official OpenAI API key (or multiple keys for smart load balancing and failover) to route to GPT-4o, GPT-5, o1, and o3 models."
+                action={
+                  <Button
+                    variant="primary"
+                    size="md"
+                    onClick={() => {
+                      setOpenAiKeyError(null);
+                      setOpenAiKeyModalOpen(true);
+                    }}
+                  >
+                    <Plus className="h-4 w-4" />
+                    Add First OpenAI API Key
+                  </Button>
+                }
+              />
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-2">
+              {activeProvider.connections?.map((conn, idx) => {
+                const cooling = conn.cooldown_until && conn.cooldown_until > nowMs;
+                const authData = conn.auth_data_json ? (() => {
+                  try { return JSON.parse(conn.auth_data_json); } catch { return null; }
+                })() : null;
+
+                return (
+                  <div
+                    key={conn.id}
+                    className="relative flex flex-col justify-between gap-4 overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 transition-[border-color,background-color] hover:border-[var(--border-strong)]"
+                  >
+                    {cooling ? (
+                      <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-amber-400 shadow-sm">
+                        <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+                        <span>Cooldown ({formatCountdown(conn.cooldown_until, nowMs)})</span>
+                      </div>
+                    ) : !conn.enabled ? (
+                      <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-zinc-500/35 bg-zinc-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-zinc-400 shadow-sm">
+                        <span className="h-1.5 w-1.5 rounded-full bg-zinc-400" />
+                        <span>Disabled</span>
+                      </div>
+                    ) : (
+                      <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-emerald-500/35 bg-emerald-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-emerald-400 shadow-sm">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]" />
+                        <span>Active &amp; Ready</span>
+                      </div>
+                    )}
+
+                    <div className="flex flex-col gap-2 min-w-0 pr-32">
+                      <div className="flex items-center gap-2">
+                        <span className="rounded-md bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-xs font-semibold text-[var(--text-muted)]">
+                          #{idx + 1}
+                        </span>
+                        <span className="truncate text-[15px] font-semibold text-[var(--text-primary)]">
+                          {conn.name}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[var(--text-muted)]">
+                        <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+                          {conn.api_key_preview || "sk-****"}
+                        </span>
+                        {authData?.base_url && (
+                          <span className="truncate text-[11px] text-[var(--text-muted)]">
+                            &middot; {authData.base_url}
+                          </span>
+                        )}
+                        {conn.last_error && (
+                          <span className="text-[11px] text-[var(--danger)]">
+                            &middot; {conn.last_error}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3 text-xs">
+                      <div className="text-[var(--text-muted)]">
+                        Added {formatTimeAgo(conn.created_at, nowMs)}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {cooling && (
+                          <button
+                            type="button"
+                            onClick={() => void onUpdateAccountConnection(conn.id, { reset_cooldown: true })}
+                            className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-xs font-medium text-amber-400 hover:bg-amber-500/20"
+                            title="Reset cooldown"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            <span>Reset</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void onUpdateAccountConnection(conn.id, { enabled: !conn.enabled })}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                            conn.enabled
+                              ? "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              : "border-blue-500/30 bg-blue-500/10 text-blue-400 hover:bg-blue-500/20"
+                          }`}
+                        >
+                          {conn.enabled ? "Disable" : "Enable"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void onDeleteAccountConnection(conn.id, conn.name)}
+                          className="inline-flex items-center justify-center rounded-lg border border-transparent p-1.5 text-[var(--text-muted)] hover:border-rose-500/30 hover:bg-rose-500/10 hover:text-rose-400 transition-colors"
+                          title="Delete API key"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Provider Routing Strategy & Proxy Settings */}
       <Card
         title={`${activeProvider.name} Routing & Proxy Settings`}
@@ -2040,16 +2958,20 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               <div className="text-xs font-semibold text-[var(--text-primary)]">
                 {isAntigravity
                   ? "Account Routing Strategy"
-                  : isCustom
-                    ? "Key & Proxy Routing Strategy"
-                    : "Exit-IP Routing Strategy"}
+                  : isCodex
+                    ? "ChatGPT Account Routing Strategy"
+                    : isCustom
+                      ? "Key & Proxy Routing Strategy"
+                      : "Exit-IP Routing Strategy"}
               </div>
               <div className="mt-0.5 text-xs text-[var(--text-muted)]">
                 {isAntigravity
                   ? "Controls how Tesie chooses among your enabled Google accounts (each keeps its disjoint proxy slice)."
-                  : isCustom
-                    ? "Controls how Tesie selects API keys and healthy proxies across requests."
-                    : "Controls how Tesie selects among healthy OpenCode exit IPs across requests."}
+                  : isCodex
+                    ? "Controls how Tesie load balances and rotates requests across your connected ChatGPT accounts."
+                    : isCustom
+                      ? "Controls how Tesie selects API keys and healthy proxies across requests."
+                      : "Controls how Tesie selects among healthy OpenCode exit IPs across requests."}
               </div>
             </div>
             <SegmentedControl<RoutingStrategy>
@@ -2078,7 +3000,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
             onOpenProxyPool={onOpenProxyPool}
           />
 
-          {!isAntigravity && !isCustom && (
+          {!isAntigravity && !isCustom && !isOpenAi && !isCodex && (
             <details className="group rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3.5 py-2.5">
               <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-[var(--text-secondary)] select-none hover:text-[var(--text-primary)]">
                 <span className="inline-flex items-center gap-1.5">
@@ -2651,6 +3573,8 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
       </Modal>
 
       {customProviderModal}
+      {openAiKeyModal}
+      {codexConnectModal}
     </div>
   );
 });

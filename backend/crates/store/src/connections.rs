@@ -29,6 +29,10 @@ pub struct CreateConnectionInput {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct UpdateConnectionInput {
     pub name: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub auth_data_json: Option<String>,
     pub enabled: Option<bool>,
     #[serde(default, deserialize_with = "crate::deserialize_double_option")]
     pub proxy_node_id: Option<Option<String>>,
@@ -369,6 +373,20 @@ impl ConnectionsRepo {
             .filter(|s| !s.is_empty())
             .unwrap_or(&existing.name)
             .to_string();
+        let next_api_key = input
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or(existing.api_key);
+        let next_auth_data_json = input
+            .auth_data_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or(existing.auth_data_json);
         let next_enabled = input.enabled.unwrap_or(existing.enabled);
         let next_proxy_node_id = match input.proxy_node_id {
             Some(opt) => opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -387,11 +405,13 @@ impl ConnectionsRepo {
 
         sqlx::query(
             "UPDATE provider_connections
-             SET name = ?, proxy_node_id = ?, sticky_proxy_id = ?, enabled = ?,
+             SET name = ?, api_key = ?, auth_data_json = ?, proxy_node_id = ?, sticky_proxy_id = ?, enabled = ?,
                  cooldown_until = ?, backoff_level = ?, last_error = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(&next_name)
+        .bind(&next_api_key)
+        .bind(&next_auth_data_json)
         .bind(&next_proxy_node_id)
         .bind(&next_sticky_proxy_id)
         .bind(if next_enabled { 1_i64 } else { 0_i64 })
