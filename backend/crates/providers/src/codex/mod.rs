@@ -292,12 +292,10 @@ impl CodexEngine {
             .unwrap_or_default();
         let mihomo_states = self.mihomo.fetch_proxy_states().await.unwrap_or_default();
 
-        let is_lite = parsed.model_id.contains("sol")
-            || parsed.model_id.contains("luna")
-            || parsed.model_id.contains("terra");
+        let (canonical_model, _) = tesie_core::catalog::canonical_codex_model(&parsed.model_id);
 
         // Convert Chat Completions body to Responses API payload
-        let responses_body = chat_request_to_responses(&parsed.model_id, &req.body);
+        let responses_body = chat_request_to_responses(&canonical_model, &req.body);
         let body_bytes = Bytes::from(serde_json::to_vec(&responses_body).unwrap_or_default());
 
         for conn in ready {
@@ -352,7 +350,7 @@ impl CodexEngine {
                     latency_ms: 1,
                     phase: "token_missing".into(),
                     model: Some(parsed.model_id.clone()),
-                    wire_model: Some(parsed.model_id.clone()),
+                    wire_model: Some(canonical_model.clone()),
                     reasoning_level: None,
                     cooldown_applied: None,
                     session_id: None,
@@ -398,10 +396,6 @@ impl CodexEngine {
                 }
             }
 
-            if is_lite {
-                req_headers.push(("x-openai-internal-codex-responses-lite".into(), "true".into()));
-            }
-
             let relay_req = RelayRequest {
                 target_url: CODEX_RESPONSES_URL.into(),
                 proxy_name: proxy_name.clone(),
@@ -426,7 +420,7 @@ impl CodexEngine {
                         latency_ms: (now_ms() - attempt_start).max(1),
                         phase: "relay_transport".into(),
                         model: Some(parsed.model_id.clone()),
-                        wire_model: Some(parsed.model_id.clone()),
+                        wire_model: Some(canonical_model.clone()),
                         reasoning_level: None,
                         cooldown_applied: None,
                         session_id: None,
@@ -457,7 +451,7 @@ impl CodexEngine {
                     latency_ms: lat,
                     phase: "rate_limited".into(),
                     model: Some(parsed.model_id.clone()),
-                    wire_model: Some(parsed.model_id.clone()),
+                    wire_model: Some(canonical_model.clone()),
                     reasoning_level: None,
                     cooldown_applied: Some("60s backoff".into()),
                     session_id: None,
@@ -485,7 +479,7 @@ impl CodexEngine {
                     latency_ms: lat,
                     phase: "unauthorized".into(),
                     model: Some(parsed.model_id.clone()),
-                    wire_model: Some(parsed.model_id.clone()),
+                    wire_model: Some(canonical_model.clone()),
                     reasoning_level: None,
                     cooldown_applied: None,
                     session_id: None,
@@ -512,7 +506,7 @@ impl CodexEngine {
                         latency_ms: lat,
                         phase: format!("upstream_dial_{phase}"),
                         model: Some(parsed.model_id.clone()),
-                        wire_model: Some(parsed.model_id.clone()),
+                        wire_model: Some(canonical_model.clone()),
                         reasoning_level: None,
                         cooldown_applied: None,
                         session_id: None,
@@ -527,7 +521,7 @@ impl CodexEngine {
                         latency_ms: lat,
                         phase: format!("upstream_http_{status_code}"),
                         model: Some(parsed.model_id.clone()),
-                        wire_model: Some(parsed.model_id.clone()),
+                        wire_model: Some(canonical_model.clone()),
                         reasoning_level: None,
                         cooldown_applied: None,
                         session_id: None,
@@ -564,7 +558,7 @@ impl CodexEngine {
                         latency_ms: lat,
                         phase: "sse_upstream_error".into(),
                         model: Some(parsed.model_id.clone()),
-                        wire_model: Some(parsed.model_id.clone()),
+                        wire_model: Some(canonical_model.clone()),
                         reasoning_level: None,
                         cooldown_applied: None,
                         session_id: None,
@@ -583,7 +577,7 @@ impl CodexEngine {
                         latency_ms: lat,
                         phase: "sse_stream_transport".into(),
                         model: Some(parsed.model_id.clone()),
-                        wire_model: Some(parsed.model_id.clone()),
+                        wire_model: Some(canonical_model.clone()),
                         reasoning_level: None,
                         cooldown_applied: None,
                         session_id: None,

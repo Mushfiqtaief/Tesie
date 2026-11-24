@@ -199,7 +199,12 @@ pub fn chat_request_to_responses(model: &str, body: &Value) -> Value {
         .or_else(|| obj.get("max_completion_tokens"))
         .or_else(|| obj.get("max_tokens"))
     {
-        result.insert("max_output_tokens".into(), max_tok.clone());
+        let clamped = if let Some(n) = max_tok.as_i64() {
+            Value::Number((n.max(16)).into())
+        } else {
+            max_tok.clone()
+        };
+        result.insert("max_output_tokens".into(), clamped);
     }
     if let Some(r) = obj.get("reasoning") {
         result.insert("reasoning".into(), r.clone());

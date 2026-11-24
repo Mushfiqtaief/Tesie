@@ -250,11 +250,8 @@ pub fn display_name_for_model(provider: ProviderKind, model_id: &str) -> String 
         }
     }
     if provider == ProviderKind::Codex {
-        for m in CODEX_MODELS {
-            if m.id.eq_ignore_ascii_case(base) {
-                return m.name.to_string();
-            }
-        }
+        let (_, name) = canonical_codex_model(base);
+        return name;
     }
     if provider == ProviderKind::Ovh {
         for m in OVH_MODELS {
@@ -454,14 +451,73 @@ pub fn is_ovh_model(model_id: &str) -> bool {
     OVH_MODELS.iter().any(|m| m.id.to_ascii_lowercase() == base)
 }
 
+/// Merges Codex model variants and aliases into a canonical `(model_id, display_name)`.
+pub fn canonical_codex_model(raw_id: &str) -> (String, String) {
+    let clean = base_model_id(raw_id).trim().to_ascii_lowercase();
+    let stripped = clean.strip_prefix("codex/").unwrap_or(&clean);
+    let stripped = stripped.strip_prefix("openai/").unwrap_or(stripped);
+
+    for m in CODEX_MODELS {
+        if m.id.eq_ignore_ascii_case(stripped) {
+            return (m.id.to_string(), m.name.to_string());
+        }
+    }
+
+    if stripped.starts_with("gpt-6.1-sol") || stripped == "gpt-6.1" {
+        return ("gpt-6.1-sol".to_string(), "GPT 6.1 Sol".to_string());
+    }
+    if stripped.starts_with("gpt-6.1-terra") {
+        return ("gpt-6.1-terra".to_string(), "GPT 6.1 Terra".to_string());
+    }
+    if stripped.starts_with("gpt-6-astra")
+        || stripped == "gpt-6"
+        || stripped == "gpt-6.0"
+        || stripped == "astra"
+    {
+        return ("gpt-6-astra".to_string(), "GPT 6.0 Astra".to_string());
+    }
+    if stripped.starts_with("gpt-6-sol") || stripped == "sol" {
+        return ("gpt-6.1-sol".to_string(), "GPT 6.1 Sol".to_string());
+    }
+    if stripped.starts_with("gpt-6-luna") || stripped == "luna" {
+        return ("gpt-6-luna".to_string(), "GPT 6.0 Luna".to_string());
+    }
+    if stripped.starts_with("gpt-5.6-sol")
+        || stripped == "gpt-5.6"
+        || stripped == "gpt-5"
+    {
+        return ("gpt-5.6-sol".to_string(), "GPT 5.6 Sol".to_string());
+    }
+    if stripped.starts_with("gpt-5.6-terra") || stripped == "terra" {
+        return ("gpt-5.6-terra".to_string(), "GPT 5.6 Terra".to_string());
+    }
+    if stripped.starts_with("gpt-5.6-luna") {
+        return ("gpt-5.6-luna".to_string(), "GPT 5.6 Luna".to_string());
+    }
+    if stripped.contains("reserve") {
+        return ("gpt-reserve".to_string(), "GPT Reserve".to_string());
+    }
+    if stripped.contains("review") {
+        return ("codex-auto-review".to_string(), "Codex Auto Review".to_string());
+    }
+
+    (stripped.to_string(), stripped.to_string())
+}
+
 pub fn is_codex_model(model_id: &str) -> bool {
     let base = base_model_id(model_id).to_ascii_lowercase();
-    CODEX_MODELS.iter().any(|m| m.id.to_ascii_lowercase() == base)
-        || base.starts_with("gpt-6")
-        || base.starts_with("gpt-5.6")
-        || base.starts_with("gpt-daybreak")
-        || base == "gpt-reserve"
-        || base.starts_with("codex-")
+    let stripped = base.strip_prefix("codex/").unwrap_or(&base);
+    let stripped = stripped.strip_prefix("openai/").unwrap_or(stripped);
+    CODEX_MODELS.iter().any(|m| m.id.to_ascii_lowercase() == stripped)
+        || stripped.starts_with("gpt-6")
+        || stripped.starts_with("gpt-5.6")
+        || stripped == "gpt-5"
+        || stripped == "gpt-reserve"
+        || stripped.starts_with("codex-")
+        || stripped == "astra"
+        || stripped == "sol"
+        || stripped == "terra"
+        || stripped == "luna"
 }
 
 pub fn is_openai_model(model_id: &str) -> bool {
@@ -1257,50 +1313,6 @@ pub static CODEX_MODELS: &[CatalogModel] = &[
         ],
     },
     CatalogModel {
-        id: "gpt-5.6-sol-review",
-        name: "GPT 5.6 Sol Review",
-        provider: ProviderKind::Codex,
-        target_format: WireFormat::OpenAiResponses,
-        supported_formats: &[
-            WireFormat::OpenAiResponses,
-            WireFormat::OpenAiChat,
-            WireFormat::AnthropicMessages,
-        ],
-    },
-    CatalogModel {
-        id: "gpt-5.6-terra-review",
-        name: "GPT 5.6 Terra Review",
-        provider: ProviderKind::Codex,
-        target_format: WireFormat::OpenAiResponses,
-        supported_formats: &[
-            WireFormat::OpenAiResponses,
-            WireFormat::OpenAiChat,
-            WireFormat::AnthropicMessages,
-        ],
-    },
-    CatalogModel {
-        id: "gpt-5.6-luna-review",
-        name: "GPT 5.6 Luna Review",
-        provider: ProviderKind::Codex,
-        target_format: WireFormat::OpenAiResponses,
-        supported_formats: &[
-            WireFormat::OpenAiResponses,
-            WireFormat::OpenAiChat,
-            WireFormat::AnthropicMessages,
-        ],
-    },
-    CatalogModel {
-        id: "gpt-daybreak-blue-latest",
-        name: "GPT Daybreak Blue",
-        provider: ProviderKind::Codex,
-        target_format: WireFormat::OpenAiResponses,
-        supported_formats: &[
-            WireFormat::OpenAiResponses,
-            WireFormat::OpenAiChat,
-            WireFormat::AnthropicMessages,
-        ],
-    },
-    CatalogModel {
         id: "gpt-reserve",
         name: "GPT Reserve",
         provider: ProviderKind::Codex,
@@ -1314,50 +1326,6 @@ pub static CODEX_MODELS: &[CatalogModel] = &[
     CatalogModel {
         id: "codex-auto-review",
         name: "Codex Auto Review",
-        provider: ProviderKind::Codex,
-        target_format: WireFormat::OpenAiResponses,
-        supported_formats: &[
-            WireFormat::OpenAiResponses,
-            WireFormat::OpenAiChat,
-            WireFormat::AnthropicMessages,
-        ],
-    },
-    CatalogModel {
-        id: "gpt-image-2.5",
-        name: "GPT Image 2.5",
-        provider: ProviderKind::Codex,
-        target_format: WireFormat::OpenAiResponses,
-        supported_formats: &[
-            WireFormat::OpenAiResponses,
-            WireFormat::OpenAiChat,
-            WireFormat::AnthropicMessages,
-        ],
-    },
-    CatalogModel {
-        id: "gpt-image-2",
-        name: "GPT Image 2",
-        provider: ProviderKind::Codex,
-        target_format: WireFormat::OpenAiResponses,
-        supported_formats: &[
-            WireFormat::OpenAiResponses,
-            WireFormat::OpenAiChat,
-            WireFormat::AnthropicMessages,
-        ],
-    },
-    CatalogModel {
-        id: "gpt-image-1.5",
-        name: "GPT Image 1.5",
-        provider: ProviderKind::Codex,
-        target_format: WireFormat::OpenAiResponses,
-        supported_formats: &[
-            WireFormat::OpenAiResponses,
-            WireFormat::OpenAiChat,
-            WireFormat::AnthropicMessages,
-        ],
-    },
-    CatalogModel {
-        id: "gpt-6-sol-image",
-        name: "GPT 6.0 Sol Image",
         provider: ProviderKind::Codex,
         target_format: WireFormat::OpenAiResponses,
         supported_formats: &[
@@ -1541,5 +1509,14 @@ mod tests {
         assert!(!is_openai_model("gpt-oss-120b"));
         assert!(is_codex_model("gpt-6.1-sol"));
         assert!(is_codex_model("gpt-5.6-sol"));
+        assert!(is_codex_model("gpt-6"));
+        assert!(is_codex_model("astra"));
+        assert!(is_codex_model("sol"));
+
+        assert_eq!(canonical_codex_model("gpt-6").0, "gpt-6-astra");
+        assert_eq!(canonical_codex_model("gpt-6.1").0, "gpt-6.1-sol");
+        assert_eq!(canonical_codex_model("sol").0, "gpt-6.1-sol");
+        assert_eq!(canonical_codex_model("gpt-5").0, "gpt-5.6-sol");
+        assert_eq!(canonical_codex_model("codex/gpt-6.1-terra").0, "gpt-6.1-terra");
     }
 }
