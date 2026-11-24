@@ -1,4 +1,5 @@
 pub mod oauth;
+pub mod quota;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,7 +10,7 @@ use futures::{Stream, StreamExt};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use tesie_core::{
-    normalize_routing_strategy, ParsedModel, ProviderConnection, Result,
+    normalize_routing_strategy, CodexQuotaSnapshot, ParsedModel, ProviderConnection, Result,
     TesRouteError, UsageLogInput, WireFormat,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
@@ -43,6 +44,7 @@ pub struct CodexAccountView {
     pub last_error: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub quota: Option<CodexQuotaSnapshot>,
 }
 
 pub struct CodexEngine {
@@ -168,6 +170,11 @@ impl CodexEngine {
                 "ready".to_string()
             };
 
+            let quota: Option<CodexQuotaSnapshot> = c
+                .quota_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+
             views.push(CodexAccountView {
                 id: c.id,
                 name: c.name,
@@ -180,10 +187,39 @@ impl CodexEngine {
                 last_error: c.last_error,
                 created_at: c.created_at,
                 updated_at: c.updated_at,
+                quota,
             });
         }
 
         Ok(views)
+    }
+
+    pub async fn refresh_all_account_quotas(&self) -> Result<usize> {
+        let conns = self.store.connections().list_for_provider("codex").await?;
+        let mut refreshed = 0;
+        for c in conns.iter().filter(|c| c.enabled) {
+            if quota::fetch_codex_account_quota(&self.store, &self.mihomo, c)
+                .await
+                .is_ok()
+            {
+                refreshed += 1;
+            }
+        }
+        Ok(refreshed)
+    }
+
+    pub async fn refresh_single_account_quota(&self, id: &str) -> Result<CodexQuotaSnapshot> {
+        let conn = self
+            .store
+            .connections()
+            .get_connection(id)
+            .await?
+            .ok_or_else(|| TesRouteError::NotFound(format!("Connection {id} not found")))?;
+        quota::fetch_codex_account_quota(&self.store, &self.mihomo, &conn).await
+    }
+
+    pub async fn redeem_reset_credit(&self, id: &str) -> Result<CodexQuotaSnapshot> {
+        quota::redeem_codex_reset_credit(&self.store, &self.mihomo, id).await
     }
 
     pub async fn execute_chat(

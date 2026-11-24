@@ -14,6 +14,7 @@ import type {
   CliToolsStatusMap,
   CodexAccountView,
   CodexCliStatus,
+  CodexQuotaSnapshot,
   ComboRecord,
   CreateApiKeyPayload,
   CreateComboPayload,
@@ -360,14 +361,17 @@ export const api = {
   getProviderQuotasWithAccounts: async (): Promise<{
     providers: ProviderQuotaSummary[];
     antigravity_accounts: AntigravityAccountView[];
+    codex_accounts: CodexAccountView[];
   }> => {
     const res = await requestJson<{
       providers: ProviderQuotaSummary[];
       antigravity_accounts?: AntigravityAccountView[];
+      codex_accounts?: CodexAccountView[];
     }>("/api/admin/quotas/providers");
     return {
       providers: res.providers || [],
       antigravity_accounts: res.antigravity_accounts || [],
+      codex_accounts: res.codex_accounts || [],
     };
   },
 
@@ -492,6 +496,28 @@ export const api = {
     return requestJson("/api/admin/codex/accounts/import", {
       method: "POST",
       body: JSON.stringify(payload),
+    });
+  },
+
+  refreshCodexQuotas: async (): Promise<{ refreshed: number; accounts: CodexAccountView[] }> => {
+    return requestJson("/api/admin/codex/quotas/refresh", {
+      method: "POST",
+    });
+  },
+
+  refreshSingleCodexQuota: async (
+    id: string,
+  ): Promise<{ quota: CodexQuotaSnapshot; accounts: CodexAccountView[] }> => {
+    return requestJson(`/api/admin/codex/accounts/${encodeURIComponent(id)}/refresh-quota`, {
+      method: "POST",
+    });
+  },
+
+  redeemCodexResetCredit: async (
+    id: string,
+  ): Promise<{ quota: CodexQuotaSnapshot; accounts: CodexAccountView[] }> => {
+    return requestJson(`/api/admin/codex/accounts/${encodeURIComponent(id)}/redeem-credit`, {
+      method: "POST",
     });
   },
 

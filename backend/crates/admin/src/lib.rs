@@ -145,6 +145,15 @@ pub fn admin_router(state: AdminState) -> Router {
         .route("/codex/oauth/poll/{state}", get(poll_codex_oauth))
         .route("/codex/oauth/complete", post(complete_codex_oauth))
         .route("/codex/accounts/import", post(import_codex_account))
+        .route("/codex/quotas/refresh", post(refresh_codex_quotas))
+        .route(
+            "/codex/accounts/{id}/refresh-quota",
+            post(refresh_single_codex_quota),
+        )
+        .route(
+            "/codex/accounts/{id}/redeem-credit",
+            post(redeem_codex_credit),
+        )
         .route("/connections", get(list_connections).post(create_connection))
         .route(
             "/connections/{id}",
@@ -1573,6 +1582,56 @@ async fn import_codex_account(
     })))
 }
 
+async fn refresh_codex_quotas(
+    State(state): State<AdminState>,
+) -> std::result::Result<Json<Value>, Response> {
+    let refreshed = state
+        .engine
+        .codex()
+        .refresh_all_account_quotas()
+        .await
+        .map_err(err_resp)?;
+    let accounts = state.engine.codex().list_accounts().await.map_err(err_resp)?;
+    Ok(Json(json!({
+        "refreshed": refreshed,
+        "accounts": accounts
+    })))
+}
+
+async fn refresh_single_codex_quota(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, Response> {
+    let quota = state
+        .engine
+        .codex()
+        .refresh_single_account_quota(&id)
+        .await
+        .map_err(err_resp)?;
+    let accounts = state.engine.codex().list_accounts().await.map_err(err_resp)?;
+    Ok(Json(json!({
+        "quota": quota,
+        "accounts": accounts
+    })))
+}
+
+async fn redeem_codex_credit(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, Response> {
+    let quota = state
+        .engine
+        .codex()
+        .redeem_reset_credit(&id)
+        .await
+        .map_err(err_resp)?;
+    let accounts = state.engine.codex().list_accounts().await.map_err(err_resp)?;
+    Ok(Json(json!({
+        "quota": quota,
+        "accounts": accounts
+    })))
+}
+
 async fn list_connections(
     State(state): State<AdminState>,
 ) -> std::result::Result<Json<Value>, Response> {
@@ -2243,10 +2302,74 @@ async fn get_provider_quotas(
         "refreshed_at": now
     }));
 
+    let codex_accounts = state
+        .engine
+        .codex()
+        .list_accounts()
+        .await
+        .unwrap_or_default();
+
+    if !codex_accounts.is_empty() {
+        let codex_cfg = state
+            .store
+            .provider_configs()
+            .get_or_default("codex")
+            .await
+            .unwrap_or_else(|_| tesie_core::ProviderConfig {
+                provider_id: "codex".into(),
+                enabled: true,
+                proxy_mode: "all".into(),
+                selected_proxy_ids: Vec::new(),
+                window_duration_ms: 60_000,
+                max_requests_per_window: None,
+                max_tokens_per_window: None,
+                session_ttl_ms: 14_400_000,
+                thinking_level: "auto".into(),
+                probe_enabled: true,
+                probe_interval_sec: 60,
+                routing_strategy: "round-robin".into(),
+                updated_at: now,
+            });
+        let codex_strategy = normalize_routing_strategy(
+            &codex_cfg.routing_strategy,
+            default_routing_strategy_for("codex"),
+        );
+        let codex_active = codex_accounts
+            .iter()
+            .filter(|a| a.enabled && a.status == "ready")
+            .count();
+        let codex_cooling = codex_accounts
+            .iter()
+            .filter(|a| a.enabled && a.status == "cooling")
+            .count();
+
+        providers.push(json!({
+            "id": "codex",
+            "name": "OpenAI Codex",
+            "description": "Per-account rate limit and quota tracking via ChatGPT backend API (5-hour rolling session limit, weekly quota, and reset credits).",
+            "strategy": "account",
+            "selection_strategy": codex_strategy,
+            "routing_strategy": codex_strategy,
+            "unit_label": "Account",
+            "active_count": codex_active,
+            "cooling_count": codex_cooling,
+            "probed_count": codex_accounts.len(),
+            "quotas_count": codex_accounts.len(),
+            "proxy_mode": codex_cfg.proxy_mode,
+            "window_duration_ms": codex_cfg.window_duration_ms,
+            "probe_enabled": codex_cfg.probe_enabled,
+            "probe_interval_sec": codex_cfg.probe_interval_sec,
+            "probe_status": json!({ "status": "idle" }),
+            "refresh_interval_sec": codex_cfg.probe_interval_sec,
+            "refreshed_at": now
+        }));
+    }
+
     Ok(Json(json!({
         "providers": providers,
         "antigravity_accounts": ag_accounts,
         "antigravity_probe_status": ag_probe,
+        "codex_accounts": codex_accounts,
         "refreshed_at": now,
         "refresh_interval_sec": oc_cfg.probe_interval_sec
     })))

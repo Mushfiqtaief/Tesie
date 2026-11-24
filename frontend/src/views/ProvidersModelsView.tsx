@@ -55,6 +55,7 @@ import {
   type ProxySelectionValue,
 } from "../components/ProviderProxySelector";
 import { AntigravityPoolsGauges } from "../components/AntigravityPoolsGauges";
+import { CodexPoolsGauges } from "../components/CodexPoolsGauges";
 import { TableSkeleton } from "../components/Skeleton";
 import {
   Button,
@@ -203,12 +204,16 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   onPollCodexOAuth,
   onCompleteCodexOAuth,
   onImportCodexAccount,
+  onRefreshCodexQuotas,
+  onRefreshSingleCodexQuota,
+  onRedeemCodexCredit,
 }: {
   providers: ProviderCatalogItem[];
   proxies: ProxyBrief[];
   models: OpenAiModelEntry[];
   ipQuotas: IpQuotaWithProxies[];
   antigravityAccounts: AntigravityAccountView[];
+  codexAccounts?: CodexAccountView[];
   initialProviderId?: string | null;
   onSelectProvider?: (providerId: string | null) => void;
   lastQuotaSyncAt: number;
@@ -252,6 +257,9 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
     email_hint?: string;
     refresh_token: string;
   }) => Promise<void>;
+  onRefreshCodexQuotas?: () => Promise<void>;
+  onRefreshSingleCodexQuota?: (id: string) => Promise<void>;
+  onRedeemCodexCredit?: (id: string) => Promise<void>;
   onUpdateAccountConnection: (
     id: string,
     payload: { name?: string; enabled?: boolean; reset_cooldown?: boolean },
@@ -2605,6 +2613,26 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => onOpenQuotaTracker("codex")}
+                title="View live 5h session and weekly rolling quotas in Quota Tracker"
+              >
+                <Gauge className="h-4 w-4" />
+                Quota Tracker
+              </Button>
+              {onRefreshCodexQuotas && codexAccounts.length > 0 && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void onRefreshCodexQuotas()}
+                  title="Sync live quotas for all connected ChatGPT accounts"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  Sync Quotas
+                </Button>
+              )}
+              <Button
                 variant="primary"
                 size="sm"
                 onClick={openCodexConnectModal}
@@ -2696,11 +2724,28 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                       )}
                     </div>
 
+                    {/* Quota Pools (5h Session Limit & Weekly Limit & Reset Credits) */}
+                    <CodexPoolsGauges
+                      acct={acct}
+                      nowMs={nowMs}
+                      onRedeemCredit={onRedeemCodexCredit}
+                    />
+
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
                       <span className="text-[11px] text-[var(--text-muted)]">
                         Added {formatTimeAgo(acct.created_at, nowMs)}
                       </span>
                       <div className="flex items-center gap-2">
+                        {onRefreshSingleCodexQuota && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => void onRefreshSingleCodexQuota(acct.id)}
+                            title="Sync live quota for this account"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                          </Button>
+                        )}
                         {cooling && (
                           <Button
                             variant="secondary"

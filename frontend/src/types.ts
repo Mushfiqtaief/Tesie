@@ -263,6 +263,34 @@ export interface AntigravityAccountView {
   model_cooldowns?: AntigravityModelFailureState[];
 }
 
+export interface CodexWindowQuota {
+  label: string;
+  used_percent: number;
+  remaining_percent: number;
+  limit_window_seconds?: number | null;
+  reset_after_seconds?: number | null;
+  reset_at?: number | null;
+  limit_reached?: boolean;
+}
+
+export interface CodexModelQuotaEntry {
+  model: string;
+  available: boolean;
+  available_at?: number | null;
+}
+
+export interface CodexQuotaSnapshot {
+  plan_type: string;
+  limit_reached: boolean;
+  primary_window?: CodexWindowQuota | null;
+  secondary_window?: CodexWindowQuota | null;
+  code_review_window?: CodexWindowQuota | null;
+  spark_window?: CodexWindowQuota | null;
+  reset_credits_available: number;
+  model_usage: CodexModelQuotaEntry[];
+  fetched_at: number;
+}
+
 export interface CodexAccountView {
   id: string;
   name: string;
@@ -275,6 +303,7 @@ export interface CodexAccountView {
   last_error: string | null;
   created_at: number;
   updated_at: number;
+  quota?: CodexQuotaSnapshot | null;
 }
 
 export interface StartedOAuthFlow {

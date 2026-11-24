@@ -35,6 +35,7 @@ import type {
   ApplyCodexCliPayload,
   ApplyOpenCodeCliPayload,
   CliToolsStatusMap,
+  CodexAccountView,
   ComboRecord,
   CreateApiKeyPayload,
   CreateComboPayload,
@@ -327,6 +328,7 @@ export function App() {
   const [topology, setTopology] = useState<TopologyResponse | null>(null);
   const [providersCatalog, setProvidersCatalog] = useState<ProviderCatalogItem[]>([]);
   const [antigravityAccounts, setAntigravityAccounts] = useState<AntigravityAccountView[]>([]);
+  const [codexAccounts, setCodexAccounts] = useState<CodexAccountView[]>([]);
   const [combos, setCombos] = useState<ComboRecord[]>([]);
   const [cliStatus, setCliStatus] = useState<CliToolsStatusMap | null>(null);
   const [proxies, setProxies] = useState<ProxyBrief[]>([]);
@@ -412,6 +414,7 @@ export function App() {
       setIfChanged(setIpQuotas, ipRes.ip_quotas);
       setIfChanged(setProviderQuotas, pqRes.providers);
       setIfChanged(setAntigravityAccounts, pqRes.antigravity_accounts);
+      setIfChanged(setCodexAccounts, pqRes.codex_accounts);
       setIfChanged(setProvidersCatalog, provCat);
       if (ipRes.probe_status) {
         setIfChanged(setQuotaProbeStatus, ipRes.probe_status);
@@ -463,6 +466,7 @@ export function App() {
         }
         setIfChanged(setProviderQuotas, pqWithAccounts.providers);
         setIfChanged(setAntigravityAccounts, pqWithAccounts.antigravity_accounts);
+        setIfChanged(setCodexAccounts, pqWithAccounts.codex_accounts);
         setIfChanged(setUsage, usg);
         setIfChanged(setKeys, ks);
         setIfChanged(setModels, mdls);
@@ -525,6 +529,8 @@ export function App() {
           setIfChanged(setIpQuotas, ipRes.ip_quotas);
           setIfChanged(setProviderQuotas, pqRes.providers);
           setIfChanged(setAntigravityAccounts, pqRes.antigravity_accounts);
+          setIfChanged(setCodexAccounts, pqRes.codex_accounts);
+          setIfChanged(setCodexAccounts, pqRes.codex_accounts);
           setIfChanged(setProvidersCatalog, provCat);
           if (ipRes.probe_status) {
             setIfChanged(setQuotaProbeStatus, ipRes.probe_status);
@@ -549,6 +555,7 @@ export function App() {
           setIfChanged(setIpQuotas, ipRes.ip_quotas);
           setIfChanged(setProviderQuotas, pqRes.providers);
           setIfChanged(setAntigravityAccounts, pqRes.antigravity_accounts);
+          setIfChanged(setCodexAccounts, pqRes.codex_accounts);
           if (ipRes.probe_status) {
             setIfChanged(setQuotaProbeStatus, ipRes.probe_status);
           }
@@ -1046,8 +1053,9 @@ export function App() {
     redirect_uri?: string;
     code_verifier?: string;
   }) {
-    await api.completeCodexOAuth(payload);
-    notify("Connected OpenAI Codex account");
+    const res = await api.completeCodexOAuth(payload);
+    setCodexAccounts(res.accounts);
+    notify("Connected OpenAI Codex account & synced rolling quotas");
     await loadAll({ silent: true });
   }
 
@@ -1056,9 +1064,43 @@ export function App() {
     email_hint?: string;
     refresh_token: string;
   }) {
-    await api.importCodexAccount(payload);
-    notify("Imported OpenAI Codex account");
+    const res = await api.importCodexAccount(payload);
+    setCodexAccounts(res.accounts);
+    notify("Imported OpenAI Codex account & synced rolling quotas");
     await loadAll({ silent: true });
+  }
+
+  async function handleRefreshCodexQuotas() {
+    try {
+      const res = await api.refreshCodexQuotas();
+      setCodexAccounts(res.accounts);
+      notify(`Refreshed rolling quotas for ${res.refreshed} OpenAI Codex account(s)`);
+      await loadAll({ silent: true });
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to refresh Codex quotas", true);
+    }
+  }
+
+  async function handleRefreshSingleCodexQuota(id: string) {
+    try {
+      const res = await api.refreshSingleCodexQuota(id);
+      setCodexAccounts(res.accounts);
+      notify("Synced OpenAI Codex rolling limits");
+      await loadAll({ silent: true });
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to sync Codex quota", true);
+    }
+  }
+
+  async function handleRedeemCodexCredit(id: string) {
+    try {
+      const res = await api.redeemCodexResetCredit(id);
+      setCodexAccounts(res.accounts);
+      notify("Successfully redeemed 1 reset credit! Cooldown cleared.");
+      await loadAll({ silent: true });
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to redeem reset credit", true);
+    }
   }
 
   async function handleUpdateAccountConnection(
@@ -1067,7 +1109,7 @@ export function App() {
   ) {
     try {
       await api.updateConnection(id, payload);
-      notify("Updated Antigravity account");
+      notify("Updated account connection");
       await loadAll({ silent: true });
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to update account", true);
@@ -1604,6 +1646,7 @@ export function App() {
                 models={models}
                 ipQuotas={ipQuotas}
                 antigravityAccounts={antigravityAccounts}
+                codexAccounts={codexAccounts}
                 initialProviderId={selectedProviderId}
                 onSelectProvider={handleSelectProvider}
                 lastQuotaSyncAt={lastQuotaSyncAt}
@@ -1627,6 +1670,9 @@ export function App() {
                 onPollCodexOAuth={api.pollCodexOAuth}
                 onCompleteCodexOAuth={handleCompleteCodexOAuth}
                 onImportCodexAccount={handleImportCodexAccount}
+                onRefreshCodexQuotas={handleRefreshCodexQuotas}
+                onRefreshSingleCodexQuota={handleRefreshSingleCodexQuota}
+                onRedeemCodexCredit={handleRedeemCodexCredit}
                 onUpdateAccountConnection={handleUpdateAccountConnection}
                 onDeleteAccountConnection={handleDeleteAccountConnection}
                 onCreateCustomProvider={handleCreateCustomProvider}
@@ -1665,6 +1711,7 @@ export function App() {
                 ipQuotas={ipQuotas}
                 proxies={proxies}
                 antigravityAccounts={antigravityAccounts}
+                codexAccounts={codexAccounts}
                 initialProviderId={selectedQuotaProviderId}
                 lastQuotaSyncAt={lastQuotaSyncAt}
                 quotaProbeStatus={quotaProbeStatus}
@@ -1680,6 +1727,9 @@ export function App() {
                 onUpdateProviderConfig={handleUpdateProviderConfig}
                 onRefreshAntigravityQuotas={handleRefreshAntigravityQuotas}
                 onRefreshSingleAntigravityQuota={handleRefreshSingleAntigravityQuota}
+                onRefreshCodexQuotas={handleRefreshCodexQuotas}
+                onRefreshSingleCodexQuota={handleRefreshSingleCodexQuota}
+                onRedeemCodexCredit={handleRedeemCodexCredit}
                 onUpdateAccountConnection={handleUpdateAccountConnection}
               />
             )}

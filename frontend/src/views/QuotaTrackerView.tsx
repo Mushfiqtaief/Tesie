@@ -23,6 +23,7 @@ import { ProbeSettingsBar } from "../components/ProbeSettingsBar";
 import { QuotaPageSkeleton } from "../components/Skeleton";
 import { ModelCapabilityBadges } from "../components/ModelCapabilityBadges";
 import { AntigravityPoolsGauges } from "../components/AntigravityPoolsGauges";
+import { CodexPoolsGauges } from "../components/CodexPoolsGauges";
 import { getModelCapabilities, getModelChipClasses } from "../utils/modelCapabilities";
 import {
   Button,
@@ -34,6 +35,7 @@ import {
 } from "../components/UiPrimitives";
 import type {
   AntigravityAccountView,
+  CodexAccountView,
   IpQuotaWithProxies,
   ProviderCatalogItem,
   ProviderQuotaSummary,
@@ -55,6 +57,7 @@ import {
 
 type IpPoolFilter = "all" | "active" | "cooling";
 type AgAccountFilter = "all" | "cooling" | "ready" | "disabled";
+type CodexAccountFilter = "all" | "cooling" | "ready" | "disabled";
 type QuotaViewMode = "table" | "list";
 type ExportScope = "ready" | "working" | "all";
 
@@ -97,7 +100,20 @@ function isAgAccountCooling(acct: AntigravityAccountView, nowMs: number): boolea
   );
 }
 
-
+function isCodexAccountCooling(acct: CodexAccountView, nowMs: number): boolean {
+  if (!acct.enabled) return false;
+  if (acct.status === "cooling") return true;
+  if (acct.cooldown_until && acct.cooldown_until > nowMs) return true;
+  if (acct.quota?.limit_reached) {
+    const targetMs = acct.quota.primary_window?.reset_at
+      ? acct.quota.primary_window.reset_at < 1e11
+        ? acct.quota.primary_window.reset_at * 1000
+        : acct.quota.primary_window.reset_at
+      : null;
+    if (targetMs && targetMs > nowMs) return true;
+  }
+  return false;
+}
 
 export const QuotaTrackerView = memo(function QuotaTrackerView({
   providers = [],
@@ -105,6 +121,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   ipQuotas,
   proxies = [],
   antigravityAccounts,
+  codexAccounts,
   initialProviderId,
   lastQuotaSyncAt,
   quotaProbeStatus,
@@ -121,6 +138,9 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   onUpdateProviderConfig,
   onRefreshAntigravityQuotas,
   onRefreshSingleAntigravityQuota,
+  onRefreshCodexQuotas,
+  onRefreshSingleCodexQuota,
+  onRedeemCodexCredit,
   onUpdateAccountConnection,
 }: {
   providers?: ProviderCatalogItem[];
@@ -128,6 +148,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   ipQuotas: IpQuotaWithProxies[];
   proxies?: ProxyBrief[];
   antigravityAccounts?: AntigravityAccountView[];
+  codexAccounts?: CodexAccountView[];
   initialProviderId?: string;
   lastQuotaSyncAt: number;
   quotaProbeStatus?: QuotaProbeStatus | null;
@@ -147,6 +168,9 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   ) => Promise<void>;
   onRefreshAntigravityQuotas?: () => Promise<void>;
   onRefreshSingleAntigravityQuota?: (id: string) => Promise<void>;
+  onRefreshCodexQuotas?: () => Promise<void>;
+  onRefreshSingleCodexQuota?: (id: string) => Promise<void>;
+  onRedeemCodexCredit?: (id: string) => Promise<void>;
   onUpdateAccountConnection?: (
     id: string,
     payload: { name?: string; enabled?: boolean; reset_cooldown?: boolean },
@@ -159,6 +183,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   const deferredSearch = useDeferredValue(search);
   const [ipFilter, setIpFilter] = useState<IpPoolFilter>("all");
   const [agFilter, setAgFilter] = useState<AgAccountFilter>("all");
+  const [codexFilter, setCodexFilter] = useState<CodexAccountFilter>("all");
   const [viewMode, setViewMode] = useState<QuotaViewMode>(() => readInitialViewMode());
   const [visibleBucketLimit, setVisibleBucketLimit] = useState(48);
   const [syncing, setSyncing] = useState(false);
@@ -167,6 +192,9 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   const [refreshingAgAll, setRefreshingAgAll] = useState(false);
   const [refreshingAgOne, setRefreshingAgOne] = useState<string | null>(null);
   const [togglingAgId, setTogglingAgId] = useState<string | null>(null);
+  const [refreshingCodexAll, setRefreshingCodexAll] = useState(false);
+  const [refreshingCodexOne, setRefreshingCodexOne] = useState<string | null>(null);
+  const [togglingCodexId, setTogglingCodexId] = useState<string | null>(null);
   const [expandedAccountIds, setExpandedAccountIds] = useState<Set<string>>(new Set());
   function toggleAccountExpanded(id: string) {
     setExpandedAccountIds((prev) => {
@@ -211,6 +239,8 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
 
   const agAccounts = antigravityAccounts ?? [];
   const hasAntigravityAccounts = agAccounts.length > 0;
+  const codexAccts = codexAccounts ?? [];
+  const hasCodexAccounts = codexAccts.length > 0;
 
   const hasShortCountdown = useMemo(() => {
     const refNow = Date.now();
@@ -225,8 +255,17 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
         if (withinWindow(mq.session_reset_at)) return true;
       }
     }
+    for (const acct of codexAccts) {
+      if (withinWindow(acct.cooldown_until)) return true;
+      const targetMs = acct.quota?.primary_window?.reset_at
+        ? acct.quota.primary_window.reset_at < 1e11
+          ? acct.quota.primary_window.reset_at * 1000
+          : acct.quota.primary_window.reset_at
+        : null;
+      if (withinWindow(targetMs)) return true;
+    }
     return false;
-  }, [ipQuotas, agAccounts]);
+  }, [ipQuotas, agAccounts, codexAccts]);
 
   const internalNowMs = useLiveClock(
     hasShortCountdown ? 1000 : 15_000,
@@ -238,7 +277,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
     if (!hasAntigravityAccounts && selectedProviderId === "antigravity") {
       setSelectedProviderId("opencode");
     }
-  }, [hasAntigravityAccounts, selectedProviderId]);
+    if (!hasCodexAccounts && selectedProviderId === "codex") {
+      setSelectedProviderId("opencode");
+    }
+  }, [hasAntigravityAccounts, hasCodexAccounts, selectedProviderId]);
 
   const qLower = deferredSearch.trim().toLowerCase();
 
@@ -288,6 +330,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   );
 
   const isAntigravity = hasAntigravityAccounts && selectedProviderId === "antigravity";
+  const isCodex = hasCodexAccounts && selectedProviderId === "codex";
   const isOvh = selectedProviderId === "ovh";
 
   const opencodeIpQuotas = useMemo(
@@ -384,6 +427,50 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
     };
   }, [agAccounts, agFilter, nowMs, qLower]);
 
+  const { codexDisabledCount, codexCoolingCount, codexReadyCount, filteredCodexAccounts } = useMemo(() => {
+    let disabledCount = 0;
+    let coolingCount = 0;
+    for (const acct of codexAccts) {
+      const disabled = !acct.enabled;
+      const cooling = isCodexAccountCooling(acct, nowMs);
+      if (disabled) disabledCount += 1;
+      else if (cooling) coolingCount += 1;
+    }
+    const filtered = codexAccts
+      .filter((acct) => {
+        const disabled = !acct.enabled;
+        const cooling = isCodexAccountCooling(acct, nowMs);
+        if (codexFilter === "cooling" && !cooling) return false;
+        if (codexFilter === "ready" && (disabled || cooling)) return false;
+        if (codexFilter === "disabled" && !disabled) return false;
+
+        if (!qLower) return true;
+        const matchAccount =
+          acct.name.toLowerCase().includes(qLower) ||
+          (acct.email || "").toLowerCase().includes(qLower) ||
+          (acct.plan_type || "").toLowerCase().includes(qLower);
+        const matchModel = (acct.quota?.model_usage ?? []).some(
+          (m) => m.model.toLowerCase().includes(qLower),
+        );
+        return matchAccount || matchModel;
+      })
+      .sort((a, b) => {
+        const aCool = isCodexAccountCooling(a, nowMs) ? 1 : 0;
+        const bCool = isCodexAccountCooling(b, nowMs) ? 1 : 0;
+        if (aCool !== bCool) return bCool - aCool;
+        const aDis = a.enabled ? 0 : 1;
+        const bDis = b.enabled ? 0 : 1;
+        if (aDis !== bDis) return aDis - bDis;
+        return a.name.localeCompare(b.name);
+      });
+    return {
+      codexDisabledCount: disabledCount,
+      codexCoolingCount: coolingCount,
+      codexReadyCount: Math.max(0, codexAccts.length - disabledCount - coolingCount),
+      filteredCodexAccounts: filtered,
+    };
+  }, [codexAccts, codexFilter, nowMs, qLower]);
+
   if (loading && providerQuotas.length === 0 && ipQuotas.length === 0) {
     return <QuotaPageSkeleton />;
   }
@@ -412,6 +499,18 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
       cooling_count: agAccounts.filter((a) => a.enabled && a.status === "cooldown").length,
     };
 
+  const codexSummary: ProviderQuotaSummary =
+    providerQuotas.find((p) => p.id === "codex") ?? {
+      id: "codex",
+      name: "OpenAI Codex",
+      description:
+        "5-Hour Session & 7-Day Rolling Quotas for ChatGPT Plus/Pro with automated credit redemption and model routing.",
+      strategy: "account",
+      unit_label: "Codex Account",
+      active_count: codexAccts.filter((a) => a.enabled && !isCodexAccountCooling(a, nowMs)).length,
+      cooling_count: codexAccts.filter((a) => a.enabled && isCodexAccountCooling(a, nowMs)).length,
+    };
+
   const ovhSummary: ProviderQuotaSummary =
     providerQuotas.find((p) => p.id === "ovh") ?? {
       id: "ovh",
@@ -427,13 +526,16 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   const providerTabs = [
     opencodeSummary,
     ...(hasAntigravityAccounts ? [antigravitySummary] : []),
+    ...(hasCodexAccounts ? [codexSummary] : []),
     ovhSummary,
   ];
   const activeProvider = isAntigravity
     ? antigravitySummary
-    : isOvh
-      ? ovhSummary
-      : opencodeSummary;
+    : isCodex
+      ? codexSummary
+      : isOvh
+        ? ovhSummary
+        : opencodeSummary;
   const activeCatalogProvider = providers.find((p) => p.id === activeProvider.id);
   const activeProbeEnabled =
     activeCatalogProvider?.config.probe_enabled ??
@@ -512,6 +614,46 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
       await onUpdateAccountConnection(id, { reset_cooldown: true });
     } finally {
       setTogglingAgId(null);
+    }
+  }
+
+  async function handleRefreshCodexAllClick() {
+    if (!onRefreshCodexQuotas) return;
+    setRefreshingCodexAll(true);
+    try {
+      await onRefreshCodexQuotas();
+    } finally {
+      setRefreshingCodexAll(false);
+    }
+  }
+
+  async function handleRefreshCodexSingleClick(id: string) {
+    if (!onRefreshSingleCodexQuota) return;
+    setRefreshingCodexOne(id);
+    try {
+      await onRefreshSingleCodexQuota(id);
+    } finally {
+      setRefreshingCodexOne(null);
+    }
+  }
+
+  async function handleToggleCodexEnabledClick(acct: CodexAccountView) {
+    if (!onUpdateAccountConnection) return;
+    setTogglingCodexId(acct.id);
+    try {
+      await onUpdateAccountConnection(acct.id, { enabled: !acct.enabled });
+    } finally {
+      setTogglingCodexId(null);
+    }
+  }
+
+  async function handleResetCodexCooldownClick(id: string) {
+    if (!onUpdateAccountConnection) return;
+    setTogglingCodexId(id);
+    try {
+      await onUpdateAccountConnection(id, { reset_cooldown: true });
+    } finally {
+      setTogglingCodexId(null);
     }
   }
 
@@ -647,14 +789,14 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                 </span>{" "}
                 ready
               </span>
-              {(isAntigravity ? activeProvider.cooling_count : realCoolingCount) > 0 && (
+              {(isAntigravity || isCodex ? activeProvider.cooling_count : realCoolingCount) > 0 && (
                 <>
                   <span>&middot;</span>
                   <span>
                     <span className="font-mono font-semibold text-[var(--warning)]">
-                      {isAntigravity ? activeProvider.cooling_count : realCoolingCount}
+                      {isAntigravity || isCodex ? activeProvider.cooling_count : realCoolingCount}
                     </span>{" "}
-                    {isAntigravity ? "cooling" : "queued"}
+                    {isAntigravity || isCodex ? "cooling" : "queued"}
                   </span>
                 </>
               )}
@@ -665,7 +807,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                 className="font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] hover:underline"
                 title={`Configure ${activeProvider.name} routing and proxy settings`}
               >
-                {isAntigravity
+                {isAntigravity || isCodex
                   ? `${routingStrategyLabel(
                       activeCatalogProvider?.config.routing_strategy ??
                         activeProvider.routing_strategy ??
@@ -702,17 +844,31 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                       ? agAccounts.length > 0 && onRefreshAntigravityQuotas
                         ? () => void handleRefreshAgAllClick()
                         : undefined
-                      : onProbeQuotasNow
-                        ? () => void onProbeQuotasNow()
-                        : () => void handleManualSync()
+                      : isCodex
+                        ? codexAccts.length > 0 && onRefreshCodexQuotas
+                          ? () => void handleRefreshCodexAllClick()
+                          : undefined
+                        : onProbeQuotasNow
+                          ? () => void onProbeQuotasNow()
+                          : () => void handleManualSync()
                   }
-                  probing={isAntigravity ? refreshingAgAll : isProbingLive || syncing}
+                  probing={
+                    isAntigravity
+                      ? refreshingAgAll
+                      : isCodex
+                        ? refreshingCodexAll
+                        : isProbingLive || syncing
+                  }
                   lastProbeAt={
                     isAntigravity
                       ? activeProvider.probe_status?.last_probe_at ??
                         agAccounts[0]?.quota?.fetched_at ??
                         null
-                      : quotaProbeStatus?.last_probe_at ?? lastQuotaSyncAt
+                      : isCodex
+                        ? activeProvider.probe_status?.last_probe_at ??
+                          codexAccts[0]?.quota?.fetched_at ??
+                          null
+                        : quotaProbeStatus?.last_probe_at ?? lastQuotaSyncAt
                   }
                   nowMs={nowMs}
                 />
@@ -738,6 +894,15 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                 variant="primary"
                 size="sm"
                 onClick={() => onOpenProviderSettings("antigravity")}
+              >
+                <Plus className="h-4 w-4" />
+                Connect account
+              </Button>
+            ) : isCodex ? (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => onOpenProviderSettings("codex")}
               >
                 <Plus className="h-4 w-4" />
                 Connect account
@@ -779,11 +944,13 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
             <input
               type="text"
               placeholder={
-                isAntigravity
-                  ? "Filter account, NODE, or model…"
-                  : isOvh
-                    ? "Filter OVH IP, NODE, or cooldown reason…"
-                    : "Filter IP, NODE, or cooldown reason…"
+                isCodex
+                  ? "Filter account or model…"
+                  : isAntigravity
+                    ? "Filter account, NODE, or model…"
+                    : isOvh
+                      ? "Filter OVH IP, NODE, or cooldown reason…"
+                      : "Filter IP, NODE, or cooldown reason…"
               }
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -792,7 +959,33 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {isAntigravity ? (
+            {isCodex ? (
+              <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+                {(
+                  [
+                    { id: "all", label: `All (${codexAccts.length})` },
+                    { id: "cooling", label: `Cooling (${codexCoolingCount})` },
+                    { id: "ready", label: `Ready (${codexReadyCount})` },
+                    ...(codexDisabledCount > 0
+                      ? [{ id: "disabled" as CodexAccountFilter, label: `Disabled (${codexDisabledCount})` }]
+                      : []),
+                  ] as Array<{ id: CodexAccountFilter; label: string }>
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setCodexFilter(f.id)}
+                    className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
+                      codexFilter === f.id
+                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            ) : isAntigravity ? (
               <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
                 {(
                   [
@@ -852,7 +1045,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
               <button
                 type="button"
                 onClick={() => handleChangeViewMode("table")}
-                title={isAntigravity ? "Grid cards view" : "Table view (4 items per line)"}
+                title={isAntigravity || isCodex ? "Grid cards view" : "Table view (4 items per line)"}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
                   viewMode === "table"
                     ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
@@ -865,7 +1058,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
               <button
                 type="button"
                 onClick={() => handleChangeViewMode("list")}
-                title={isAntigravity ? "Expanded row cards" : "List view (2 items per line)"}
+                title={isAntigravity || isCodex ? "Expanded row cards" : "List view (2 items per line)"}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
                   viewMode === "list"
                     ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
@@ -880,8 +1073,200 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
         </div>
       </section>
 
-      {/* ================= ANTIGRAVITY PER-ACCOUNT QUOTA VIEW (SEPARATE ACCOUNT CARDS) ================= */}
-      {isAntigravity ? (
+      {/* ================= OPENAI CODEX PER-ACCOUNT QUOTA VIEW ================= */}
+      {isCodex ? (
+        filteredCodexAccounts.length === 0 ? (
+          <EmptyState
+            icon={<UserCheck className="h-6 w-6" />}
+            title="No accounts match your filter"
+            description="Clear your search filter or manage connected OpenAI Codex accounts on the Providers page."
+          />
+        ) : (
+          <div
+            key={`codex-${viewMode}`}
+            className={
+              viewMode === "table"
+                ? "animate-tab-switch grid grid-cols-1 gap-4 xl:grid-cols-2"
+                : "animate-tab-switch space-y-3.5"
+            }
+          >
+            {filteredCodexAccounts.map((acct, idx) => {
+              const cooling = isCodexAccountCooling(acct, nowMs);
+              const resetAtMs = acct.quota?.primary_window?.reset_at
+                ? acct.quota.primary_window.reset_at < 1e11
+                  ? acct.quota.primary_window.reset_at * 1000
+                  : acct.quota.primary_window.reset_at
+                : acct.cooldown_until;
+
+              const cardSurface =
+                "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]";
+
+              return (
+                <article
+                  key={acct.id}
+                  className={`group relative overflow-hidden flex flex-col justify-between gap-3.5 rounded-2xl border p-4 sm:p-5 transition-colors duration-150 ${cardSurface} ${
+                    !acct.enabled ? "opacity-75" : ""
+                  }`}
+                >
+                  {/* Status Corner Ribbon */}
+                  {cooling ? (
+                    <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-amber-400 shadow-sm">
+                      <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+                      <span>Cooldown ({formatCountdown(resetAtMs, nowMs)})</span>
+                    </div>
+                  ) : !acct.enabled ? (
+                    <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-zinc-500/35 bg-zinc-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-zinc-400 shadow-sm">
+                      <span className="h-1.5 w-1.5 rounded-full bg-zinc-400" />
+                      <span>Disabled · Inactive</span>
+                    </div>
+                  ) : (
+                    <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-emerald-500/35 bg-emerald-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-emerald-400 shadow-sm">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]" />
+                      <span>Active · Serving Tokens</span>
+                    </div>
+                  )}
+
+                  {/* Header: Identity & Unified Action Toolbar */}
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 sm:pr-40">
+                    {/* Identity Column */}
+                    <div className="flex flex-col gap-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-md bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-xs font-semibold text-[var(--text-muted)]">
+                          #{idx + 1}
+                        </span>
+                        <span
+                          className="truncate text-[15px] font-semibold text-[var(--text-primary)]"
+                          title={acct.email || acct.name}
+                        >
+                          {acct.email || acct.name}
+                        </span>
+                        {acct.plan_type && (
+                          <span className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold uppercase text-emerald-400">
+                            {acct.plan_type}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Sync Metadata & Credit Count */}
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[var(--text-muted)]">
+                        <span>
+                          Synced{" "}
+                          {acct.quota?.fetched_at
+                            ? formatTimeAgo(acct.quota.fetched_at, nowMs)
+                            : "pending"}
+                        </span>
+                        {acct.quota?.reset_credits_available ? (
+                          <>
+                            <span>·</span>
+                            <span className="text-amber-400 font-medium">
+                              {acct.quota.reset_credits_available} credit
+                              {acct.quota.reset_credits_available > 1 ? "s" : ""}
+                            </span>
+                          </>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {/* Unified Action Toolbar */}
+                    <div className="flex shrink-0 items-center gap-1.5 self-start sm:self-center">
+                      {cooling && onUpdateAccountConnection && (
+                        <button
+                          type="button"
+                          onClick={() => void handleResetCodexCooldownClick(acct.id)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-400 hover:bg-amber-500/20 transition-colors"
+                          title="Clear account cooldown"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          <span>Reset</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={refreshingCodexOne === acct.id}
+                        onClick={() => void handleRefreshCodexSingleClick(acct.id)}
+                        className="inline-flex items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] transition-colors disabled:opacity-45"
+                        title="Sync quotas for this account"
+                        aria-label="Sync quotas"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${
+                            refreshingCodexOne === acct.id
+                              ? "animate-spin text-[var(--accent)]"
+                              : ""
+                          }`}
+                        />
+                      </button>
+
+                      {onUpdateAccountConnection && (
+                        <button
+                          type="button"
+                          disabled={togglingCodexId === acct.id}
+                          onClick={() => void handleToggleCodexEnabledClick(acct)}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                            acct.enabled
+                              ? "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+                              : "border-blue-500/30 bg-blue-500/10 text-blue-400 hover:bg-blue-500/20"
+                          }`}
+                        >
+                          {acct.enabled ? "Disable" : "Enable"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Quota Pools (5h Rolling Limit & Weekly Limit & Reset Credits) */}
+                  <CodexPoolsGauges
+                    acct={acct}
+                    nowMs={nowMs}
+                    onRedeemCredit={onRedeemCodexCredit}
+                  />
+
+                  {/* Model Quota Status chips */}
+                  {acct.quota?.model_usage && acct.quota.model_usage.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="text-xs font-medium text-[var(--text-muted)]">
+                        Model Quota Status ({acct.quota.model_usage.length})
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {acct.quota.model_usage.map((mu) => (
+                          <span
+                            key={mu.model}
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-mono text-[11px] border ${
+                              mu.available
+                                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                                : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                            }`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                mu.available ? "bg-emerald-400" : "bg-rose-400"
+                              }`}
+                            />
+                            <span>{mu.model}</span>
+                            {!mu.available && mu.available_at && (
+                              <span className="text-[10px] text-amber-400 font-sans">
+                                (
+                                {formatCountdown(
+                                  mu.available_at < 1e11
+                                    ? mu.available_at * 1000
+                                    : mu.available_at,
+                                  nowMs,
+                                )}
+                                )
+                              </span>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        )
+      ) : isAntigravity ? (
         filteredAgAccounts.length === 0 ? (
           <EmptyState
             icon={<UserCheck className="h-6 w-6" />}
@@ -980,7 +1365,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                   )}
 
                   {/* Header: Identity & Unified Action Toolbar */}
-                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 sm:pr-48">
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 sm:pr-40">
                     {/* Identity Column */}
                     <div className="flex flex-col gap-1.5 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
@@ -1479,7 +1864,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
         </div>
       )}
 
-      {!isAntigravity && filteredIpQuotas.length > visibleIpQuotas.length && (
+      {!isAntigravity && !isCodex && filteredIpQuotas.length > visibleIpQuotas.length && (
         <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
           <Button
             variant="secondary"

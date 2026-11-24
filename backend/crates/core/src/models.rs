@@ -248,6 +248,48 @@ pub struct AntigravityQuotaSnapshot {
     pub fetched_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CodexWindowQuota {
+    pub label: String,
+    pub used_percent: f64,
+    pub remaining_percent: f64,
+    #[serde(default)]
+    pub limit_window_seconds: Option<i64>,
+    #[serde(default)]
+    pub reset_after_seconds: Option<i64>,
+    #[serde(default)]
+    pub reset_at: Option<i64>,
+    #[serde(default)]
+    pub limit_reached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CodexModelQuotaEntry {
+    pub model: String,
+    pub available: bool,
+    #[serde(default)]
+    pub available_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CodexQuotaSnapshot {
+    pub plan_type: String,
+    pub limit_reached: bool,
+    #[serde(default)]
+    pub primary_window: Option<CodexWindowQuota>,
+    #[serde(default)]
+    pub secondary_window: Option<CodexWindowQuota>,
+    #[serde(default)]
+    pub code_review_window: Option<CodexWindowQuota>,
+    #[serde(default)]
+    pub spark_window: Option<CodexWindowQuota>,
+    #[serde(default)]
+    pub reset_credits_available: u32,
+    #[serde(default)]
+    pub model_usage: Vec<CodexModelQuotaEntry>,
+    pub fetched_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeyRecord {
     pub id: String,

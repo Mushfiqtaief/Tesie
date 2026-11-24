@@ -332,7 +332,7 @@ pub async fn start_codex_oauth_flow(
 
 pub async fn complete_codex_oauth_from_callback_or_code(
     store: &Store,
-    _mihomo: &Arc<MihomoController>,
+    mihomo: &Arc<MihomoController>,
     callback_or_code: &str,
     redirect_uri: Option<&str>,
     code_verifier: Option<&str>,
@@ -504,12 +504,14 @@ pub async fn complete_codex_oauth_from_callback_or_code(
         )
         .await?;
 
+    let _ = crate::codex::quota::fetch_codex_account_quota(store, mihomo, &conn).await;
+
     Ok(conn)
 }
 
 pub async fn import_codex_refresh_token(
     store: &Store,
-    _mihomo: &Arc<MihomoController>,
+    mihomo: &Arc<MihomoController>,
     label: Option<&str>,
     email_hint: Option<&str>,
     raw_refresh_token: &str,
@@ -609,6 +611,8 @@ pub async fn import_codex_refresh_token(
             &auth_json,
         )
         .await?;
+
+    let _ = crate::codex::quota::fetch_codex_account_quota(store, mihomo, &conn).await;
 
     Ok(conn)
 }
