@@ -8,7 +8,7 @@ use url::Url;
 use crate::provider_configs::ProviderConfigsRepo;
 use crate::{map_sqlx_err, now_ms};
 
-const RESERVED_PREFIXES: &[&str] = &["oc", "opencode", "ag", "antigravity", "combo"];
+const RESERVED_PREFIXES: &[&str] = &["oc", "opencode", "ag", "antigravity", "combo", "cx", "codex", "oa", "openai"];
 
 #[derive(Clone, Debug)]
 pub struct CustomProvidersRepo {

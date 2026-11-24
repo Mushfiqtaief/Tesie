@@ -10,11 +10,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tesie_core::{ProviderConnection, Result, TesRouteError};
 use tesie_proxy::MihomoController;
-use tesie_store::connections::CreateConnectionInput;
 use tesie_store::{now_ms, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
+use uuid::Uuid;
 
 use crate::antigravity::oauth::{OAuthSessionPollStatus, StartedOAuthFlow};
 
@@ -484,17 +484,24 @@ pub async fn complete_codex_oauth_from_callback_or_code(
 
     let auth_json = serde_json::to_string(&auth_data).map_err(|e| TesRouteError::Internal(e.to_string()))?;
 
+    let conn_id = if let Some(ref acc) = account_id {
+        format!("codex-{acc}")
+    } else if let Some(ref em) = email {
+        format!("codex-{}", &hex::encode(Sha256::digest(em.as_bytes()))[..16])
+    } else {
+        Uuid::new_v4().to_string()
+    };
+
     let conn = store
         .connections()
-        .create_connection(CreateConnectionInput {
-            provider_id: "codex".into(),
-            name,
-            email,
-            api_key: Some(access_token.to_string()),
-            auth_data_json: Some(auth_json),
-            proxy_node_id: None,
-            enabled: Some(true),
-        })
+        .upsert_oauth_connection(
+            &conn_id,
+            "codex",
+            &name,
+            email.as_deref(),
+            &access_token,
+            &auth_json,
+        )
         .await?;
 
     Ok(conn)
@@ -583,17 +590,24 @@ pub async fn import_codex_refresh_token(
 
     let auth_json = serde_json::to_string(&auth_data).map_err(|e| TesRouteError::Internal(e.to_string()))?;
 
+    let conn_id = if let Some(ref acc) = account_id {
+        format!("codex-{acc}")
+    } else if let Some(ref em) = final_email {
+        format!("codex-{}", &hex::encode(Sha256::digest(em.as_bytes()))[..16])
+    } else {
+        Uuid::new_v4().to_string()
+    };
+
     let conn = store
         .connections()
-        .create_connection(CreateConnectionInput {
-            provider_id: "codex".into(),
-            name,
-            email: final_email,
-            api_key: Some(access_token.to_string()),
-            auth_data_json: Some(auth_json),
-            proxy_node_id: None,
-            enabled: Some(true),
-        })
+        .upsert_oauth_connection(
+            &conn_id,
+            "codex",
+            &name,
+            final_email.as_deref(),
+            &access_token,
+            &auth_json,
+        )
         .await?;
 
     Ok(conn)

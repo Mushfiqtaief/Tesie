@@ -115,9 +115,9 @@ impl ConnectionsRepo {
         input: CreateConnectionInput,
     ) -> Result<ProviderConnection> {
         let provider_id = input.provider_id.trim().to_ascii_lowercase();
-        if provider_id != "opencode" && provider_id != "antigravity" {
+        if provider_id != "opencode" && provider_id != "antigravity" && provider_id != "codex" && provider_id != "openai" {
             return Err(TesRouteError::BadRequest(format!(
-                "unsupported provider_id {provider_id}; expected 'opencode' or 'antigravity'"
+                "unsupported provider_id {provider_id}; expected 'opencode', 'antigravity', 'codex', or 'openai'"
             )));
         }
         let name = input.name.trim().to_string();
