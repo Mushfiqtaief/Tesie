@@ -54,6 +54,7 @@ pub struct CodexEngine {
     last_error: Arc<Mutex<Option<(String, i64)>>>,
     oauth_sessions: Arc<Mutex<HashMap<String, OAuthSessionPollStatus>>>,
     pkce_store: Arc<Mutex<HashMap<String, (String, String)>>>,
+    listener_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct CodexStreamGuard {
@@ -80,6 +81,7 @@ impl CodexEngine {
             last_error: Arc::new(Mutex::new(None)),
             oauth_sessions: Arc::new(Mutex::new(HashMap::new())),
             pkce_store: Arc::new(Mutex::new(HashMap::new())),
+            listener_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -103,6 +105,7 @@ impl CodexEngine {
             self.mihomo.clone(),
             self.oauth_sessions.clone(),
             self.pkce_store.clone(),
+            self.listener_active.clone(),
         )
         .await
     }
@@ -123,6 +126,7 @@ impl CodexEngine {
             callback_or_code,
             redirect_uri,
             code_verifier,
+            Some(&self.pkce_store),
         )
         .await
     }

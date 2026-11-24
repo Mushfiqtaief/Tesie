@@ -127,44 +127,21 @@ pub fn extract_codex_account_info(
     (email, account_id, plan_type)
 }
 
-/// Starts an OpenAI Codex PKCE OAuth flow on port 1455 (falling back to dynamic port if busy).
+/// Starts an OpenAI Codex PKCE OAuth flow on fixed port 1455.
 pub async fn start_codex_oauth_flow(
     store: Store,
     mihomo: Arc<MihomoController>,
     sessions: Arc<std::sync::Mutex<HashMap<String, OAuthSessionPollStatus>>>,
     pkce_store: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
+    listener_active: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<StartedOAuthFlow> {
-    let listener = match TcpListener::bind(format!("127.0.0.1:{CODEX_FIXED_PORT}")).await {
-        Ok(l) => l,
-        Err(_) => TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| TesRouteError::Internal(format!("bind codex oauth callback port: {e}")))?,
-    };
-    let port = listener
-        .local_addr()
-        .map_err(|e| TesRouteError::Internal(format!("codex oauth callback addr: {e}")))?
-        .port();
-
-    let redirect_uri = format!("http://localhost:{port}{CODEX_CALLBACK_PATH}");
+    let redirect_uri = format!("http://localhost:{CODEX_FIXED_PORT}{CODEX_CALLBACK_PATH}");
     let (code_verifier, code_challenge) = generate_pkce();
     let state = random_hex(16);
 
-    let mut auth_url = Url::parse(CODEX_AUTH_URL)
-        .map_err(|e| TesRouteError::Internal(format!("parse codex auth url: {e}")))?;
-    auth_url
-        .query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", CODEX_CLIENT_ID)
-        .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("scope", CODEX_SCOPE)
-        .append_pair("code_challenge", &code_challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("id_token_add_organizations", "true")
-        .append_pair("codex_cli_simplified_flow", "true")
-        .append_pair("originator", "codex_cli_rs")
-        .append_pair("state", &state);
-
-    let auth_url_str = auth_url.to_string();
+    let auth_url_str = format!(
+        "{CODEX_AUTH_URL}?response_type=code&client_id={CODEX_CLIENT_ID}&redirect_uri=http%3A%2F%2Flocalhost%3A{CODEX_FIXED_PORT}%2Fauth%2Fcallback&scope=openid%20profile%20email%20offline_access&code_challenge={code_challenge}&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs&state={state}"
+    );
 
     {
         let mut guard = sessions.lock().unwrap();
@@ -184,133 +161,167 @@ pub async fn start_codex_oauth_flow(
         pguard.insert(state.clone(), (code_verifier.clone(), redirect_uri.clone()));
     }
 
-    let state_clone = state.clone();
-    let pkce_store_clone = pkce_store.clone();
-    let sessions_clone = sessions.clone();
-    let redirect_clone = redirect_uri.clone();
-
-    tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                let mut guard = sessions_clone.lock().unwrap();
-                if let Some(entry) = guard.get_mut(&state_clone)
-                    && entry.status == "pending"
-                {
-                    entry.status = "error".into();
-                    entry.error = Some("OAuth login timed out before callback arrived".into());
-                }
-                return;
+    if !listener_active.load(std::sync::atomic::Ordering::SeqCst) {
+        let listener = match TcpListener::bind(format!("127.0.0.1:{CODEX_FIXED_PORT}")).await {
+            Ok(l) => l,
+            Err(e) => {
+                return Err(TesRouteError::BadRequest(format!(
+                    "Port {CODEX_FIXED_PORT} is currently in use ({e}). OpenAI OAuth requires port {CODEX_FIXED_PORT}. Please free port {CODEX_FIXED_PORT} or use the 'Callback URL' / 'Import Token' tabs."
+                )));
             }
+        };
 
-            let accept_res = tokio::time::timeout(remaining, listener.accept()).await;
-            let Ok(Ok((mut stream, _))) = accept_res else {
-                let mut guard = sessions_clone.lock().unwrap();
-                if let Some(entry) = guard.get_mut(&state_clone)
-                    && entry.status == "pending"
-                {
-                    entry.status = "error".into();
-                    entry.error = Some("OAuth login timed out before callback arrived".into());
+        listener_active.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let sessions_clone = sessions.clone();
+        let pkce_store_clone = pkce_store.clone();
+        let listener_active_clone = listener_active.clone();
+
+        tokio::spawn(async move {
+            let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+            loop {
+                let remaining = idle_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    let has_pending = {
+                        let guard = sessions_clone.lock().unwrap();
+                        guard.values().any(|s| s.status == "pending")
+                    };
+                    if !has_pending {
+                        listener_active_clone.store(false, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                    {
+                        let mut guard = sessions_clone.lock().unwrap();
+                        for s in guard.values_mut() {
+                            if s.status == "pending" {
+                                s.status = "error".into();
+                                s.error = Some("OAuth login timed out before callback arrived".into());
+                            }
+                        }
+                    }
+                    listener_active_clone.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return;
                 }
-                return;
-            };
 
-            let mut buf = vec![0u8; 8192];
-            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
-                .await
-                .ok()
-                .and_then(std::result::Result::ok)
-                .unwrap_or(0);
-            if n == 0 {
-                continue;
-            }
+                let accept_res = tokio::time::timeout(remaining, listener.accept()).await;
+                let Ok(Ok((mut stream, _))) = accept_res else {
+                    continue;
+                };
 
-            let req_text = String::from_utf8_lossy(&buf[..n]);
-            let first_line = req_text.lines().next().unwrap_or("");
-            let path_query = first_line.split_whitespace().nth(1).unwrap_or("/");
+                idle_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
 
-            if path_query.starts_with("/favicon")
-                || (!path_query.contains("code=") && !path_query.contains("error="))
-            {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                    .await;
+                let mut buf = vec![0u8; 8192];
+                let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("");
+                let path_query = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                if path_query.starts_with("/favicon")
+                    || (!path_query.contains("code=") && !path_query.contains("error="))
+                {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = stream.shutdown().await;
+                    continue;
+                }
+
+                let full_cb = format!("http://localhost:{CODEX_FIXED_PORT}{path_query}");
+                let dummy_url = format!("http://localhost{path_query}");
+                let parsed_url = Url::parse(&dummy_url).ok();
+                let cb_state = parsed_url.as_ref().and_then(|u| {
+                    u.query_pairs().find(|(k, _)| k == "state").map(|(_, v)| v.to_string())
+                });
+
+                let (stored_verifier, stored_redirect) = if let Some(ref st) = cb_state {
+                    let guard = pkce_store_clone.lock().unwrap();
+                    guard.get(st).cloned().unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+
+                let effective_redirect = if !stored_redirect.is_empty() {
+                    stored_redirect
+                } else {
+                    format!("http://localhost:{CODEX_FIXED_PORT}{CODEX_CALLBACK_PATH}")
+                };
+
+                let outcome = complete_codex_oauth_from_callback_or_code(
+                    &store,
+                    &mihomo,
+                    &full_cb,
+                    Some(&effective_redirect),
+                    Some(&stored_verifier),
+                    Some(&pkce_store_clone),
+                )
+                .await;
+
+                let (html, status_entry) = match outcome {
+                    Ok(conn) => {
+                        let email_lbl = conn.email.clone().unwrap_or_else(|| conn.name.clone());
+                        let page = format!(
+                            "<!doctype html><html><head><meta charset='utf-8'><title>Tesie · OpenAI Codex Connected</title>\
+                             <style>body{{background:#09090b;color:#fafafa;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}}\
+                             .box{{border:1px solid #10b981;background:#062319;padding:32px 36px;border-radius:16px;max-width:440px;text-align:center}}\
+                             h1{{font-size:18px;margin:0 0 8px;color:#34d399}}p{{font-size:13px;color:#a7f3d0;margin:0}}</style></head>\
+                             <body><div class='box'><h1>OpenAI Codex Connected</h1><p>{email_lbl} is now linked to Tesie. Returning to Tesie…</p></div>\
+                             <script>setTimeout(()=>{{try{{window.close()}}catch(_){{}}}},800)</script></body></html>"
+                        );
+                        (
+                            page,
+                            OAuthSessionPollStatus {
+                                state: cb_state.clone().unwrap_or_default(),
+                                status: "completed".into(),
+                                connection_id: Some(conn.id),
+                                email: conn.email,
+                                error: None,
+                            },
+                        )
+                    }
+                    Err(err) => {
+                        let page = format!(
+                            "<!doctype html><html><head><meta charset='utf-8'><title>Tesie · OAuth Error</title>\
+                             <style>body{{background:#09090b;color:#fafafa;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}}\
+                             .box{{border:1px solid #3f1d1d;background:#181012;padding:32px 36px;border-radius:16px;max-width:460px;text-align:center}}\
+                             h1{{font-size:18px;margin:0 0 8px;color:#ef4444}}p{{font-size:13px;color:#d4d4d8;margin:0}}</style></head>\
+                             <body><div class='box'><h1>Codex OAuth Failed</h1><p>{err}</p></div></body></html>"
+                        );
+                        (
+                            page,
+                            OAuthSessionPollStatus {
+                                state: cb_state.clone().unwrap_or_default(),
+                                status: "error".into(),
+                                connection_id: None,
+                                email: None,
+                                error: Some(err.to_string()),
+                            },
+                        )
+                    }
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
                 let _ = stream.shutdown().await;
-                continue;
+
+                if let Some(ref st) = cb_state {
+                    let mut guard = sessions_clone.lock().unwrap();
+                    guard.insert(st.clone(), status_entry);
+                }
             }
-
-            let full_cb = format!("http://localhost:{port}{path_query}");
-            let (stored_verifier, _) = {
-                let guard = pkce_store_clone.lock().unwrap();
-                guard.get(&state_clone).cloned().unwrap_or_default()
-            };
-
-            let outcome = complete_codex_oauth_from_callback_or_code(
-                &store,
-                &mihomo,
-                &full_cb,
-                Some(&redirect_clone),
-                Some(&stored_verifier),
-            )
-            .await;
-
-            let (html, status_entry) = match outcome {
-                Ok(conn) => {
-                    let email_lbl = conn.email.clone().unwrap_or_else(|| conn.name.clone());
-                    let page = format!(
-                        "<!doctype html><html><head><meta charset='utf-8'><title>Tesie · OpenAI Codex Connected</title>\
-                         <style>body{{background:#09090b;color:#fafafa;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}}\
-                         .box{{border:1px solid #10b981;background:#062319;padding:32px 36px;border-radius:16px;max-width:440px;text-align:center}}\
-                         h1{{font-size:18px;margin:0 0 8px;color:#34d399}}p{{font-size:13px;color:#a7f3d0;margin:0}}</style></head>\
-                         <body><div class='box'><h1>OpenAI Codex Connected</h1><p>{email_lbl} is now linked to Tesie. Returning to Tesie…</p></div>\
-                         <script>setTimeout(()=>{{try{{window.close()}}catch(_){{}}}},800)</script></body></html>"
-                    );
-                    (
-                        page,
-                        OAuthSessionPollStatus {
-                            state: state_clone.clone(),
-                            status: "completed".into(),
-                            connection_id: Some(conn.id),
-                            email: conn.email,
-                            error: None,
-                        },
-                    )
-                }
-                Err(err) => {
-                    let page = format!(
-                        "<!doctype html><html><head><meta charset='utf-8'><title>Tesie · OAuth Error</title>\
-                         <style>body{{background:#09090b;color:#fafafa;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}}\
-                         .box{{border:1px solid #3f1d1d;background:#181012;padding:32px 36px;border-radius:16px;max-width:460px;text-align:center}}\
-                         h1{{font-size:18px;margin:0 0 8px;color:#ef4444}}p{{font-size:13px;color:#d4d4d8;margin:0}}</style></head>\
-                         <body><div class='box'><h1>Codex OAuth Failed</h1><p>{err}</p></div></body></html>"
-                    );
-                    (
-                        page,
-                        OAuthSessionPollStatus {
-                            state: state_clone.clone(),
-                            status: "error".into(),
-                            connection_id: None,
-                            email: None,
-                            error: Some(err.to_string()),
-                        },
-                    )
-                }
-            };
-
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                html.len(),
-                html
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
-            let _ = stream.shutdown().await;
-
-            let mut guard = sessions_clone.lock().unwrap();
-            guard.insert(state_clone.clone(), status_entry);
-            return;
-        }
-    });
+        });
+    }
 
     Ok(StartedOAuthFlow {
         auth_url: auth_url_str,
@@ -325,9 +336,10 @@ pub async fn complete_codex_oauth_from_callback_or_code(
     callback_or_code: &str,
     redirect_uri: Option<&str>,
     code_verifier: Option<&str>,
+    pkce_store: Option<&Arc<std::sync::Mutex<HashMap<String, (String, String)>>>>,
 ) -> Result<ProviderConnection> {
     let clean = callback_or_code.trim();
-    let (code, inferred_redirect) = if clean.contains("://") || clean.contains("code=") {
+    let (code, inferred_redirect, inferred_state) = if clean.contains("://") || clean.contains("code=") {
         let dummy = if clean.starts_with('/') {
             format!("http://localhost{clean}")
         } else {
@@ -361,17 +373,34 @@ pub async fn complete_codex_oauth_from_callback_or_code(
                 parsed.path().to_string()
             }
         );
-        (code, Some(red))
+        let state = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.to_string());
+        (code, Some(red), state)
     } else {
-        (clean.to_string(), None)
+        (clean.to_string(), None, None)
     };
 
-    let effective_redirect = redirect_uri
-        .map(String::from)
-        .or(inferred_redirect)
-        .unwrap_or_else(|| format!("http://localhost:{CODEX_FIXED_PORT}{CODEX_CALLBACK_PATH}"));
+    let mut verifier = code_verifier.unwrap_or("").to_string();
+    let mut effective_redirect = redirect_uri.map(String::from).or(inferred_redirect);
 
-    let verifier = code_verifier.unwrap_or("");
+    if verifier.is_empty()
+        && let Some(ref st) = inferred_state
+        && let Some(store_arc) = pkce_store
+    {
+        if let Ok(guard) = store_arc.lock() {
+            if let Some((stored_v, stored_red)) = guard.get(st) {
+                verifier = stored_v.clone();
+                if effective_redirect.is_none() || effective_redirect.as_deref() == Some("") {
+                    effective_redirect = Some(stored_red.clone());
+                }
+            }
+        }
+    }
+
+    let effective_redirect = effective_redirect
+        .unwrap_or_else(|| format!("http://localhost:{CODEX_FIXED_PORT}{CODEX_CALLBACK_PATH}"));
 
     let form_builder = Url::parse_with_params(
         "http://x",
@@ -380,7 +409,7 @@ pub async fn complete_codex_oauth_from_callback_or_code(
             ("client_id", CODEX_CLIENT_ID),
             ("code", code.as_str()),
             ("redirect_uri", effective_redirect.as_str()),
-            ("code_verifier", verifier),
+            ("code_verifier", verifier.as_str()),
         ],
     )
     .map_err(|e| TesRouteError::Internal(e.to_string()))?;
