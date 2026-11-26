@@ -463,10 +463,8 @@ impl AntigravityEngine {
                 .get(&conn.id)
                 .map(String::as_str)
                 .unwrap_or("DIRECT");
-            if refresh_account_quota(&self.store, &self.mihomo, &conn, Some(proxy_name))
-                .await
-                .is_ok()
-            {
+            if let Ok(snap) = refresh_account_quota(&self.store, &self.mihomo, &conn, Some(proxy_name)).await {
+                self.clear_model_cooldowns_for_available_models(&conn.id, &snap);
                 refreshed += 1;
             }
         }
@@ -488,6 +486,7 @@ impl AntigravityEngine {
             .await?
             .ok_or_else(|| TesRouteError::NotFound(format!("account {conn_id} not found")))?;
         let snap = refresh_account_quota(&self.store, &self.mihomo, &conn, None).await?;
+        self.clear_model_cooldowns_for_available_models(&conn.id, &snap);
         if let Ok(mut lp) = self.last_probe_at.lock() {
             *lp = Some(now_ms());
         }
@@ -530,15 +529,6 @@ impl AntigravityEngine {
         }
         let (canon_id, _) = canonical_antigravity_model(raw_model_id);
         let wire_key = wire_model.to_ascii_lowercase();
-        if let Ok(mut locks) = self.model_locks.lock() {
-            locks.retain(|_, &mut until| until > now);
-            if locks.contains_key(&(conn.id.clone(), canon_id.clone()))
-                || locks.contains_key(&(conn.id.clone(), wire_key))
-            {
-                return AccountModelAvailability::NoQuota;
-            }
-        }
-
         if let Some(raw) = conn.quota_json.as_deref()
             && let Ok(raw_snap) = serde_json::from_str::<AntigravityQuotaSnapshot>(raw)
         {
@@ -556,6 +546,23 @@ impl AntigravityEngine {
                 {
                     return AccountModelAvailability::NoQuota;
                 }
+                // If official Google quota is verified positive (> 0.0%), auto-clear any stale
+                // in-memory quota locks for this model so transient 429 bursts never falsely block traffic.
+                if entry.remaining_percentage > 0.0 && now.saturating_sub(snap.fetched_at) < 600_000 {
+                    if let Ok(mut locks) = self.model_locks.lock() {
+                        locks.remove(&(conn.id.clone(), canon_id.clone()));
+                        locks.remove(&(conn.id.clone(), wire_key.clone()));
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut locks) = self.model_locks.lock() {
+            locks.retain(|_, &mut until| until > now);
+            if locks.contains_key(&(conn.id.clone(), canon_id.clone()))
+                || locks.contains_key(&(conn.id.clone(), wire_key))
+            {
+                return AccountModelAvailability::NoQuota;
             }
         }
 
@@ -638,6 +645,27 @@ impl AntigravityEngine {
         if let Ok(mut locks) = self.model_locks.lock() {
             locks.remove(&(conn_id.to_string(), canon_id));
             locks.remove(&(conn_id.to_string(), raw_or_wire_model.to_ascii_lowercase()));
+        }
+    }
+
+    pub fn clear_model_cooldowns_for_available_models(
+        &self,
+        conn_id: &str,
+        snap: &AntigravityQuotaSnapshot,
+    ) {
+        let now = now_ms();
+        for entry in &snap.models {
+            if entry.unlocked
+                && (entry.remaining_percentage > 0.0 || entry.reset_at.is_some_and(|r| r <= now))
+            {
+                let (canon_id, _) = canonical_antigravity_model(&entry.model);
+                if let Ok(mut failures) = self.model_failures.lock() {
+                    failures.remove(&(conn_id.to_string(), canon_id.clone()));
+                }
+                if let Ok(mut locks) = self.model_locks.lock() {
+                    locks.remove(&(conn_id.to_string(), canon_id));
+                }
+            }
         }
     }
 
@@ -733,9 +761,11 @@ impl AntigravityEngine {
                     .unwrap_or("DIRECT");
                 if let Ok(snap) =
                     refresh_account_quota(&self.store, &self.mihomo, acct, Some(p_name)).await
-                    && let Ok(raw_json) = serde_json::to_string(&snap)
                 {
-                    acct.quota_json = Some(raw_json);
+                    self.clear_model_cooldowns_for_available_models(&acct.id, &snap);
+                    if let Ok(raw_json) = serde_json::to_string(&snap) {
+                        acct.quota_json = Some(raw_json);
+                    }
                 }
             }
         }
@@ -756,13 +786,36 @@ impl AntigravityEngine {
         let check_now = now_ms();
         let mut eligible_accounts: Vec<ProviderConnection> = Vec::new();
         let mut failure_cooldown_untils: Vec<i64> = Vec::new();
-        for acct in accounts {
-            match self.check_account_model_availability(&acct, &wire_model, &parsed.model_id, check_now) {
-                AccountModelAvailability::Ready => eligible_accounts.push(acct),
+        for acct in &accounts {
+            match self.check_account_model_availability(acct, &wire_model, &parsed.model_id, check_now) {
+                AccountModelAvailability::Ready => eligible_accounts.push(acct.clone()),
                 AccountModelAvailability::FailureCooldown { until } => {
                     failure_cooldown_untils.push(until);
                 }
                 AccountModelAvailability::NoQuota => {}
+            }
+        }
+
+        // If all accounts are in a short failure cooldown (<= 6 seconds),
+        // pause briefly to let the cooldown expire instead of abruptly rejecting the request!
+        if eligible_accounts.is_empty() {
+            if let Some(soonest) = failure_cooldown_untils.iter().copied().min() {
+                let wait_ms = (soonest - check_now).max(0);
+                if wait_ms <= 6_000 {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(wait_ms as u64)).await;
+                    let recheck_now = now_ms();
+                    eligible_accounts.clear();
+                    failure_cooldown_untils.clear();
+                    for acct in &accounts {
+                        match self.check_account_model_availability(acct, &wire_model, &parsed.model_id, recheck_now) {
+                            AccountModelAvailability::Ready => eligible_accounts.push(acct.clone()),
+                            AccountModelAvailability::FailureCooldown { until } => {
+                                failure_cooldown_untils.push(until);
+                            }
+                            AccountModelAvailability::NoQuota => {}
+                        }
+                    }
+                }
             }
         }
 
@@ -933,7 +986,7 @@ impl AntigravityEngine {
                             proxy_name: proxy.name.clone(),
                             method: "POST".to_string(),
                             fingerprint: "standard".to_string(),
-                            timeout_ms: 25_000,
+                            timeout_ms: 120_000,
                             upstream_authorization: Some(format!("Bearer {}", auth.access_token)),
                             headers: vec![
                                 ("Content-Type".into(), "application/json".into()),
@@ -1295,13 +1348,16 @@ impl AntigravityEngine {
                     *self.last_error_at.lock().unwrap() = Some(err_ts);
 
                     if !account_tos_disabled {
-                        let _ = refresh_account_quota(
+                        if let Ok(snap) = refresh_account_quota(
                             &self.store,
                             &self.mihomo,
                             account,
                             Some(&proxy.name),
                         )
-                        .await;
+                        .await
+                        {
+                            self.clear_model_cooldowns_for_available_models(&account.id, &snap);
+                        }
                     }
                     last_err_msg = Some(format!("[{status}] {err_body}"));
                     move_to_next_account = true;
@@ -1593,14 +1649,28 @@ fn is_quota_exhaustion_error(status: u16, body: &str) -> bool {
         || lower.contains("exhausted your capacity")
         || lower.contains("insufficient_quota")
         || lower.contains("quota_exhausted")
-        || lower.contains("quota exceeded")
         || lower.contains("free usage limit")
         || lower.contains("freeusagelimiterror")
     {
         return true;
     }
-    // Google `429 RESOURCE_EXHAUSTED` with `quota` or explicit long reset delay (> 60s)
-    status == 429 && lower.contains("quota")
+    // Only treat 429 as full quota exhaustion if Google explicitly indicates quotaResetTimeStamp
+    // or daily quota expiration. Note that generic 429 messages like
+    // "Resource has been exhausted (e.g. check quota)." are merely transient concurrency bursts,
+    // which recover in seconds and should NOT be locked out for 30 minutes!
+    if status == 429 {
+        if lower.contains("quotaresettimestamp") {
+            return true;
+        }
+        if lower.contains("daily quota")
+            || lower.contains("per-day quota")
+            || lower.contains("daily limit")
+            || lower.contains("quota exceeded")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_google_quota_reset_ms(err_body: &str, now_ms: i64) -> Option<i64> {
@@ -1704,6 +1774,36 @@ mod tests {
 
         assert!(is_account_service_disabled(
             r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"This service has been disabled in this account for violation of Terms of Service."}}"#
+        ));
+
+        // Generic 429 burst does NOT trigger 30m quota exhaustion
+        assert!(!is_quota_exhaustion_error(
+            429,
+            r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#
+        ));
+        // Explicit quotaResetTimeStamp does trigger quota exhaustion
+        assert!(is_quota_exhaustion_error(
+            429,
+            r#"{"error":{"code":429,"message":"Quota exceeded","details":[{"metadata":{"quotaResetTimeStamp":"2026-11-26T18:00:00Z"}}]}}"#
+        ));
+
+        // Quota snapshot with positive remaining percentage unblocks model locks
+        engine.record_model_quota_block("acct1", "gemini-3.8-flash", "quota exceeded", t0);
+        let test_snap = AntigravityQuotaSnapshot {
+            fetched_at: t0 + 100,
+            models: vec![tesie_core::AntigravityModelQuotaEntry {
+                model: "gemini-3.8-flash".into(),
+                display_name: "Gemini 3.8 Flash".into(),
+                remaining_percentage: 85.0,
+                unlocked: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        engine.clear_model_cooldowns_for_available_models("acct1", &test_snap);
+        assert!(matches!(
+            engine.check_account_model_availability(&fake_conn, "gemini-3.8-flash-high", "gemini-3.8-flash", t0 + 200),
+            AccountModelAvailability::Ready
         ));
 
         let make_acct = |id: &str| ProviderConnection {
