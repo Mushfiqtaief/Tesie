@@ -346,7 +346,11 @@ export const CombosView = memo(function CombosView({
           ? `ag/${m.id}`
           : m.owned_by === "ovh"
             ? `ovh/${m.id}`
-            : `oc/${m.id}`;
+            : m.owned_by === "codex"
+              ? `cx/${m.id}`
+              : m.owned_by === "openai"
+                ? `oa/${m.id}`
+                : `oc/${m.id}`;
       if (map.has(prefixedId)) continue;
       const provInfo = resolveModelProviderInfo(prefixedId, m, providers, providerIndexMaps);
       const meta: CatalogModelMeta = {

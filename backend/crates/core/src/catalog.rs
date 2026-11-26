@@ -539,6 +539,24 @@ pub fn is_openai_model(model_id: &str) -> bool {
 
 pub fn resolve_provider_for_model(parsed: &ParsedModel) -> ProviderKind {
     if let Some(p) = parsed.provider_hint {
+        // If the provider hint is OpenCodeFree, but the target model is actually a Codex,
+        // Antigravity, OVH, or OpenAI model (for example, from a combo or tool that used
+        // generic "oc/" prefixing by mistake), re-route to the true provider because
+        // OpenCode Free cannot serve those models without API keys.
+        if p == ProviderKind::OpenCodeFree {
+            if is_codex_model(&parsed.model_id) {
+                return ProviderKind::Codex;
+            }
+            if is_antigravity_model(&parsed.model_id) {
+                return ProviderKind::Antigravity;
+            }
+            if is_ovh_model(&parsed.model_id) {
+                return ProviderKind::Ovh;
+            }
+            if is_openai_model(&parsed.model_id) {
+                return ProviderKind::OpenAi;
+            }
+        }
         return p;
     }
     if is_codex_model(&parsed.model_id) {
@@ -1518,5 +1536,15 @@ mod tests {
         assert_eq!(canonical_codex_model("sol").0, "gpt-6.1-sol");
         assert_eq!(canonical_codex_model("gpt-5").0, "gpt-5.6-sol");
         assert_eq!(canonical_codex_model("codex/gpt-6.1-terra").0, "gpt-6.1-terra");
+
+        // Verify oc/ prefixed codex model correctly routes to Codex provider
+        let p_oc_codex = parse_model_spec("oc/gpt-6.1-sol(auto)");
+        assert_eq!(p_oc_codex.provider_hint, Some(ProviderKind::OpenCodeFree));
+        assert_eq!(resolve_provider_for_model(&p_oc_codex), ProviderKind::Codex);
+
+        // Verify oc/ prefixed antigravity model correctly routes to Antigravity provider
+        let p_oc_ag = parse_model_spec("oc/claude-opus-4-6-thinking");
+        assert_eq!(p_oc_ag.provider_hint, Some(ProviderKind::OpenCodeFree));
+        assert_eq!(resolve_provider_for_model(&p_oc_ag), ProviderKind::Antigravity);
     }
 }

@@ -25,7 +25,7 @@ use crate::opencode::executor::{
     extract_dial_phase, ActiveRequestInfo, AttemptLeg, ProviderRequest, ProviderStreamResponse,
 };
 use crate::opencode::fingerprint::ToolRenameMap;
-use crate::translator::chat_responses::chat_request_to_responses;
+use crate::translator::translate_request;
 use crate::translator::sse::{pre_commit_sse_response, SsePreCommit};
 use crate::translator::StreamTranslator;
 
@@ -294,8 +294,13 @@ impl CodexEngine {
 
         let (canonical_model, _) = tesie_core::catalog::canonical_codex_model(&parsed.model_id);
 
-        // Convert Chat Completions body to Responses API payload
-        let responses_body = chat_request_to_responses(&canonical_model, &req.body);
+        // Convert incoming request body (AnthropicMessages, OpenAiChat, or OpenAiResponses) to Responses API payload
+        let responses_body = translate_request(
+            req.source_format,
+            WireFormat::OpenAiResponses,
+            &canonical_model,
+            &req.body,
+        );
         let body_bytes = Bytes::from(serde_json::to_vec(&responses_body).unwrap_or_default());
 
         for conn in ready {

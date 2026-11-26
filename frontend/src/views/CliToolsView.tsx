@@ -269,6 +269,8 @@ export const CliToolsView = memo(function CliToolsView({
             if (m.id.includes("/")) return m.id;
             if (m.owned_by === "antigravity") return `ag/${m.id}`;
             if (m.owned_by === "ovh") return `ovh/${m.id}`;
+            if (m.owned_by === "codex") return `cx/${m.id}`;
+            if (m.owned_by === "openai") return `oa/${m.id}`;
             return `oc/${m.id}`;
           }),
       ),
@@ -331,7 +333,21 @@ export const CliToolsView = memo(function CliToolsView({
         label: `Antigravity: ${m.id}`,
       }));
 
-    return { combosGroup, ovhGroup, ocGroup, agGroup };
+    const codexGroup = models
+      .filter((m) => m.owned_by === "codex")
+      .map((m) => ({
+        value: `cx/${m.id}`,
+        label: `Codex: ${m.display_name || m.id}`,
+      }));
+
+    const openAiGroup = models
+      .filter((m) => m.owned_by === "openai")
+      .map((m) => ({
+        value: `oa/${m.id}`,
+        label: `OpenAI: ${m.display_name || m.id}`,
+      }));
+
+    return { combosGroup, codexGroup, openAiGroup, ovhGroup, ocGroup, agGroup };
   }, [comboNames, models]);
 
   // Hydrate API key default
@@ -2371,6 +2387,20 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                           ))}
                         </optgroup>
                       )}
+                      {targetModelOptions.codexGroup.length > 0 && (
+                        <optgroup label="OpenAI Codex (GPT-6 & GPT-5)">
+                          {targetModelOptions.codexGroup.map((c) => (
+                            <option key={c.value} value={c.value}>{c.label}</option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {targetModelOptions.openAiGroup.length > 0 && (
+                        <optgroup label="OpenAI Standard">
+                          {targetModelOptions.openAiGroup.map((c) => (
+                            <option key={c.value} value={c.value}>{c.label}</option>
+                          ))}
+                        </optgroup>
+                      )}
                       {targetModelOptions.ovhGroup.length > 0 && (
                         <optgroup label="OVHcloud (DeepSeek & Qwen)">
                           {targetModelOptions.ovhGroup.map((c) => (
@@ -2486,6 +2516,20 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                                 ))}
                               </optgroup>
                             )}
+                            {targetModelOptions.codexGroup.length > 0 && (
+                              <optgroup label="OpenAI Codex (GPT-6 & GPT-5)">
+                                {targetModelOptions.codexGroup.map((c) => (
+                                  <option key={c.value} value={c.value}>{c.label}</option>
+                                ))}
+                              </optgroup>
+                            )}
+                            {targetModelOptions.openAiGroup.length > 0 && (
+                              <optgroup label="OpenAI Standard">
+                                {targetModelOptions.openAiGroup.map((c) => (
+                                  <option key={c.value} value={c.value}>{c.label}</option>
+                                ))}
+                              </optgroup>
+                            )}
                             {targetModelOptions.ovhGroup.length > 0 && (
                               <optgroup label="OVHcloud (DeepSeek & Qwen)">
                                 {targetModelOptions.ovhGroup.map((c) => (
@@ -2563,6 +2607,12 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                   >
                     <option value="">Select Target Model / Combo...</option>
                     {targetModelOptions.combosGroup.map((c) => (
+                      <option key={c.value} value={c.value}>{c.label}</option>
+                    ))}
+                    {targetModelOptions.codexGroup.map((c) => (
+                      <option key={c.value} value={c.value}>{c.label}</option>
+                    ))}
+                    {targetModelOptions.openAiGroup.map((c) => (
                       <option key={c.value} value={c.value}>{c.label}</option>
                     ))}
                     {targetModelOptions.ovhGroup.map((c) => (

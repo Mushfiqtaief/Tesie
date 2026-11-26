@@ -35,6 +35,9 @@ interface ChatMessageItem {
 function formatModelSpec(m: OpenAiModelEntry) {
   if (m.id.includes("/") || m.owned_by === "combo") return m.id;
   if (m.owned_by === "antigravity") return `ag/${m.id}`;
+  if (m.owned_by === "ovh") return `ovh/${m.id}`;
+  if (m.owned_by === "codex") return `cx/${m.id}`;
+  if (m.owned_by === "openai") return `oa/${m.id}`;
   return `oc/${m.id}`;
 }
 
