@@ -431,12 +431,12 @@ impl OpenCodeEngine {
             .list_for_provider_config(&oc_cfg)
             .await?;
 
-        for node in &proxies {
-            self.store
-                .quotas()
-                .ensure_ip_quota_row(&node.ip_key(), &settings, now)
-                .await?;
-        }
+        // One bulk INSERT for the whole selection instead of one statement per node.
+        let ip_keys: Vec<String> = proxies.iter().map(|p| p.ip_key()).collect();
+        self.store
+            .quotas()
+            .ensure_ip_quota_rows_bulk(&ip_keys, &settings, now)
+            .await?;
 
         let all_quotas = self.store.quotas().list_ip_quotas().await?;
         let quota_map: HashMap<String, _> = all_quotas
@@ -724,7 +724,7 @@ impl OpenCodeEngine {
             .map(|c| c.probe_interval_sec.clamp(5, 86_400) * 1000)
             .unwrap_or((QUOTA_PROBE_INTERVAL_SEC as i64) * 1000);
 
-        let proxies = self.store.proxies().list_proxies().await?;
+        let proxies = self.store.proxies().list_proxies_lean().await?;
         let mihomo_states = self.mihomo.fetch_proxy_states().await?;
         let candidate_proxy = proxies.into_iter().find(|p| {
             p.ip_key() == ip_key

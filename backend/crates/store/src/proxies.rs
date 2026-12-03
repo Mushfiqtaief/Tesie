@@ -132,7 +132,9 @@ impl ProxiesRepo {
     }
 
     pub async fn list_for_mode(&self, proxy_mode: &str) -> Result<Vec<ProxyNode>> {
-        let all = self.list_proxies().await?;
+        // Quota/selection consumers only need identity fields (id/name/ip_key/
+        // enabled/is_direct/alive), so skip the heavy raw_outbound_json blobs.
+        let all = self.list_proxies_lean().await?;
         let external_only: Vec<ProxyNode> = all
             .iter()
             .filter(|p| p.enabled && !p.is_direct)
@@ -164,7 +166,10 @@ impl ProxiesRepo {
     /// - `"direct"` / `"none"`: `DIRECT` outbound only (no proxy)
     /// - Legacy `"pool_strict"` / `"pool_with_direct"`: preserved for backwards compatibility
     pub async fn list_for_provider_config(&self, cfg: &ProviderConfig) -> Result<Vec<ProxyNode>> {
-        let all = self.list_proxies().await?;
+        // Routing/quota consumers only need identity fields; only mihomo config
+        // generation (which uses `list_proxies`) reads raw_outbound_json. Keep a
+        // 12k+ pool scan off megabytes of outbound JSON per call.
+        let all = self.list_proxies_lean().await?;
         let direct_nodes: Vec<ProxyNode> = all
             .iter()
             .filter(|p| p.enabled && p.is_direct)

@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
@@ -11,9 +13,16 @@ use crate::proxies::ProxiesRepo;
 use crate::settings::SettingsRepo;
 use crate::{map_sqlx_err, now_ms};
 
+/// Minimum interval between window-reset UPDATE scans (see
+/// [`QuotasRepo::refresh_windows_and_cooldowns`]).
+const REFRESH_GATE_MS: i64 = 1_000;
+
 #[derive(Clone, Debug)]
 pub struct QuotasRepo {
     pool: SqlitePool,
+    /// Shared across clones of the same store, so concurrent request paths
+    /// funnel into one refresh cadence per database.
+    last_refresh_ms: Arc<AtomicI64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -34,7 +43,10 @@ pub struct UpdateIpQuotaLimitsInput {
 
 impl QuotasRepo {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            last_refresh_ms: Arc::new(AtomicI64::new(0)),
+        }
     }
 
     pub async fn ensure_ip_quota_row(
@@ -155,6 +167,16 @@ impl QuotasRepo {
     }
 
     pub async fn refresh_windows_and_cooldowns(&self, now: i64) -> Result<()> {
+        // Time-gate the write: every concurrent request and status poll funnels
+        // through this UPDATE, and a matching-0-rows UPDATE still takes a SQLite
+        // write lock. Window resets only need ~second granularity, so run the
+        // scan at most once per second process-wide.
+        let last = self.last_refresh_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < REFRESH_GATE_MS {
+            return Ok(());
+        }
+        self.last_refresh_ms.store(now, Ordering::Relaxed);
+
         sqlx::query(
             "UPDATE ip_quotas
              SET window_started_at = ?, requests_in_window = 0, tokens_in_window = 0, updated_at = ?
@@ -339,10 +361,11 @@ impl QuotasRepo {
         F: Fn(&ProxyNode) -> bool,
     {
         let settings = SettingsRepo::new(self.pool.clone()).get_settings().await?;
-        for node in &proxies {
-            self.ensure_ip_quota_row(&node.ip_key(), &settings, now)
-                .await?;
-        }
+        // One bulk INSERT for the whole pool instead of one statement per node;
+        // a 12k+ proxy pool cannot afford 12k sequential round trips per request.
+        let ip_keys: Vec<String> = proxies.iter().map(|p| p.ip_key()).collect();
+        self.ensure_ip_quota_rows_bulk(&ip_keys, &settings, now)
+            .await?;
 
         let all_quotas = self.list_ip_quotas_raw().await?;
         let quota_map: HashMap<String, IpQuota> = all_quotas
@@ -732,7 +755,7 @@ impl QuotasRepo {
     }
 
     pub async fn list_ip_quotas(&self) -> Result<Vec<IpQuotaWithProxies>> {
-        let proxies = ProxiesRepo::new(self.pool.clone()).list_proxies().await?;
+        let proxies = ProxiesRepo::new(self.pool.clone()).list_proxies_lean().await?;
         self.list_ip_quotas_with_proxies(proxies).await
     }
 

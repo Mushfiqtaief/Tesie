@@ -513,7 +513,8 @@ impl MihomoController {
         let tested_at = now_ms();
         self.last_auto_test_at.store(tested_at, Ordering::Relaxed);
 
-        let proxies = store.proxies().list_proxies().await?;
+        // Probe sweep only touches name/id/egress_ip; skip the heavy raw JSON column.
+        let proxies = store.proxies().list_proxies_lean().await?;
         let mut out = Vec::with_capacity(proxies.len());
         let mut need_egress_resolution = Vec::new();
         let mut alive_updates: Vec<(String, Option<i64>)> = Vec::new();

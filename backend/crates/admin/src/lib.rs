@@ -1457,7 +1457,7 @@ async fn get_topology(
     ) = tokio::join!(
         state.mihomo.health(),
         state.mihomo.fetch_proxy_states(),
-        async { state.store.proxies().list_proxies().await },
+        async { state.store.proxies().list_proxies_lean().await },
         async { state.store.provider_configs().get_or_default("opencode").await },
         async { state.store.provider_configs().get_or_default("antigravity").await },
         async { state.store.provider_configs().get_or_default("ovh").await },
