@@ -66,6 +66,10 @@ import type {
 const ADMIN_TOKEN_STORAGE_KEY = "tesie_admin_token";
 const LEGACY_ADMIN_TOKEN_KEY = "tesroute_admin_token";
 
+// Admin endpoints are local, so anything past this is a stuck backend rather
+// than a slow network.
+const REQUEST_TIMEOUT_MS = 20_000;
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -109,33 +113,49 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
     headers.set("X-Admin-Token", token);
   }
 
-  const resp = await fetch(path, { ...init, headers });
+  // Without a deadline a slow backend (e.g. a very large proxy pool) makes the
+  // request hang forever and the UI silently keeps showing zeros.
+  const timeoutMs = REQUEST_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const signal = init.signal ?? controller.signal;
+
+  try {
+    const resp = await fetch(path, { ...init, headers, signal });
   if (resp.status === 204) {
     return undefined as T;
   }
 
-  const text = await resp.text();
-  let parsed: Record<string, unknown> | null = null;
-  try {
-    parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null;
-  } catch {
-    parsed = null;
-  }
+    const text = await resp.text();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+    } catch {
+      parsed = null;
+    }
 
-  if (!resp.ok) {
-    const msg =
-      (parsed && typeof parsed.error === "string" && parsed.error) ||
-      (parsed &&
-        typeof parsed.error === "object" &&
-        parsed.error !== null &&
-        typeof (parsed.error as Record<string, unknown>).message === "string" &&
-        ((parsed.error as Record<string, unknown>).message as string)) ||
-      text ||
-      `HTTP ${resp.status}`;
-    throw new ApiError(resp.status, msg);
-  }
+    if (!resp.ok) {
+      const msg =
+        (parsed && typeof parsed.error === "string" && parsed.error) ||
+        (parsed &&
+          typeof parsed.error === "object" &&
+          parsed.error !== null &&
+          typeof (parsed.error as Record<string, unknown>).message === "string" &&
+          ((parsed.error as Record<string, unknown>).message as string)) ||
+        text ||
+        `HTTP ${resp.status}`;
+      throw new ApiError(resp.status, msg);
+    }
 
-  return (parsed ?? {}) as T;
+    return (parsed ?? {}) as T;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError(408, `Request timed out after ${timeoutMs}ms: ${path}`);
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 export const api = {
@@ -158,6 +178,7 @@ export const api = {
       proxies: res.proxies || [],
       test_interval_sec: res.test_interval_sec ?? 15,
       last_auto_test_at: res.last_auto_test_at ?? null,
+      state_warning: res.state_warning ?? null,
     };
   },
 

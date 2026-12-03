@@ -75,6 +75,7 @@ export interface ProxiesListResponse {
   proxies: ProxyWithQuota[];
   test_interval_sec: number;
   last_auto_test_at: number | null;
+  state_warning?: string | null;
 }
 
 export interface IpQuotaWithProxies {

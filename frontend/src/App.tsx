@@ -319,6 +319,9 @@ export function App() {
   const pollInFlightRef = useRef(false);
   const initialBootRef = useRef(false);
   const lastRoutePollRef = useRef<Record<string, number>>({});
+  // Polls run every few seconds; without throttling a persistently failing
+  // backend would notify on every tick.
+  const lastPollErrorRef = useRef<{ at: number; message: string }>({ at: 0, message: "" });
 
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [topology, setTopology] = useState<TopologyResponse | null>(null);
@@ -597,12 +600,22 @@ export function App() {
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           setAuthModalOpen(true);
+        } else {
+          // Surface the failure: silently keeping the previous (or empty) data
+          // makes a stuck backend look like "0 proxies, 0 requests".
+          const message = err instanceof Error ? err.message : "Failed to refresh data";
+          const now = Date.now();
+          const last = lastPollErrorRef.current;
+          if (message !== last.message || now - last.at > 60_000) {
+            lastPollErrorRef.current = { at: now, message };
+            notify(message, true);
+          }
         }
       } finally {
         pollInFlightRef.current = false;
       }
     },
-    [authModalOpen, period],
+    [authModalOpen, notify, period],
   );
 
   // Initial full bootstrap load

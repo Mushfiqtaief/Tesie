@@ -558,11 +558,18 @@ async fn list_proxies(State(state): State<AdminState>) -> std::result::Result<Js
         .await
         .map_err(err_resp)?;
     let proxies = state.store.proxies().list_proxies().await.map_err(err_resp)?;
+    // Mihomo state is best-effort enrichment: report the failure instead of silently
+    // rendering every proxy as not-alive.
     let mihomo_states = state.mihomo.fetch_proxy_states().await.ok();
+    let mihomo_states_error = if mihomo_states.is_none() {
+        Some("TesieCore proxy state unavailable; alive flags may be stale")
+    } else {
+        None
+    };
     let quotas = state
         .store
         .quotas()
-        .list_ip_quotas()
+        .list_ip_quotas_with_proxies(proxies.clone())
         .await
         .map_err(err_resp)?;
 
@@ -615,7 +622,8 @@ async fn list_proxies(State(state): State<AdminState>) -> std::result::Result<Js
     Ok(Json(json!({
         "proxies": items,
         "test_interval_sec": settings.proxy_test_interval_sec,
-        "last_auto_test_at": state.mihomo.last_auto_test_at()
+        "last_auto_test_at": state.mihomo.last_auto_test_at(),
+        "state_warning": mihomo_states_error
     })))
 }
 

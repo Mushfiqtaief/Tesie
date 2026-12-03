@@ -732,10 +732,19 @@ impl QuotasRepo {
     }
 
     pub async fn list_ip_quotas(&self) -> Result<Vec<IpQuotaWithProxies>> {
+        let proxies = ProxiesRepo::new(self.pool.clone()).list_proxies().await?;
+        self.list_ip_quotas_with_proxies(proxies).await
+    }
+
+    /// Same as [`list_ip_quotas`] but reuses an already-loaded proxy list, so a
+    /// caller that needs both does not scan `proxy_nodes` twice.
+    pub async fn list_ip_quotas_with_proxies(
+        &self,
+        proxies: Vec<ProxyNode>,
+    ) -> Result<Vec<IpQuotaWithProxies>> {
         let now = now_ms();
         self.refresh_windows_and_cooldowns(now).await?;
         let quotas = self.list_ip_quotas_raw().await?;
-        let proxies = ProxiesRepo::new(self.pool.clone()).list_proxies().await?;
         let mut by_ip: HashMap<String, Vec<String>> = HashMap::new();
         for p in proxies {
             by_ip.entry(p.ip_key()).or_default().push(p.name);
