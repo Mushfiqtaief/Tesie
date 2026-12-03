@@ -90,6 +90,16 @@ impl ProxiesRepo {
         Ok(nodes)
     }
 
+    /// Counts proxy rows directly in SQLite without loading or deserializing any rows.
+    /// Cheap even for very large pools (11k+ nodes).
+    pub async fn count_proxies(&self) -> Result<i64> {
+        let row = sqlx::query("SELECT COUNT(*) AS n FROM proxy_nodes")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        row.try_get::<i64, _>("n").map_err(map_sqlx_err)
+    }
+
     pub async fn list_enabled(&self, strict_proxy_mode: bool) -> Result<Vec<ProxyNode>> {
         let mode = if strict_proxy_mode {
             "pool_strict"

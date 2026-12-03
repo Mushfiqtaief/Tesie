@@ -93,6 +93,67 @@ impl QuotasRepo {
         Ok(())
     }
 
+    /// Inserts quota rows for many IP keys in a single statement, avoiding one
+    /// round-trip per proxy when the pool holds thousands of nodes.
+    pub async fn ensure_ip_quota_rows_bulk(
+        &self,
+        ip_keys: &[String],
+        settings: &GatewaySettings,
+        now: i64,
+    ) -> Result<()> {
+        self.ensure_ip_quota_rows_bulk_for_provider(
+            "opencode",
+            ip_keys,
+            settings.default_free_ip_window_ms,
+            settings.default_free_ip_max_requests,
+            now,
+        )
+        .await
+    }
+
+    /// Bulk variant of [`ensure_ip_quota_row_for_provider`]. Chooses the provider /
+    /// window per call so the OVH (2 req / 60s) and OpenCode paths share one code path.
+    pub async fn ensure_ip_quota_rows_bulk_for_provider(
+        &self,
+        provider_id: &str,
+        ip_keys: &[String],
+        window_duration_ms: i64,
+        max_requests: Option<i64>,
+        now: i64,
+    ) -> Result<()> {
+        if ip_keys.is_empty() {
+            return Ok(());
+        }
+        // SQLite supports a large multi-row VALUES clause; keep well under the
+        // default 32k host-parameter limit.
+        const CHUNK: usize = 500;
+        for chunk in ip_keys.chunks(CHUNK) {
+            let placeholders = vec!["(?, ?, ?, ?, 0, ?, 0, NULL, 0, 0, 0, 0, 'active', 0, ?)"; chunk.len()]
+                .join(", ");
+            let sql = format!(
+                "INSERT OR IGNORE INTO ip_quotas (
+                    ip_key, provider_id, window_started_at, window_duration_ms,
+                    requests_in_window, max_requests_per_window,
+                    tokens_in_window, max_tokens_per_window,
+                    total_requests, total_prompt_tokens, total_completion_tokens,
+                    total_rate_limits, status, backoff_level, updated_at
+                ) VALUES {placeholders}"
+            );
+            let mut q = sqlx::query(&sql);
+            for ip_key in chunk {
+                q = q
+                    .bind(ip_key)
+                    .bind(provider_id)
+                    .bind(now)
+                    .bind(window_duration_ms)
+                    .bind(max_requests)
+                    .bind(now);
+            }
+            q.execute(&self.pool).await.map_err(map_sqlx_err)?;
+        }
+        Ok(())
+    }
+
     pub async fn refresh_windows_and_cooldowns(&self, now: i64) -> Result<()> {
         sqlx::query(
             "UPDATE ip_quotas
@@ -712,23 +773,27 @@ impl QuotasRepo {
         let is_ovh = cfg.provider_id == "ovh";
         let mut ordered_ip_keys: Vec<String> = Vec::new();
         let mut by_ip: HashMap<String, Vec<String>> = HashMap::new();
+        let mut new_ip_keys: Vec<String> = Vec::new();
         for p in &selected_proxies {
             let ip_key = if is_ovh {
                 format!("ovh:{}", p.ip_key())
             } else {
                 p.ip_key()
             };
-            if is_ovh {
-                self.ensure_ip_quota_row_for_provider("ovh", &ip_key, 60_000, Some(2), now)
-                    .await?;
-            } else {
-                self.ensure_ip_quota_row(&ip_key, &settings, now)
-                    .await?;
-            }
             if !by_ip.contains_key(&ip_key) {
                 ordered_ip_keys.push(ip_key.clone());
+                new_ip_keys.push(ip_key.clone());
             }
             by_ip.entry(ip_key).or_default().push(p.name.clone());
+        }
+
+        // One bulk insert for the whole selection instead of one INSERT per proxy.
+        if is_ovh {
+            self.ensure_ip_quota_rows_bulk_for_provider("ovh", &new_ip_keys, 60_000, Some(2), now)
+                .await?;
+        } else {
+            self.ensure_ip_quota_rows_bulk(&new_ip_keys, &settings, now)
+                .await?;
         }
 
         let quotas = self.list_ip_quotas_raw().await?;

@@ -440,7 +440,7 @@ async fn get_auth_status(
 
 async fn get_status(State(state): State<AdminState>) -> std::result::Result<Json<Value>, Response> {
     let core_health = state.mihomo.health().await.ok();
-    let proxies = state.store.proxies().list_proxies().await.map_err(err_resp)?;
+    let total_proxies = state.store.proxies().count_proxies().await.map_err(err_resp)?;
     let oc_cfg = state
         .store
         .provider_configs()
@@ -482,7 +482,7 @@ async fn get_status(State(state): State<AdminState>) -> std::result::Result<Json
         "mihomo": core_health,
         "data_dir": data_dir,
         "auto_start_enabled": auto_start_enabled,
-        "total_proxies": proxies.len(),
+        "total_proxies": total_proxies,
         "active_ips": active_ips,
         "cooling_ips": cooling_ips
     })))

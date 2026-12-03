@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS proxy_nodes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_proxy_nodes_egress_ip ON proxy_nodes(egress_ip);
+CREATE INDEX IF NOT EXISTS idx_proxy_nodes_enabled_direct ON proxy_nodes(enabled, is_direct);
+CREATE INDEX IF NOT EXISTS idx_proxy_nodes_alive ON proxy_nodes(alive);
+CREATE INDEX IF NOT EXISTS idx_proxy_nodes_created_at ON proxy_nodes(created_at);
 
 CREATE TABLE IF NOT EXISTS ip_quotas (
     ip_key TEXT PRIMARY KEY,

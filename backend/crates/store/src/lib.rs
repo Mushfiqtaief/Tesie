@@ -62,6 +62,7 @@ impl Store {
             .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
+            .acquire_timeout(Duration::from_secs(30))
             .connect_with(opts)
             .await
             .map_err(map_sqlx_err)?;
@@ -86,6 +87,7 @@ impl Store {
         }
         let pool = SqlitePoolOptions::new()
             .max_connections(if is_memory { 1 } else { 8 })
+            .acquire_timeout(Duration::from_secs(30))
             .connect_with(opts)
             .await
             .map_err(map_sqlx_err)?;
