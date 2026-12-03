@@ -557,7 +557,12 @@ async fn list_proxies(State(state): State<AdminState>) -> std::result::Result<Js
         .get_settings()
         .await
         .map_err(err_resp)?;
-    let proxies = state.store.proxies().list_proxies().await.map_err(err_resp)?;
+    let proxies = state
+        .store
+        .proxies()
+        .list_proxies_lean()
+        .await
+        .map_err(err_resp)?;
     // Mihomo state is best-effort enrichment: report the failure instead of silently
     // rendering every proxy as not-alive.
     let mihomo_states = state.mihomo.fetch_proxy_states().await.ok();

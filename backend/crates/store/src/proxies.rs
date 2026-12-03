@@ -90,6 +90,28 @@ impl ProxiesRepo {
         Ok(nodes)
     }
 
+    /// Lists proxies for API/UI consumption. Omits the heavy `raw_outbound_json`
+    /// column, which no list consumer reads (it is only written on create/update),
+    /// so an 11k-node pool does not ship megabytes of JSON on every poll.
+    pub async fn list_proxies_lean(&self) -> Result<Vec<ProxyNode>> {
+        let rows = sqlx::query(
+            "SELECT id, name, proxy_type, proxy_url, is_direct, enabled, alive,
+                    egress_ip, last_delay_ms, last_probed_at, consecutive_failures,
+                    created_at, updated_at
+             FROM proxy_nodes",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let mut nodes: Vec<ProxyNode> = rows
+            .into_iter()
+            .map(|r| row_to_proxy(&r))
+            .collect::<Result<_>>()?;
+        sort_proxies_naturally(&mut nodes);
+        Ok(nodes)
+    }
+
     /// Counts proxy rows directly in SQLite without loading or deserializing any rows.
     /// Cheap even for very large pools (11k+ nodes).
     pub async fn count_proxies(&self) -> Result<i64> {
@@ -1198,8 +1220,8 @@ fn parse_ss_endpoint(raw: &str) -> ParsedProxyEndpoint {
 pub(crate) fn row_to_proxy(row: &sqlx::sqlite::SqliteRow) -> Result<ProxyNode> {
     let is_direct = row.try_get::<i64, _>("is_direct").map_err(map_sqlx_err)? != 0;
     let proxy_url: Option<String> = row.try_get("proxy_url").map_err(map_sqlx_err)?;
-    let raw_outbound_json: Option<String> =
-        row.try_get("raw_outbound_json").map_err(map_sqlx_err)?;
+    // Optional: `list_proxies_lean` deliberately omits this column.
+    let raw_outbound_json: Option<String> = row.try_get("raw_outbound_json").ok().flatten();
     let egress_ip: Option<String> = row.try_get("egress_ip").map_err(map_sqlx_err)?;
     let last_delay_ms: Option<i64> = row.try_get("last_delay_ms").map_err(map_sqlx_err)?;
     let db_type: Option<String> = row.try_get("proxy_type").ok();

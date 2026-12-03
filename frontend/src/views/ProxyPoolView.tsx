@@ -141,7 +141,8 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search);
   const [filter, setFilter] = useState<ProxyFilter>("all");
-  const [showAllRows, setShowAllRows] = useState(false);
+  const PAGE_SIZE = 100;
+  const [page, setPage] = useState(0);
 
   // Multi-select batch deletion state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -245,10 +246,17 @@ export const ProxyPoolView = memo(function ProxyPoolView({
     });
   }, [deferredSearch, externalNodes, filter]);
 
+  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const currentPage = Math.min(page, pageCount - 1);
   const visible = useMemo(
-    () => (showAllRows ? filtered : filtered.slice(0, 80)),
-    [filtered, showAllRows],
+    () => filtered.slice(currentPage * PAGE_SIZE, currentPage * PAGE_SIZE + PAGE_SIZE),
+    [currentPage, filtered],
   );
+
+  // Any filter/search change can shrink the result set under the current page.
+  useEffect(() => {
+    setPage(0);
+  }, [deferredSearch, filter]);
   const allVisibleSelected = useMemo(
     () => visible.length > 0 && visible.every((p) => selectedIds.has(p.id)),
     [selectedIds, visible],
@@ -588,7 +596,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value);
-                setShowAllRows(false);
+                setPage(0);
               }}
               className={`${INPUT_CLASS} py-1 pl-8`}
             />
@@ -608,7 +616,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
                   type="button"
                   onClick={() => {
                     setFilter(f.id);
-                    setShowAllRows(false);
+                    setPage(0);
                   }}
                   className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                     filter === f.id
@@ -842,11 +850,31 @@ export const ProxyPoolView = memo(function ProxyPoolView({
               </tbody>
             </table>
 
-            {!showAllRows && filtered.length > 80 && (
-              <div className="border-t border-[var(--border-subtle)] p-3 text-center">
-                <Button variant="secondary" size="sm" onClick={() => setShowAllRows(true)}>
-                  Show all {filtered.length} proxies
-                </Button>
+            {pageCount > 1 && (
+              <div className="flex items-center justify-between gap-3 border-t border-[var(--border-subtle)] p-3 text-center">
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  {currentPage * PAGE_SIZE + 1}–
+                  {Math.min((currentPage + 1) * PAGE_SIZE, filtered.length)} of{" "}
+                  {filtered.length}
+                </span>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={currentPage === 0}
+                    onClick={() => setPage(currentPage - 1)}
+                  >
+                    Previous
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={currentPage >= pageCount - 1}
+                    onClick={() => setPage(currentPage + 1)}
+                  >
+                    Next
+                  </Button>
+                </div>
               </div>
             )}
           </div>
