@@ -413,6 +413,33 @@ fn chrono_sec() -> i64 {
         .unwrap_or(0)
 }
 
+/// Maps upstream model error bodies to specific HTTP status codes:
+/// 404 unknown model, 410 retired/unavailable, 400 unsupported protocol.
+fn model_error_status_code(lower: &str) -> Option<u16> {
+    if lower.contains("unknown model")
+        || lower.contains("model not found")
+        || lower.contains("model_not_found")
+        || lower.contains("model does not exist")
+    {
+        return Some(404);
+    }
+    if lower.contains("retired")
+        || lower.contains("deprecated")
+        || lower.contains("no longer available")
+        || lower.contains("model_retired")
+        || lower.contains("model_unavailable")
+        || lower.contains("model is unavailable")
+        || lower.contains("model_not_available")
+        || lower.contains("model has been retired")
+    {
+        return Some(410);
+    }
+    if lower.contains("unsupported protocol") || lower.contains("unsupported") {
+        return Some(400);
+    }
+    None
+}
+
 pub fn sse_error_payload(err: &TesRouteError) -> (axum::http::StatusCode, Option<u64>, Value) {
     use axum::http::StatusCode;
     match err {
@@ -515,6 +542,20 @@ pub fn sse_error_payload(err: &TesRouteError) -> (axum::http::StatusCode, Option
                 );
             }
             let lower = message.to_ascii_lowercase();
+
+            // Model error-code split: map model errors from the upstream body to specific
+            // status codes regardless of what HTTP status upstream returned.
+            // 404 unknown model, 410 retired/unavailable, 400 unsupported protocol.
+            if let Some(code) = model_error_status_code(&lower) {
+                let body = serde_json::from_str::<Value>(message)
+                    .unwrap_or_else(|_| json!({ "error": { "message": message, "type": "upstream_error" } }));
+                return (
+                    StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+                    None,
+                    body,
+                );
+            }
+
             let is_quota_leak = lower.contains("freeusagelimiterror")
                 || lower.contains("freetiererror")
                 || lower.contains("free usage")
