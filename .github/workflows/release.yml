@@ -80,14 +80,14 @@ jobs:
       matrix:
         include:
           - label: macOS Apple Silicon (arm64)
-            os: macos-14
+            os: macos-15
             rust_target: aarch64-apple-darwin
             goos: darwin
             goarch: arm64
             bin_ext: ""
             archive: tesie-macos-arm64.tar.gz
           - label: macOS Intel (x64)
-            os: macos-14
+            os: macos-15-intel
             rust_target: x86_64-apple-darwin
             goos: darwin
             goarch: amd64

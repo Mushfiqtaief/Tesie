@@ -268,6 +268,7 @@ mod tests {
     use super::*;
     use axum::http::HeaderMap;
     use futures::StreamExt;
+    use tesie_core::ResponseCacheRecord;
 
     #[test]
     fn test_compute_cache_key_deterministic_and_variant() {
