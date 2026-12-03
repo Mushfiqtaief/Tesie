@@ -47,7 +47,7 @@ import type {
   ProviderCatalogItem,
   ProviderQuotaSummary,
   ProviderTestResult,
-  ProxyWithQuota,
+  ProxyBrief,
   QuotaProbeStatus,
   StartedOAuthFlow,
   StatusResponse,
@@ -329,7 +329,7 @@ export function App() {
   const [antigravityAccounts, setAntigravityAccounts] = useState<AntigravityAccountView[]>([]);
   const [combos, setCombos] = useState<ComboRecord[]>([]);
   const [cliStatus, setCliStatus] = useState<CliToolsStatusMap | null>(null);
-  const [proxies, setProxies] = useState<ProxyWithQuota[]>([]);
+  const [proxies, setProxies] = useState<ProxyBrief[]>([]);
   const [proxyTestIntervalSec, setProxyTestIntervalSec] = useState<number>(15);
   const [lastAutoTestAt, setLastAutoTestAt] = useState<number | null>(null);
   const [ipQuotas, setIpQuotas] = useState<IpQuotaWithProxies[]>([]);
@@ -436,7 +436,7 @@ export function App() {
             api.getProviders(),
             api.getCombos(),
             api.getCliToolsStatus(),
-            api.getProxiesWithMeta(),
+            api.getProxiesBrief(),
             api.getIpQuotasWithMeta(),
             api.getProviderQuotasWithAccounts(),
             api.getUsage(targetPeriod, 50),
@@ -491,7 +491,7 @@ export function App() {
             api.getStatus(),
             api.getTopology(),
             api.getUsage(period, 50),
-            api.getProxiesWithMeta(),
+            api.getProxiesBrief(),
           ]);
           setIfChanged(setStatus, st);
           setIfChanged(setTopology, topo);
@@ -499,8 +499,13 @@ export function App() {
           setIfChanged(setProxies, pxMeta.proxies);
           setProxyTestIntervalSec(pxMeta.test_interval_sec);
           setLastAutoTestAt(pxMeta.last_auto_test_at);
-        } else if (targetRoute === "/proxies" || targetRoute === "/logs") {
-          const [st, pxMeta] = await Promise.all([api.getStatus(), api.getProxiesWithMeta()]);
+        } else if (targetRoute === "/proxies") {
+          // The pool table paginates and polls itself; loading the pool here
+          // only duplicated a large request on every tick.
+          const st = await api.getStatus();
+          setIfChanged(setStatus, st);
+        } else if (targetRoute === "/logs") {
+          const [st, pxMeta] = await Promise.all([api.getStatus(), api.getProxiesBrief()]);
           setIfChanged(setStatus, st);
           setIfChanged(setProxies, pxMeta.proxies);
           setProxyTestIntervalSec(pxMeta.test_interval_sec);
@@ -508,7 +513,7 @@ export function App() {
         } else if (targetRoute === "/quotas") {
           const [st, pxMeta, ipRes, pqRes, provCat] = await Promise.all([
             api.getStatus(),
-            api.getProxiesWithMeta(),
+            api.getProxiesBrief(),
             api.getIpQuotasWithMeta(),
             api.getProviderQuotasWithAccounts(),
             api.getProviders(),
@@ -530,7 +535,7 @@ export function App() {
         } else if (targetRoute === "/providers") {
           const [st, pxMeta, provCat, ipRes, pqRes, mdls] = await Promise.all([
             api.getStatus(),
-            api.getProxiesWithMeta(),
+            api.getProxiesBrief(),
             api.getProviders(),
             api.getIpQuotasWithMeta(),
             api.getProviderQuotasWithAccounts(),
@@ -1657,7 +1662,6 @@ export function App() {
 
             {route === "/proxies" && (
               <ProxyPoolView
-                proxies={proxies}
                 testIntervalSec={proxyTestIntervalSec}
                 lastAutoTestAt={lastAutoTestAt}
                 loading={loading}

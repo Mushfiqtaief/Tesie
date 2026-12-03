@@ -33,6 +33,7 @@ import type {
   ProviderQuotaSummary,
   ProviderTestResult,
   ProxiesListResponse,
+  ProxyBriefListResponse,
   ProxyWithQuota,
   QuotaProbeStatus,
   QuotaProbeSummary,
@@ -172,13 +173,48 @@ export const api = {
 
   getTopology: () => requestJson<TopologyResponse>("/api/admin/topology"),
 
-  getProxiesWithMeta: async (): Promise<ProxiesListResponse> => {
-    const res = await requestJson<ProxiesListResponse>("/api/admin/proxies");
+  getProxiesWithMeta: async (params?: {
+    limit?: number;
+    offset?: number;
+    q?: string;
+    status?: "all" | "healthy" | "timeout";
+  }): Promise<ProxiesListResponse> => {
+    const search = new URLSearchParams();
+    if (params?.limit !== undefined) search.set("limit", String(params.limit));
+    if (params?.offset !== undefined) search.set("offset", String(params.offset));
+    if (params?.q) search.set("q", params.q);
+    if (params?.status && params.status !== "all") search.set("status", params.status);
+    const qs = search.toString();
+    const res = await requestJson<ProxiesListResponse>(
+      `/api/admin/proxies${qs ? `?${qs}` : ""}`,
+    );
+    const rows = res.proxies || [];
+    return {
+      proxies: rows,
+      total: res.total ?? rows.length,
+      offset: res.offset ?? 0,
+      limit: res.limit ?? rows.length,
+      next_node_index: res.next_node_index ?? 1,
+      summary: res.summary ?? {
+        total: rows.length,
+        healthy: 0,
+        timeout: 0,
+        distinct_ips: 0,
+        avg_delay_ms: null,
+        cooling: 0,
+      },
+      test_interval_sec: res.test_interval_sec ?? 15,
+      last_auto_test_at: res.last_auto_test_at ?? null,
+      state_warning: res.state_warning ?? null,
+    };
+  },
+
+  getProxiesBrief: async (): Promise<ProxyBriefListResponse> => {
+    const res = await requestJson<ProxyBriefListResponse>("/api/admin/proxies/brief");
     return {
       proxies: res.proxies || [],
       test_interval_sec: res.test_interval_sec ?? 15,
       last_auto_test_at: res.last_auto_test_at ?? null,
-      state_warning: res.state_warning ?? null,
     };
   },
 

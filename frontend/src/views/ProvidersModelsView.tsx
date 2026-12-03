@@ -71,7 +71,7 @@ import type {
   ProviderCatalogItem,
   ProviderConfig,
   ProviderTestResult,
-  ProxyWithQuota,
+  ProxyBrief,
   QuotaProbeStatus,
   RoutingStrategy,
   StartedOAuthFlow,
@@ -197,7 +197,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   onFetchCustomModels,
 }: {
   providers: ProviderCatalogItem[];
-  proxies: ProxyWithQuota[];
+  proxies: ProxyBrief[];
   models: OpenAiModelEntry[];
   ipQuotas: IpQuotaWithProxies[];
   antigravityAccounts: AntigravityAccountView[];

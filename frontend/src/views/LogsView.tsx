@@ -27,7 +27,7 @@ import {
   INPUT_CLASS,
   SlideOverDrawer,
 } from "../components/UiPrimitives";
-import type { ProxyWithQuota, UsageLogRecord } from "../types";
+import type { ProxyBrief, UsageLogRecord } from "../types";
 import {
   formatClockTime,
   formatCompactNumber,
@@ -44,7 +44,7 @@ export const LogsView = memo(function LogsView({
   refreshSignal,
   onNotify,
 }: {
-  proxies: ProxyWithQuota[];
+  proxies: ProxyBrief[];
   refreshSignal: number;
   onNotify: (msg: string, isErr?: boolean) => void;
 }) {

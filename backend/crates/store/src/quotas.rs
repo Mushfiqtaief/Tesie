@@ -862,6 +862,52 @@ impl QuotasRepo {
         rows.iter().map(row_to_ip_quota).collect()
     }
 
+    /// Loads quota rows for a specific set of IP keys only. The proxy pool table
+    /// pages 100 rows at a time; reading all 12k+ quota rows to join a page is
+    /// pure waste.
+    pub async fn list_ip_quotas_for_keys(
+        &self,
+        ip_keys: &[String],
+    ) -> Result<HashMap<String, IpQuota>> {
+        let mut out = HashMap::with_capacity(ip_keys.len());
+        // Stay well under SQLite's host-parameter limit.
+        const CHUNK: usize = 400;
+        for chunk in ip_keys.chunks(CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT ip_key, provider_id, window_started_at, window_duration_ms,
+                        requests_in_window, max_requests_per_window,
+                        tokens_in_window, max_tokens_per_window,
+                        total_requests, total_prompt_tokens, total_completion_tokens,
+                        total_rate_limits, status, cooldown_until, backoff_level,
+                        canonical_session_id, session_created_at, last_error,
+                        last_used_at, last_quota_checked_at, updated_at
+                 FROM ip_quotas
+                 WHERE ip_key IN ({placeholders})"
+            );
+            let mut q = sqlx::query(&sql);
+            for key in chunk {
+                q = q.bind(key);
+            }
+            let rows = q.fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
+            for row in rows.iter() {
+                let quota = row_to_ip_quota(row)?;
+                out.insert(quota.ip_key.clone(), quota);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Aggregate count by status, without materializing any rows.
+    pub async fn count_ip_quotas_by_status(&self, status: &str) -> Result<i64> {
+        let row = sqlx::query("SELECT COUNT(*) AS n FROM ip_quotas WHERE status = ?")
+            .bind(status)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        row.try_get::<i64, _>("n").map_err(map_sqlx_err)
+    }
+
     pub async fn reset_all_cooling(&self, now: i64) -> Result<u64> {
         let res = sqlx::query(
             "UPDATE ip_quotas

@@ -76,7 +76,16 @@ pub struct MihomoController {
     test_lock: tokio::sync::Mutex<()>,
     last_auto_test_at: AtomicI64,
     stopped: AtomicBool,
+    /// Cached `/proxies` state map. With a large pool the TesieCore payload is
+    /// megabytes, and the dashboard polls it every few seconds from several
+    /// endpoints at once; one shared fetch per TTL replaces all of them.
+    states_cache: tokio::sync::Mutex<Option<(i64, Arc<HashMap<String, MihomoProxyState>>)>>,
 }
+
+/// How long a `/proxies` state snapshot stays reusable. Short enough that
+/// liveness still tracks the 15s auto-test sweep, long enough that concurrent
+/// dashboard polls share one fetch.
+const STATES_CACHE_TTL_MS: i64 = 2_000;
 
 impl MihomoController {
     pub fn connect_external(
@@ -112,6 +121,7 @@ impl MihomoController {
             test_lock: tokio::sync::Mutex::new(()),
             last_auto_test_at: AtomicI64::new(0),
             stopped: AtomicBool::new(false),
+            states_cache: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -185,6 +195,7 @@ impl MihomoController {
             test_lock: tokio::sync::Mutex::new(()),
             last_auto_test_at: AtomicI64::new(0),
             stopped: AtomicBool::new(false),
+            states_cache: tokio::sync::Mutex::new(None),
         });
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -349,8 +360,26 @@ impl MihomoController {
 
     /// Reads Mihomo's authoritative live proxy health & delay state via `GET /proxies`,
     /// combined with immediate live dial-failure quarantine until the next successful delay check.
-    pub async fn fetch_proxy_states(&self) -> Result<HashMap<String, MihomoProxyState>> {
-        self.fetch_proxy_states_internal(true).await
+    pub async fn fetch_proxy_states(&self) -> Result<Arc<HashMap<String, MihomoProxyState>>> {
+        let now = now_ms();
+        {
+            let guard = self.states_cache.lock().await;
+            if let Some((fetched_at, states)) = guard.as_ref()
+                && now.saturating_sub(*fetched_at) < STATES_CACHE_TTL_MS
+            {
+                return Ok(Arc::clone(states));
+            }
+        }
+
+        let states = Arc::new(self.fetch_proxy_states_internal(true).await?);
+        *self.states_cache.lock().await = Some((now, Arc::clone(&states)));
+        Ok(states)
+    }
+
+    /// Drops the cached snapshot, so the next read reflects a pool change
+    /// immediately instead of waiting out the TTL.
+    pub async fn invalidate_proxy_states_cache(&self) {
+        *self.states_cache.lock().await = None;
     }
 
     async fn fetch_proxy_states_internal(

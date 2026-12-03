@@ -8,7 +8,7 @@ import {
   Search,
   Square,
 } from "lucide-react";
-import type { ProxyWithQuota } from "../types";
+import type { ProxyBrief } from "../types";
 import { Button, INPUT_CLASS } from "./UiPrimitives";
 
 export interface ProxySelectionValue {
@@ -23,7 +23,7 @@ export const ProviderProxySelector = memo(function ProviderProxySelector({
   strategyHint,
   onOpenProxyPool,
 }: {
-  proxies: ProxyWithQuota[];
+  proxies: ProxyBrief[];
   value: ProxySelectionValue;
   onChange: (next: ProxySelectionValue) => void;
   strategyHint: string;

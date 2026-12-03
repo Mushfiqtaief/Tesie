@@ -73,9 +73,53 @@ export interface ProxyWithQuota {
 
 export interface ProxiesListResponse {
   proxies: ProxyWithQuota[];
+  /** Rows matching the active search/status filter across the whole pool. */
+  total: number;
+  offset: number;
+  limit: number;
+  next_node_index: number;
+  summary: ProxyPoolSummary;
   test_interval_sec: number;
   last_auto_test_at: number | null;
   state_warning?: string | null;
+}
+
+export interface ProxyPoolSummary {
+  total: number;
+  healthy: number;
+  timeout: number;
+  distinct_ips: number;
+  avg_delay_ms: number | null;
+  cooling: number;
+}
+
+/**
+ * Identity + endpoint fields for views that only list proxies or count them.
+ * Deliberately excludes the per-IP quota join: with a large pool that made the
+ * polled payload an order of magnitude bigger for no benefit.
+ */
+export interface ProxyBrief {
+  id: string;
+  name: string;
+  proxy_type: string;
+  ip: string | null;
+  host: string | null;
+  port: number | null;
+  username: string | null;
+  password: string | null;
+  proxy_url: string | null;
+  is_direct: boolean;
+  enabled: boolean;
+  alive: boolean;
+  egress_ip: string | null;
+  latency_ms: number | null;
+  ip_key: string;
+}
+
+export interface ProxyBriefListResponse {
+  proxies: ProxyBrief[];
+  test_interval_sec: number;
+  last_auto_test_at: number | null;
 }
 
 export interface IpQuotaWithProxies {

@@ -82,3 +82,79 @@ async fn bench_ensure_bulk_12k() {
     println!("ensure bulk (12k new):    {:?}", t.elapsed());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+#[ignore = "manual benchmark"]
+async fn bench_payload_size_12k() {
+    let dir = std::env::temp_dir().join(format!("tesie-bench-payload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::connect_file(&dir.join("bench.db")).await.unwrap();
+
+    for i in 0..12_000u32 {
+        let host = format!("10.{}.{}.{}", (i >> 16) & 255, (i >> 8) & 255, i & 255);
+        store
+            .proxies()
+            .upsert_proxy(tesie_store::proxies::CreateProxyInput {
+                name: format!("NODE - {}", i + 1),
+                proxy_type: Some("socks5".into()),
+                host: Some(host.clone()),
+                port: Some(1080),
+                username: Some(format!("user{i}")),
+                password: Some(format!("pass{i}")),
+                proxy_url: Some(format!("socks5://user{i}:pass{i}@{host}:1080")),
+                raw_outbound_json: None,
+                enabled: Some(true),
+            })
+            .await
+            .unwrap();
+    }
+
+    let proxies = store.proxies().list_proxies_lean().await.unwrap();
+
+    // Approximate the real /api/admin/proxies row: ProxyNode + quota fields.
+    let t = Instant::now();
+    let mut total = 0usize;
+    for p in &proxies {
+        let quota = serde_json::json!({
+            "ip_key": p.ip_key(),
+            "quota_status": "active",
+            "window_started_at": 1764000000000i64,
+            "window_duration_ms": 3600000,
+            "requests_in_window": 0,
+            "max_requests_per_window": null,
+            "tokens_in_window": 0,
+            "max_tokens_per_window": null,
+            "total_requests": 0,
+            "total_prompt_tokens": 0,
+            "total_completion_tokens": 0,
+            "total_rate_limits": 0,
+            "cooldown_until": null,
+            "backoff_level": 0,
+            "canonical_session_id": null,
+            "last_error": null,
+            "last_used_at": null
+        });
+        let mut row = serde_json::to_value(p).unwrap();
+        if let Some(obj) = row.as_object_mut() {
+            for (k, v) in quota.as_object().unwrap() {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        total += serde_json::to_string(&row).unwrap().len();
+    }
+    println!("full list payload: {:.2} MB ({} rows)", total as f64 / 1_048_576.0, proxies.len());
+    println!("serialize 12k rows: {:?}", t.elapsed());
+
+    let brief: Vec<serde_json::Value> = proxies
+        .iter()
+        .map(|p| serde_json::json!({"id": p.id, "name": p.name, "ip": p.ip, "alive": p.alive, "is_direct": p.is_direct}))
+        .collect();
+    let brief_len = serde_json::to_string(&brief).unwrap().len();
+    println!("brief list payload: {:.2} MB", brief_len as f64 / 1_048_576.0);
+
+    let page: Vec<serde_json::Value> = brief.iter().take(100).cloned().collect();
+    println!("100-row page: {:.1} KB", serde_json::to_string(&page).unwrap().len() as f64 / 1024.0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

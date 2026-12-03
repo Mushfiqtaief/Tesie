@@ -37,7 +37,7 @@ import type {
   IpQuotaWithProxies,
   ProviderCatalogItem,
   ProviderQuotaSummary,
-  ProxyWithQuota,
+  ProxyBrief,
   QuotaProbeStatus,
   UpdateIpQuotaLimitsPayload,
   UpdateProviderConfigPayload,
@@ -126,7 +126,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   providers?: ProviderCatalogItem[];
   providerQuotas: ProviderQuotaSummary[];
   ipQuotas: IpQuotaWithProxies[];
-  proxies?: ProxyWithQuota[];
+  proxies?: ProxyBrief[];
   antigravityAccounts?: AntigravityAccountView[];
   initialProviderId?: string;
   lastQuotaSyncAt: number;

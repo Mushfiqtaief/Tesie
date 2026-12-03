@@ -1,4 +1,4 @@
-import { memo, useDeferredValue, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useState } from "react";
 import { useLiveClock } from "../hooks/useLiveClock";
 import {
   Activity,
@@ -28,9 +28,11 @@ import {
 } from "../components/UiPrimitives";
 import type {
   CreateProxyPayload,
+  ProxiesListResponse,
   ProxyWithQuota,
   UpdateProxyPayload,
 } from "../types";
+import { api } from "../api";
 import { formatTimeAgo, maskProxyUrl } from "../utils/format";
 
 type ProxyFilter = "all" | "healthy" | "timeout";
@@ -95,9 +97,8 @@ const AutoTestCountdown = memo(function AutoTestCountdown({
 });
 
 export const ProxyPoolView = memo(function ProxyPoolView({
-  proxies,
-  testIntervalSec,
-  lastAutoTestAt,
+  testIntervalSec: testIntervalSecProp,
+  lastAutoTestAt: lastAutoTestAtProp,
   loading,
   nowMs: nowMsProp,
   testingAll,
@@ -112,7 +113,6 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   onUpdateTestInterval,
   onOpenProviders,
 }: {
-  proxies: ProxyWithQuota[];
   testIntervalSec: number;
   lastAutoTestAt: number | null;
   loading: boolean;
@@ -144,6 +144,55 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   const PAGE_SIZE = 100;
   const [page, setPage] = useState(0);
 
+  // The pool table is paged server-side: with a 12k-node pool the full
+  // quota-joined list was a multi-megabyte poll, which is what timed out.
+  const [pageData, setPageData] = useState<ProxiesListResponse | null>(null);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [rowsLoading, setRowsLoading] = useState(true);
+  const [reloadToken, setReloadToken] = useState(0);
+  const reloadRows = useCallback(() => setReloadToken((n) => n + 1), []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async (silent: boolean) => {
+      if (!silent) setRowsLoading(true);
+      try {
+        const res = await api.getProxiesWithMeta({
+          limit: PAGE_SIZE,
+          offset: page * PAGE_SIZE,
+          q: deferredSearch.trim() || undefined,
+          status: filter,
+        });
+        if (!cancelled) {
+          setPageData(res);
+          setPageError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setPageError(err instanceof Error ? err.message : "Failed to load proxies");
+        }
+      } finally {
+        if (!cancelled) setRowsLoading(false);
+      }
+    };
+    void load(false);
+    const id = window.setInterval(() => {
+      if (!document.hidden) void load(true);
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [page, deferredSearch, filter, reloadToken]);
+
+  const pageProxies = pageData?.proxies ?? [];
+  const summary = pageData?.summary;
+  const totalFiltered = pageData?.total ?? 0;
+  // The polled page response carries the live test cadence, so the view does
+  // not need the full pool list just to render the countdown.
+  const testIntervalSec = pageData?.test_interval_sec ?? testIntervalSecProp;
+  const lastAutoTestAt = pageData?.last_auto_test_at ?? lastAutoTestAtProp;
+
   // Multi-select batch deletion state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [batchDeleting, setBatchDeleting] = useState(false);
@@ -157,9 +206,9 @@ export const ProxyPoolView = memo(function ProxyPoolView({
     setIntervalInput(String(testIntervalSec || 15));
   }, [testIntervalSec]);
 
-  // Prune selectedIds if proxies list changed
+  // Selection is page-scoped: only the rows the user can actually see are kept.
   useEffect(() => {
-    const validIds = new Set(proxies.filter((p) => !p.is_direct).map((p) => p.id));
+    const validIds = new Set(pageProxies.filter((p) => !p.is_direct).map((p) => p.id));
     setSelectedIds((prev) => {
       const next = new Set<string>();
       for (const id of prev) {
@@ -167,17 +216,12 @@ export const ProxyPoolView = memo(function ProxyPoolView({
       }
       return next.size === prev.size ? prev : next;
     });
-  }, [proxies]);
+  }, [pageProxies]);
 
-  const nextDefaultNodeName = useMemo(() => {
-    let maxIdx = 0;
-    for (const p of proxies) {
-      if (p.is_direct) continue;
-      const n = parseNodeIndex(p.name);
-      if (n !== null && n > maxIdx) maxIdx = n;
-    }
-    return `NODE - ${maxIdx + 1}`;
-  }, [proxies]);
+  const nextDefaultNodeName = useMemo(
+    () => `NODE - ${pageData?.next_node_index ?? 1}`,
+    [pageData?.next_node_index],
+  );
 
   // Add proxy modal form (structured fields + raw URL/JSON option)
   const [addInputMode, setAddInputMode] = useState<"fields" | "url" | "json">("fields");
@@ -205,53 +249,16 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   // Bulk import form
   const [bulkText, setBulkText] = useState("");
 
-  const { externalNodes, healthyCount, timeoutCount, distinctIps, avgDelay } = useMemo(() => {
-    const ext = proxies.filter((p) => !p.is_direct);
-    let healthy = 0;
-    const ipSet = new Set<string>();
-    let delaySum = 0;
-    let delayCount = 0;
-    for (const p of ext) {
-      if (p.alive) {
-        healthy += 1;
-        if (p.latency_ms !== null && p.latency_ms > 0) {
-          delaySum += p.latency_ms;
-          delayCount += 1;
-        }
-      }
-      if (p.ip && p.ip.length > 0) ipSet.add(p.ip);
-    }
-    return {
-      externalNodes: ext,
-      healthyCount: healthy,
-      timeoutCount: ext.length - healthy,
-      distinctIps: ipSet.size,
-      avgDelay: delayCount > 0 ? Math.round(delaySum / delayCount) : null,
-    };
-  }, [proxies]);
+  // Whole-pool aggregates come from the server, so the header stays correct
+  // even though only one page of rows is loaded.
+  const healthyCount = summary?.healthy ?? 0;
+  const timeoutCount = summary?.timeout ?? 0;
+  const distinctIps = summary?.distinct_ips ?? 0;
+  const avgDelay = summary?.avg_delay_ms ?? null;
 
-  const filtered = useMemo(() => {
-    const qLower = deferredSearch.trim().toLowerCase();
-    return externalNodes.filter((p) => {
-      if (filter === "healthy" && !p.alive) return false;
-      if (filter === "timeout" && p.alive) return false;
-      if (!qLower) return true;
-      return (
-        p.name.toLowerCase().includes(qLower) ||
-        p.proxy_type.toLowerCase().includes(qLower) ||
-        (p.ip || "").toLowerCase().includes(qLower) ||
-        (p.host || "").toLowerCase().includes(qLower) ||
-        String(p.port || "").includes(qLower)
-      );
-    });
-  }, [deferredSearch, externalNodes, filter]);
-
-  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const pageCount = Math.max(1, Math.ceil(totalFiltered / PAGE_SIZE));
   const currentPage = Math.min(page, pageCount - 1);
-  const visible = useMemo(
-    () => filtered.slice(currentPage * PAGE_SIZE, currentPage * PAGE_SIZE + PAGE_SIZE),
-    [currentPage, filtered],
-  );
+  const visible = pageProxies;
 
   // Any filter/search change can shrink the result set under the current page.
   useEffect(() => {
@@ -262,7 +269,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
     [selectedIds, visible],
   );
 
-  if (loading && proxies.length === 0) {
+  if ((loading || rowsLoading) && pageProxies.length === 0) {
     return <TableSkeleton rows={8} />;
   }
 
@@ -324,6 +331,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
         });
       }
       setAddOpen(false);
+      reloadRows();
     } finally {
       setSubmitting(false);
     }
@@ -343,6 +351,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
         password: editPassword ? editPassword : null,
       });
       setEditingProxy(null);
+      reloadRows();
     } finally {
       setSavingEdit(false);
     }
@@ -356,6 +365,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
       await onImportProxies(bulkText);
       setBulkText("");
       setImportOpen(false);
+      reloadRows();
     } finally {
       setSubmitting(false);
     }
@@ -366,6 +376,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
     setTestError(null);
     try {
       await onTestOne(id);
+      reloadRows();
     } catch (err) {
       setTestError(err instanceof Error ? err.message : "Proxy delay test failed");
     } finally {
@@ -412,7 +423,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   function selectAllFiltered() {
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      for (const p of filtered) next.add(p.id);
+      for (const p of visible) next.add(p.id);
       return next;
     });
   }
@@ -431,6 +442,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
     try {
       await onBatchDeleteProxies(ids);
       setSelectedIds(new Set());
+      reloadRows();
     } finally {
       setBatchDeleting(false);
     }
@@ -441,6 +453,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
     setNormalizing(true);
     try {
       await onNormalizeProxyNames();
+      reloadRows();
     } finally {
       setNormalizing(false);
     }
@@ -448,6 +461,25 @@ export const ProxyPoolView = memo(function ProxyPoolView({
 
   return (
     <div className="space-y-4">
+      {pageError && (
+        <div className="flex items-start justify-between gap-3 rounded-xl border border-[color-mix(in_srgb,var(--danger)_40%,transparent)] bg-[var(--danger-soft)] px-4 py-3 text-xs text-[var(--danger)]">
+          <div className="flex min-w-0 items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="min-w-0">
+              <div className="font-semibold">Failed to load proxy pool</div>
+              <div className="mt-0.5 break-words">{pageError}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={reloadRows}
+            className="rounded p-1 hover:bg-[var(--bg-surface)]/40"
+            aria-label="Retry"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
       {testError && (
         <div className="flex items-start justify-between gap-3 rounded-xl border border-[color-mix(in_srgb,var(--danger)_40%,transparent)] bg-[var(--danger-soft)] px-4 py-3 text-xs text-[var(--danger)]">
           <div className="flex min-w-0 items-start gap-2">
@@ -551,7 +583,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
               </span>
             </div>
 
-            {onNormalizeProxyNames && externalNodes.length > 0 && (
+            {onNormalizeProxyNames && (summary?.total ?? 0) > 0 && (
               <Button
                 variant="ghost"
                 size="sm"
@@ -567,7 +599,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
             <Button
               variant="secondary"
               size="sm"
-              disabled={testingAll || externalNodes.length === 0}
+              disabled={testingAll || (summary?.total ?? 0) === 0}
               onClick={() => void onTestAll()}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${testingAll ? "animate-spin" : ""}`} />
@@ -606,7 +638,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
             <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
               {(
                 [
-                  { id: "all", label: `All (${externalNodes.length})` },
+                  { id: "all", label: `All (${summary?.total ?? 0})` },
                   { id: "healthy", label: `Healthy (${healthyCount})` },
                   { id: "timeout", label: `Timeout (${timeoutCount})` },
                 ] as Array<{ id: ProxyFilter; label: string }>
@@ -657,14 +689,14 @@ export const ProxyPoolView = memo(function ProxyPoolView({
               <StatusPill tone="accent" dot>
                 {selectedIds.size} selected
               </StatusPill>
-              {selectedIds.size < filtered.length && (
+              {selectedIds.size < visible.length && (
                 <button
                   type="button"
                   onClick={selectAllFiltered}
                   className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
                 >
                   <CheckSquare className="h-3.5 w-3.5" />
-                  Select all {filtered.length} filtered
+                  Select all {visible.length} on this page
                 </button>
               )}
               <button
@@ -689,7 +721,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
           </div>
         )}
 
-        {filtered.length === 0 ? (
+        {visible.length === 0 ? (
           <div className="border-t border-[var(--border-subtle)] p-6">
             <EmptyState
               title="No matching proxies"
@@ -854,8 +886,8 @@ export const ProxyPoolView = memo(function ProxyPoolView({
               <div className="flex items-center justify-between gap-3 border-t border-[var(--border-subtle)] p-3 text-center">
                 <span className="text-[11px] text-[var(--text-muted)]">
                   {currentPage * PAGE_SIZE + 1}–
-                  {Math.min((currentPage + 1) * PAGE_SIZE, filtered.length)} of{" "}
-                  {filtered.length}
+                  {Math.min((currentPage + 1) * PAGE_SIZE, totalFiltered)} of{" "}
+                  {totalFiltered}
                 </span>
                 <div className="flex items-center gap-2">
                   <Button

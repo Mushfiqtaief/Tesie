@@ -114,6 +114,7 @@ pub fn admin_router(state: AdminState) -> Router {
                 .delete(cli_tools::reset_codex_settings),
         )
         .route("/proxies", get(list_proxies).post(create_proxy))
+        .route("/proxies/brief", get(list_proxies_brief))
         .route("/proxies/import", post(import_proxies))
         .route("/proxies/batch-delete", post(batch_delete_proxies))
         .route("/proxies/normalize-names", post(normalize_proxy_names))
@@ -550,14 +551,36 @@ async fn list_models_admin(
     Ok(Json(json!({ "object": "list", "data": models })))
 }
 
-async fn list_proxies(State(state): State<AdminState>) -> std::result::Result<Json<Value>, Response> {
+/// Query for the paginated pool table. A large pool is paged server-side:
+/// shipping every row with its quota made each dashboard poll a multi-megabyte
+/// response, which is what made the page time out.
+#[derive(Deserialize)]
+struct ProxyListQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    q: Option<String>,
+    /// `all` | `healthy` | `timeout`
+    #[serde(default)]
+    status: Option<String>,
+}
+
+const PROXY_PAGE_DEFAULT: usize = 100;
+const PROXY_PAGE_MAX: usize = 500;
+
+async fn list_proxies(
+    State(state): State<AdminState>,
+    Query(query): Query<ProxyListQuery>,
+) -> std::result::Result<Json<Value>, Response> {
     let settings = state
         .store
         .settings()
         .get_settings()
         .await
         .map_err(err_resp)?;
-    let proxies = state
+    let mut proxies = state
         .store
         .proxies()
         .list_proxies_lean()
@@ -571,38 +594,99 @@ async fn list_proxies(State(state): State<AdminState>) -> std::result::Result<Js
     } else {
         None
     };
+
+    // Merge live Mihomo state as the authoritative source of truth before any
+    // filtering, so `status` filtering and the summary agree with the rows.
+    for proxy in proxies.iter_mut() {
+        if let Some(st) = mihomo_states.as_ref().and_then(|m| m.get(&proxy.name)) {
+            proxy.alive = st.alive;
+            if st.alive {
+                if let Some(d) = st.delay_ms {
+                    proxy.latency_ms = Some(d);
+                    proxy.last_delay_ms = Some(d);
+                }
+            } else {
+                proxy.latency_ms = None;
+                proxy.last_delay_ms = None;
+            }
+        }
+    }
+
+    // Summary over the whole external pool, so the header needs no rows at all.
+    let mut healthy_count = 0usize;
+    let mut delay_sum: i64 = 0;
+    let mut delay_count: usize = 0;
+    let mut distinct_ips = std::collections::HashSet::new();
+    let mut external_total = 0usize;
+    for proxy in proxies.iter().filter(|p| !p.is_direct) {
+        external_total += 1;
+        if proxy.alive {
+            healthy_count += 1;
+            if let Some(d) = proxy.latency_ms.filter(|d| *d > 0) {
+                delay_sum += d;
+                delay_count += 1;
+            }
+        }
+        if let Some(ip) = proxy.ip.as_deref().filter(|ip| !ip.is_empty()) {
+            distinct_ips.insert(ip);
+        }
+    }
+    let cooling_count = state
+        .store
+        .quotas()
+        .count_ip_quotas_by_status("cooldown")
+        .await
+        .unwrap_or(0);
+
+    let q_lower = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let status_filter = query.status.as_deref().unwrap_or("all");
+
+    let filtered: Vec<&ProxyNode> = proxies
+        .iter()
+        .filter(|p| !p.is_direct)
+        .filter(|p| match status_filter {
+            "healthy" => p.alive,
+            "timeout" => !p.alive,
+            _ => true,
+        })
+        .filter(|p| {
+            let Some(q) = q_lower.as_deref() else {
+                return true;
+            };
+            p.name.to_ascii_lowercase().contains(q)
+                || p.proxy_type.to_ascii_lowercase().contains(q)
+                || p.ip.as_deref().is_some_and(|v| v.to_ascii_lowercase().contains(q))
+                || p.host.as_deref().is_some_and(|v| v.to_ascii_lowercase().contains(q))
+                || p.port.map(|v| v.to_string()).is_some_and(|v| v.contains(q))
+        })
+        .collect();
+
+    let total = filtered.len();
+    let limit = query.limit.unwrap_or(PROXY_PAGE_DEFAULT).clamp(1, PROXY_PAGE_MAX);
+    let offset = query.offset.unwrap_or(0).min(total);
+    let page = &filtered[offset..(offset + limit).min(total)];
+
+    // Quotas only for the rows actually being returned.
+    let page_ip_keys: Vec<String> = page.iter().map(|p| p.ip_key()).collect();
     let quotas = state
         .store
         .quotas()
-        .list_ip_quotas_with_proxies(proxies.clone())
+        .list_ip_quotas_for_keys(&page_ip_keys)
         .await
         .map_err(err_resp)?;
 
-    let mut by_ip = std::collections::HashMap::new();
-    for item in quotas {
-        by_ip.insert(item.quota.ip_key.clone(), item.quota);
-    }
-
-    let items: Vec<ProxyWithQuota> = proxies
-        .into_iter()
-        .map(|mut proxy| {
-            // Merge live Mihomo state as the authoritative source of truth
-            if let Some(st) = mihomo_states.as_ref().and_then(|m| m.get(&proxy.name)) {
-                proxy.alive = st.alive;
-                if st.alive {
-                    if let Some(d) = st.delay_ms {
-                        proxy.latency_ms = Some(d);
-                        proxy.last_delay_ms = Some(d);
-                    }
-                } else {
-                    proxy.latency_ms = None;
-                    proxy.last_delay_ms = None;
-                }
-            }
+    let items: Vec<ProxyWithQuota> = page
+        .iter()
+        .map(|proxy| {
             let ip_key = proxy.ip_key();
-            let q = by_ip.get(&ip_key);
+            let q = quotas.get(&ip_key);
             ProxyWithQuota {
-                proxy,
+                proxy: (*proxy).clone(),
                 ip_key,
                 quota_status: q.map(|x| x.status),
                 window_started_at: q.map(|x| x.window_started_at),
@@ -626,9 +710,77 @@ async fn list_proxies(State(state): State<AdminState>) -> std::result::Result<Js
 
     Ok(Json(json!({
         "proxies": items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "next_node_index": state.store.proxies().next_node_index().await.unwrap_or(1),
+        "summary": {
+            "total": external_total,
+            "healthy": healthy_count,
+            "timeout": external_total.saturating_sub(healthy_count),
+            "distinct_ips": distinct_ips.len(),
+            "avg_delay_ms": if delay_count > 0 { Some(delay_sum / delay_count as i64) } else { None },
+            "cooling": cooling_count,
+        },
         "test_interval_sec": settings.proxy_test_interval_sec,
         "last_auto_test_at": state.mihomo.last_auto_test_at(),
         "state_warning": mihomo_states_error
+    })))
+}
+
+/// Identity-only pool listing for the dropdowns and counters that views other
+/// than the pool table need. Keeps a 12k-node pool at ~1 MB instead of the
+/// full quota-joined payload.
+async fn list_proxies_brief(
+    State(state): State<AdminState>,
+) -> std::result::Result<Json<Value>, Response> {
+    let settings = state
+        .store
+        .settings()
+        .get_settings()
+        .await
+        .map_err(err_resp)?;
+    let proxies = state
+        .store
+        .proxies()
+        .list_proxies_lean()
+        .await
+        .map_err(err_resp)?;
+    let mihomo_states = state.mihomo.fetch_proxy_states().await.ok();
+
+    let items: Vec<Value> = proxies
+        .iter()
+        .map(|p| {
+            let alive = mihomo_states
+                .as_ref()
+                .and_then(|m| m.get(&p.name))
+                .map(|s| s.alive)
+                .unwrap_or(p.alive);
+            let latency_ms = if alive { p.latency_ms } else { None };
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "proxy_type": p.proxy_type,
+                "ip": p.ip,
+                "host": p.host,
+                "port": p.port,
+                "username": p.username,
+                "password": p.password,
+                "proxy_url": p.proxy_url,
+                "is_direct": p.is_direct,
+                "enabled": p.enabled,
+                "alive": alive,
+                "egress_ip": p.egress_ip,
+                "latency_ms": latency_ms,
+                "ip_key": p.ip_key(),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "proxies": items,
+        "test_interval_sec": settings.proxy_test_interval_sec,
+        "last_auto_test_at": state.mihomo.last_auto_test_at(),
     })))
 }
 
