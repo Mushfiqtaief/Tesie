@@ -311,9 +311,12 @@ impl ProxiesRepo {
 
     /// Batch-imports proxy URLs and assigns uniform sequential names `NODE - 1`, `NODE - 2`, ...
     /// continuing seamlessly from the highest existing `NODE - k` in the pool.
+    ///
+    /// Uses a single transaction and one follow-up read instead of ~4 queries per
+    /// URL, so importing thousands of proxies stays linear instead of O(n²).
     pub async fn bulk_import_proxy_urls(&self, urls_text: &str) -> Result<Vec<ProxyNode>> {
         let existing = self.list_proxies().await?;
-        let mut by_url = std::collections::HashMap::new();
+        let mut by_url: std::collections::HashMap<String, ProxyNode> = std::collections::HashMap::new();
         for p in &existing {
             if !p.is_direct
                 && let Some(u) = p.proxy_url.as_deref().map(str::trim)
@@ -323,34 +326,97 @@ impl ProxiesRepo {
             }
         }
 
+        let now = now_ms();
         let mut next_idx = self.next_node_index().await?;
-        let mut out = Vec::new();
+        let mut ordered_urls: Vec<String> = Vec::new();
+        let mut to_insert: Vec<(String, String, String)> = Vec::new();
+        let mut seen_input: std::collections::HashSet<String> = std::collections::HashSet::new();
+
         for raw_line in urls_text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let clean_url = strip_url_fragment(line);
-            if let Some(already) = by_url.get(clean_url) {
-                out.push(already.clone());
+            let clean_url = strip_url_fragment(line).to_string();
+            ordered_urls.push(clean_url.clone());
+            if by_url.contains_key(&clean_url) || !seen_input.insert(clean_url.clone()) {
                 continue;
             }
-
             let name = format!("NODE - {next_idx}");
             next_idx += 1;
-            let node = self
-                .upsert_proxy(CreateProxyInput {
-                    name,
-                    proxy_url: Some(clean_url.to_string()),
-                    enabled: Some(true),
-                    ..Default::default()
-                })
-                .await?;
-            by_url.insert(clean_url.to_string(), node.clone());
-            out.push(node);
+            to_insert.push((Uuid::new_v4().to_string(), name, clean_url));
         }
-        Ok(out)
+
+        if !to_insert.is_empty() {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            for (id, name, url) in &to_insert {
+                let parsed = parse_proxy_endpoint(false, Some(url), None);
+                sqlx::query(
+                    "INSERT INTO proxy_nodes (
+                        id, name, proxy_type, proxy_url, raw_outbound_json, is_direct, enabled, alive,
+                        consecutive_failures, created_at, updated_at
+                     ) VALUES (?, ?, ?, ?, NULL, 0, 1, 1, 0, ?, ?)
+                     ON CONFLICT(name) DO UPDATE SET
+                        proxy_type = excluded.proxy_type,
+                        proxy_url = excluded.proxy_url,
+                        enabled = excluded.enabled,
+                        alive = 1,
+                        egress_ip = NULL,
+                        last_delay_ms = NULL,
+                        updated_at = excluded.updated_at",
+                )
+                .bind(id)
+                .bind(name)
+                .bind(&parsed.proxy_type)
+                .bind(url)
+                .bind(now)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+            tx.commit().await.map_err(map_sqlx_err)?;
+        }
+
+        // Reload the pool once, then assemble the result in input order.
+        let refreshed = self.list_proxies().await?;
+        let mut fresh_by_url: std::collections::HashMap<String, ProxyNode> =
+            std::collections::HashMap::new();
+        for p in refreshed {
+            if !p.is_direct
+                && let Some(u) = p.proxy_url.as_deref().map(str::trim)
+                && !u.is_empty()
+            {
+                fresh_by_url.insert(strip_url_fragment(u).to_string(), p);
+            }
+        }
+
+        // Ensure a quota row exists for every newly imported proxy's IP key, in bulk.
+        let new_ip_keys: Vec<String> = to_insert
+            .iter()
+            .filter_map(|(_, _, url)| fresh_by_url.get(url))
+            .map(|p| p.ip_key())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !new_ip_keys.is_empty() {
+            let settings = SettingsRepo::new(self.pool.clone()).get_settings().await?;
+            QuotasRepo::new(self.pool.clone())
+                .ensure_ip_quota_rows_bulk(&new_ip_keys, &settings, now)
+                .await?;
+        }
+
+        ordered_urls
+            .into_iter()
+            .map(|url| {
+                fresh_by_url
+                    .get(&url)
+                    .cloned()
+                    .ok_or_else(|| TesRouteError::Store(format!("imported proxy missing for {url}")))
+            })
+            .collect()
     }
+
 
     pub async fn update_proxy(&self, id: &str, input: UpdateProxyInput) -> Result<ProxyNode> {
         let existing = self
