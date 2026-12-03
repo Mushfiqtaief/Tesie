@@ -275,6 +275,9 @@ pub struct ProviderConfig {
     /// `"auto"` | `"none"` | `"minimal"` | `"low"` | `"medium"` | `"high"` | `"xhigh"` | `"max"`
     #[serde(default = "default_thinking_level")]
     pub thinking_level: String,
+    /// Max relay attempts per provider request before failing over/exhausting (default: 5).
+    #[serde(default)]
+    pub max_attempts: Option<usize>,
     /// Whether background quota probes are enabled for this provider.
     #[serde(default = "default_true")]
     pub probe_enabled: bool,

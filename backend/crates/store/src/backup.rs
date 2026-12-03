@@ -245,6 +245,7 @@ impl BackupRepo {
                         max_tokens_per_window: Some(pc.max_tokens_per_window),
                         session_ttl_ms: Some(pc.session_ttl_ms),
                         thinking_level: Some(pc.thinking_level),
+                        max_attempts: pc.max_attempts,
                         probe_enabled: Some(pc.probe_enabled),
                         probe_interval_sec: Some(pc.probe_interval_sec),
                         routing_strategy: Some(pc.routing_strategy),

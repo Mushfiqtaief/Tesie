@@ -29,6 +29,8 @@ pub struct UpdateProviderConfigInput {
     pub max_tokens_per_window: Option<Option<i64>>,
     pub session_ttl_ms: Option<i64>,
     pub thinking_level: Option<String>,
+    #[serde(default)]
+    pub max_attempts: Option<usize>,
     pub probe_enabled: Option<bool>,
     pub probe_interval_sec: Option<i64>,
     pub routing_strategy: Option<String>,
@@ -43,7 +45,7 @@ impl ProviderConfigsRepo {
         let rows = sqlx::query(
             "SELECT provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
                     max_requests_per_window, max_tokens_per_window, session_ttl_ms,
-                    thinking_level, probe_enabled, probe_interval_sec, routing_strategy, updated_at
+                    thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy, updated_at
              FROM provider_configs
              ORDER BY provider_id ASC",
         )
@@ -58,7 +60,7 @@ impl ProviderConfigsRepo {
         let row = sqlx::query(
             "SELECT provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
                     max_requests_per_window, max_tokens_per_window, session_ttl_ms,
-                    thinking_level, probe_enabled, probe_interval_sec, routing_strategy, updated_at
+                    thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy, updated_at
              FROM provider_configs
              WHERE provider_id = ?",
         )
@@ -94,6 +96,7 @@ impl ProviderConfigsRepo {
             max_tokens_per_window: None,
             session_ttl_ms: 14_400_000,
             thinking_level: "auto".to_string(),
+            max_attempts: None,
             probe_enabled: !is_custom,
             probe_interval_sec: default_probe_interval,
             routing_strategy: default_routing_strategy_for(provider_id).to_string(),
@@ -165,6 +168,7 @@ impl ProviderConfigsRepo {
             .as_deref()
             .map(normalize_thinking_level)
             .unwrap_or_else(|| normalize_thinking_level(&current.thinking_level));
+        let next_max_attempts = input.max_attempts.or(current.max_attempts);
         let next_probe_enabled = input.probe_enabled.unwrap_or(current.probe_enabled);
         let next_probe_interval = input
             .probe_interval_sec
@@ -185,8 +189,8 @@ impl ProviderConfigsRepo {
             "INSERT INTO provider_configs (
                 provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
                 max_requests_per_window, max_tokens_per_window, session_ttl_ms,
-                thinking_level, probe_enabled, probe_interval_sec, routing_strategy, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(provider_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 proxy_mode = excluded.proxy_mode,
@@ -196,6 +200,7 @@ impl ProviderConfigsRepo {
                 max_tokens_per_window = excluded.max_tokens_per_window,
                 session_ttl_ms = excluded.session_ttl_ms,
                 thinking_level = excluded.thinking_level,
+                max_attempts = excluded.max_attempts,
                 probe_enabled = excluded.probe_enabled,
                 probe_interval_sec = excluded.probe_interval_sec,
                 routing_strategy = excluded.routing_strategy,
@@ -210,6 +215,7 @@ impl ProviderConfigsRepo {
         .bind(next_max_tok)
         .bind(next_ttl)
         .bind(&next_thinking)
+        .bind(next_max_attempts.map(|v| v as i64))
         .bind(if next_probe_enabled { 1_i64 } else { 0_i64 })
         .bind(next_probe_interval)
         .bind(&next_strategy)
@@ -350,6 +356,11 @@ fn row_to_config(row: &sqlx::sqlite::SqliteRow) -> Result<ProviderConfig> {
             .map_err(map_sqlx_err)?,
         session_ttl_ms: row.try_get("session_ttl_ms").map_err(map_sqlx_err)?,
         thinking_level: normalize_thinking_level(&raw_thinking),
+        max_attempts: row
+            .try_get::<Option<i64>, _>("max_attempts")
+            .ok()
+            .flatten()
+            .map(|v| v as usize),
         probe_enabled,
         probe_interval_sec,
         routing_strategy: normalize_routing_strategy(&raw_strategy, default_strategy),

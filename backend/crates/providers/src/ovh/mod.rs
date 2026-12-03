@@ -178,14 +178,15 @@ impl OvhEngine {
         let wire_label = target_format.as_str().to_string();
         let mut attempt_legs: Vec<AttemptLeg> = Vec::new();
         let mut last_error: Option<String> = None;
-        const MAX_OVH_ATTEMPTS: usize = 5;
+        const DEFAULT_MAX_OVH_ATTEMPTS: usize = 5;
+        let max_ovh_attempts = cfg.max_attempts.unwrap_or(DEFAULT_MAX_OVH_ATTEMPTS);
 
         for candidate in candidates {
-            if attempt_legs.len() >= MAX_OVH_ATTEMPTS {
+            if attempt_legs.len() >= max_ovh_attempts {
                 warn!(
                     model = %upstream_model_id,
                     attempts = attempt_legs.len(),
-                    "OVH reached maximum candidate attempts ({MAX_OVH_ATTEMPTS}); failing fast to protect proxy fleet and avoid client timeout"
+                    "OVH reached maximum candidate attempts ({max_ovh_attempts}); failing fast to protect proxy fleet and avoid client timeout"
                 );
                 break;
             }

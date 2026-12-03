@@ -317,6 +317,7 @@ impl Store {
         for (col, sql_type) in [
             ("selected_proxy_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("thinking_level", "TEXT NOT NULL DEFAULT 'auto'"),
+            ("max_attempts", "INTEGER"),
             ("probe_enabled", "INTEGER NOT NULL DEFAULT 1"),
             ("probe_interval_sec", "INTEGER NOT NULL DEFAULT 30"),
             ("routing_strategy", "TEXT NOT NULL DEFAULT ''"),

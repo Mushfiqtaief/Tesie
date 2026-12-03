@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS provider_configs (
     max_tokens_per_window INTEGER,
     session_ttl_ms INTEGER NOT NULL DEFAULT 14400000,
     thinking_level TEXT NOT NULL DEFAULT 'auto',
+    max_attempts INTEGER,
     probe_enabled INTEGER NOT NULL DEFAULT 1,
     probe_interval_sec INTEGER NOT NULL DEFAULT 30,
     updated_at INTEGER NOT NULL
