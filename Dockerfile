@@ -38,8 +38,12 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 FROM rust:1-slim-bookworm AS gateway
 WORKDIR /src
 COPY backend/ ./backend/
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/backend/target \
+# sharing=locked: the multi-platform build runs this stage concurrently for
+# amd64 and arm64; two cargoes writing the same registry cache race on
+# `.cargo-ok` unpacks and fail with "File exists (os error 17)". Locking
+# serializes platform builds on the cache instead.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/backend/target,sharing=locked \
     cargo build --release --locked --bin tesie --manifest-path backend/Cargo.toml \
  && mkdir -p /out \
  && cp backend/target/release/tesie /out/tesie
