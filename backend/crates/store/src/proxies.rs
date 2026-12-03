@@ -738,6 +738,66 @@ impl ProxiesRepo {
             .ok_or_else(|| TesRouteError::NotFound(format!("proxy {id} not found")))
     }
 
+    /// Applies a batch of successful egress probes in one transaction.
+    /// [`update_proxy_probe`] costs ~6 queries per proxy (two reads, an update, a
+    /// quota delete, a settings read and a quota insert), which is prohibitive when
+    /// probing an entire large pool.
+    ///
+    /// `results` holds `(proxy_id, proxy_name, egress_ip, delay_ms)`.
+    pub async fn apply_probe_results_bulk(
+        &self,
+        results: &[(String, String, String, i64)],
+        now: i64,
+    ) -> Result<()> {
+        if results.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let mut unprobed_keys: Vec<String> = Vec::with_capacity(results.len());
+        for (id, name, egress_ip, delay_ms) in results {
+            let clean_ip = egress_ip.trim();
+            let next_delay = (*delay_ms > 0).then_some(*delay_ms);
+            sqlx::query(
+                "UPDATE proxy_nodes
+                 SET egress_ip = ?, last_delay_ms = COALESCE(?, last_delay_ms), alive = 1,
+                     last_probed_at = ?, consecutive_failures = 0, updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(clean_ip)
+            .bind(next_delay)
+            .bind(now)
+            .bind(now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            unprobed_keys.push(format!("unprobed:{name}"));
+        }
+        for key in &unprobed_keys {
+            sqlx::query("DELETE FROM ip_quotas WHERE ip_key = ?")
+                .bind(key)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+
+        let new_ip_keys: Vec<String> = results
+            .iter()
+            .map(|(_, _, egress_ip, _)| egress_ip.trim().to_string())
+            .filter(|ip| !ip.is_empty())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !new_ip_keys.is_empty() {
+            let settings = SettingsRepo::new(self.pool.clone()).get_settings().await?;
+            QuotasRepo::new(self.pool.clone())
+                .ensure_ip_quota_rows_bulk(&new_ip_keys, &settings, now)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn sync_mihomo_delay(
         &self,
         proxy_name: &str,
@@ -779,6 +839,58 @@ impl ProxiesRepo {
             .await
             .map_err(map_sqlx_err)?;
         }
+        Ok(())
+    }
+
+    /// Applies a whole latency-test sweep in one transaction. The per-proxy
+    /// [`sync_mihomo_delay`] would otherwise issue one round-trip per node
+    /// (11k+) on every scheduled test.
+    pub async fn sync_mihomo_delays_bulk(
+        &self,
+        alive: &[(String, Option<i64>)],
+        dead: &[String],
+        now: i64,
+    ) -> Result<()> {
+        if alive.is_empty() && dead.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        for (proxy_name, delay_ms) in alive {
+            sqlx::query(
+                "UPDATE proxy_nodes
+                 SET alive = 1,
+                     last_delay_ms = COALESCE(?, last_delay_ms),
+                     last_probed_at = ?,
+                     consecutive_failures = 0,
+                     updated_at = ?
+                 WHERE name = ?",
+            )
+            .bind(delay_ms.filter(|&d| d > 0))
+            .bind(now)
+            .bind(now)
+            .bind(proxy_name)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        for proxy_name in dead {
+            sqlx::query(
+                "UPDATE proxy_nodes
+                 SET alive = 0,
+                     last_delay_ms = NULL,
+                     last_probed_at = ?,
+                     consecutive_failures = consecutive_failures + 1,
+                     updated_at = ?
+                 WHERE name = ?",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(proxy_name)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 

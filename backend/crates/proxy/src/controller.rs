@@ -116,7 +116,10 @@ impl MihomoController {
     }
 
     pub async fn start_managed(cfg: MihomoConfig, store: &Store) -> Result<Arc<Self>> {
-        std::fs::create_dir_all(&cfg.work_dir)
+        let work_dir_cfg = cfg.work_dir.clone();
+        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&work_dir_cfg))
+            .await
+            .map_err(|e| TesRouteError::ProxyRelay(format!("create mihomo work_dir: {e}")))?
             .map_err(|e| TesRouteError::ProxyRelay(format!("create mihomo work_dir: {e}")))?;
 
         let abs_work_dir = std::path::absolute(&cfg.work_dir)
@@ -125,13 +128,20 @@ impl MihomoController {
 
         let nodes = store.proxies().list_proxies().await?;
         let yaml = generate_mihomo_yaml(&cfg.ctl_addr, &cfg.ctl_secret, &nodes)?;
-        std::fs::write(&config_path, yaml)
+        let write_path = config_path.clone();
+        tokio::task::spawn_blocking(move || std::fs::write(&write_path, yaml))
+            .await
+            .map_err(|e| TesRouteError::ProxyRelay(format!("write mihomo config.yaml: {e}")))?
             .map_err(|e| TesRouteError::ProxyRelay(format!("write mihomo config.yaml: {e}")))?;
 
         // Reclaim only orphans tied to this work_dir. A by-image kill also took out the
         // production daemon, so start_managed in tests killed the live app.
-        kill_orphans_for_work_dir(&abs_work_dir);
-        std::thread::sleep(Duration::from_millis(200));
+        let orphans_dir = abs_work_dir.clone();
+        let orphans = tokio::task::spawn_blocking(move || kill_orphans_for_work_dir(&orphans_dir))
+            .await
+            .map_err(|e| TesRouteError::ProxyRelay(format!("reclaim orphan TesieCore: {e}")))?;
+        let _ = orphans;
+        tokio::time::sleep(Duration::from_millis(200)).await;
 
         let mut cmd = tokio::process::Command::new(&cfg.bin_path);
         cmd.arg("-d")
@@ -255,10 +265,16 @@ impl MihomoController {
 
         if is_dead {
             warn!("TesieCore child process is not running; regenerating config and respawning");
-            let nodes = store.proxies().list_proxies().await.unwrap_or_default();
+            // A failed query must abort the respawn: writing an empty config.yaml here
+            // silently drops the whole proxy pool.
+            let nodes = store.proxies().list_proxies().await?;
             let yaml = generate_mihomo_yaml(&self.ctl_addr, &self.ctl_secret, &nodes)?;
             let config_path = self.work_dir.join("config.yaml");
-            let _ = std::fs::write(&config_path, yaml);
+            let write_path = config_path.clone();
+            tokio::task::spawn_blocking(move || std::fs::write(&write_path, yaml))
+                .await
+                .map_err(|e| TesRouteError::ProxyRelay(format!("write config.yaml: {e}")))?
+                .map_err(|e| TesRouteError::ProxyRelay(format!("write config.yaml: {e}")))?;
 
             let mut cmd = tokio::process::Command::new(bin_path);
             cmd.arg("-d")
@@ -500,24 +516,30 @@ impl MihomoController {
         let proxies = store.proxies().list_proxies().await?;
         let mut out = Vec::with_capacity(proxies.len());
         let mut need_egress_resolution = Vec::new();
+        let mut alive_updates: Vec<(String, Option<i64>)> = Vec::new();
+        let mut dead_updates: Vec<String> = Vec::new();
 
         for node in proxies {
             if let Some(st) = states_map.get(&node.name) {
                 if st.alive {
                     self.clear_proxy_quarantine(&node.name);
+                    alive_updates.push((node.name.clone(), st.delay_ms));
                 } else {
                     self.mark_proxy_unhealthy(&node.name, tested_at);
+                    dead_updates.push(node.name.clone());
                 }
-                store
-                    .proxies()
-                    .sync_mihomo_delay(&node.name, st.alive, st.delay_ms, tested_at)
-                    .await?;
                 if st.alive && node.egress_ip.is_none() && !self.allow_loopback_targets {
                     need_egress_resolution.push(node);
                 }
                 out.push(st.clone());
             }
         }
+
+        // One transaction for the whole sweep instead of a round-trip per node.
+        store
+            .proxies()
+            .sync_mihomo_delays_bulk(&alive_updates, &dead_updates, tested_at)
+            .await?;
 
         // Resolve real egress IP once for newly added healthy proxies that do not have an IP yet
         if !need_egress_resolution.is_empty() {
@@ -528,16 +550,18 @@ impl MihomoController {
                 })
                 .buffer_unordered(12);
 
-            while let Some((node, ts, Ok(probe))) = egress_stream.next().await {
+            let mut resolved: Vec<(String, String, String, i64)> = Vec::new();
+            while let Some((node, _ts, Ok(probe))) = egress_stream.next().await {
                 let current_delay = states_map
                     .get(&node.name)
                     .and_then(|s| s.delay_ms)
                     .unwrap_or(probe.delay_ms);
-                let _ = store
-                    .proxies()
-                    .update_proxy_probe(&node.id, &probe.egress_ip, current_delay, ts)
-                    .await;
+                resolved.push((node.id.clone(), node.name.clone(), probe.egress_ip, current_delay));
             }
+            store
+                .proxies()
+                .apply_probe_results_bulk(&resolved, tested_at)
+                .await?;
         }
 
         Ok(out)
@@ -591,9 +615,17 @@ impl MihomoController {
         let yaml = generate_mihomo_yaml(&self.ctl_addr, &self.ctl_secret, &nodes)?;
         let config_path = self.work_dir.join("config.yaml");
         if let Some(parent) = config_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            let parent = parent.to_path_buf();
+            tokio::task::spawn_blocking(move || std::fs::create_dir_all(parent))
+                .await
+                .map_err(|e| TesRouteError::ProxyRelay(format!("create config dir: {e}")))?
+                .map_err(|e| TesRouteError::ProxyRelay(format!("create config dir: {e}")))?;
         }
-        std::fs::write(&config_path, &yaml)
+        let write_path = config_path.clone();
+        let yaml_for_disk = yaml.clone();
+        tokio::task::spawn_blocking(move || std::fs::write(&write_path, &yaml_for_disk))
+            .await
+            .map_err(|e| TesRouteError::ProxyRelay(format!("write config.yaml: {e}")))?
             .map_err(|e| TesRouteError::ProxyRelay(format!("write config.yaml: {e}")))?;
 
         let mut req = self
@@ -682,21 +714,35 @@ impl MihomoController {
             })
             .buffer_unordered(24);
 
+        let mut probe_results: Vec<(String, String, String, i64)> = Vec::new();
+        let mut failed_ids: Vec<String> = Vec::new();
         let mut results = Vec::new();
         while let Some((node, probed_at, outcome)) = probe_stream.next().await {
             match outcome {
                 Ok(res) => {
-                    store
-                        .proxies()
-                        .update_proxy_probe(&node.id, &res.egress_ip, res.delay_ms, probed_at)
-                        .await?;
+                    probe_results.push((
+                        node.id.clone(),
+                        node.name.clone(),
+                        res.egress_ip.clone(),
+                        res.delay_ms,
+                    ));
                     results.push(res);
                 }
                 Err(err) => {
                     warn!(proxy = %node.name, error = %err, "egress probe failed");
-                    let _ = store.proxies().record_proxy_failure(&node.id, probed_at).await;
+                    failed_ids.push(node.id.clone());
+                    let _ = probed_at;
                 }
             }
+        }
+
+        // One transaction for all successes/failures instead of a round-trip per proxy.
+        store
+            .proxies()
+            .apply_probe_results_bulk(&probe_results, now_ms())
+            .await?;
+        for id in &failed_ids {
+            let _ = store.proxies().record_proxy_failure(id, now_ms()).await;
         }
         Ok(results)
     }
