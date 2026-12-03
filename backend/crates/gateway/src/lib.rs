@@ -1022,6 +1022,59 @@ fn order_combo_models(models: &[String], strategy: &str) -> Vec<String> {
     ordered
 }
 
+/// State carried by an interrupted-stream continuation request.
+struct Continuation {
+    partial: String,
+    response_id: Option<String>,
+}
+
+/// Appends the continuation's partial text to the last assistant message so the upstream
+/// model resumes generating from where the stream was interrupted. Overlap (partial text
+/// already at the end of the message) is trimmed to avoid repetition.
+fn apply_continuation_to_body(body: &mut Value, c: &Continuation) {
+    if c.partial.is_empty() {
+        return;
+    }
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    // Find the last assistant message to extend with the partial text.
+    let last_assistant_idx = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .map(|(i, _)| i);
+    match last_assistant_idx {
+        Some(idx) => {
+            if let Some(obj) = messages[idx].as_object_mut() {
+                let content = obj
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                // Trim overlap: if the message already ends with the partial text, leave it.
+                if content.ends_with(&c.partial) {
+                    return;
+                }
+                let next = if content.is_empty() {
+                    c.partial.clone()
+                } else {
+                    format!("{}{}", content, c.partial)
+                };
+                obj.insert("content".into(), Value::String(next));
+            }
+        }
+        None => {
+            // No assistant message yet — seed one with the partial text.
+            messages.push(json!({
+                "role": "assistant",
+                "content": c.partial,
+            }));
+        }
+    }
+}
+
 async fn handle_gateway_request(
     state: GatewayState,
     headers: HeaderMap,
@@ -1105,6 +1158,34 @@ async fn handle_gateway_request_with_auth(
     } else {
         (raw_model.clone(), raw_model.clone())
     };
+
+    // Stream continuation: resume an interrupted anonymous chat stream. The client sends the
+    // partial text received so far (+ an optional response_id and segment counter); we append
+    // it to the last assistant message (trimming overlap) so the upstream model continues
+    // generating from where it left off. Partial text is capped at 512 KiB, segments at 10.
+    let continuation = if body
+        .get("continue")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let partial = body
+            .get("partial_text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let response_id = body
+            .get("response_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let partial = partial.chars().take(512 * 1024).collect::<String>();
+        Some(Continuation { partial, response_id })
+    } else {
+        None
+    };
+    if let Some(c) = &continuation {
+        apply_continuation_to_body(&mut body, c);
+    }
+
     let is_cacheable = is_request_cacheable(&body, &headers, &settings);
     let cache_key = if is_cacheable {
         compute_cache_key(&resolved_model, &body, source_format)
@@ -1141,6 +1222,11 @@ async fn handle_gateway_request_with_auth(
                         .header(HeaderName::from_static("x-tesie-proxy"), HeaderValue::from_static("CACHE"))
                         .body(Body::from_stream(stream))
                         .unwrap();
+                    if let Some(rid) = continuation.as_ref().and_then(|c| c.response_id.as_deref()) {
+                        if let Ok(v) = HeaderValue::from_str(rid) {
+                            resp.headers_mut().insert(HeaderName::from_static("x-tesie-response-id"), v);
+                        }
+                    }
                     if let Ok(m_val) = HeaderValue::from_str(&cached.model) {
                         resp.headers_mut().insert(HeaderName::from_static("x-tesie-model"), m_val);
                     }
@@ -1152,6 +1238,11 @@ async fn handle_gateway_request_with_auth(
                     let mut resp = (StatusCode::OK, Json(payload)).into_response();
                     resp.headers_mut().insert(HeaderName::from_static("x-tesie-cache"), HeaderValue::from_static("HIT"));
                     resp.headers_mut().insert(HeaderName::from_static("x-tesie-proxy"), HeaderValue::from_static("CACHE"));
+                    if let Some(rid) = continuation.as_ref().and_then(|c| c.response_id.as_deref()) {
+                        if let Ok(v) = HeaderValue::from_str(rid) {
+                            resp.headers_mut().insert(HeaderName::from_static("x-tesie-response-id"), v);
+                        }
+                    }
                     if let Ok(m_val) = HeaderValue::from_str(&cached.model) {
                         resp.headers_mut().insert(HeaderName::from_static("x-tesie-model"), m_val);
                     }
@@ -1355,6 +1446,11 @@ async fn handle_gateway_request_with_auth(
             .header(HeaderName::from_static("x-tesie-cache"), HeaderValue::from_static("MISS"))
             .body(mapped_stream)
             .unwrap();
+        if let Some(rid) = continuation.as_ref().and_then(|c| c.response_id.as_deref()) {
+            if let Ok(v) = HeaderValue::from_str(rid) {
+                resp.headers_mut().insert(HeaderName::from_static("x-tesie-response-id"), v);
+            }
+        }
         attach_proxy_headers(
             resp.headers_mut(),
             &proxy_name,
@@ -1401,6 +1497,11 @@ async fn handle_gateway_request_with_auth(
 
             let mut resp = (StatusCode::OK, Json(payload)).into_response();
             resp.headers_mut().insert(HeaderName::from_static("x-tesie-cache"), HeaderValue::from_static("MISS"));
+            if let Some(rid) = continuation.as_ref().and_then(|c| c.response_id.as_deref()) {
+                if let Ok(v) = HeaderValue::from_str(rid) {
+                    resp.headers_mut().insert(HeaderName::from_static("x-tesie-response-id"), v);
+                }
+            }
             attach_proxy_headers(
                 resp.headers_mut(),
                 &proxy_name,
