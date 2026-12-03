@@ -31,6 +31,9 @@ pub struct UpdateSettingsInput {
     pub log_retention_days: Option<Option<i64>>,
     #[serde(default, deserialize_with = "crate::deserialize_double_option")]
     pub log_max_entries: Option<Option<i64>>,
+    pub model_aliases: Option<String>,
+    pub strip_free_suffix: Option<bool>,
+    pub log_file_path: Option<String>,
 }
 
 impl SettingsRepo {
@@ -125,6 +128,21 @@ impl SettingsRepo {
                 out.log_max_entries = Some(n.clamp(1_000, 1_000_000));
             }
         }
+        if let Some(v) = map.get("model_aliases") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(trimmed) {
+                    out.model_aliases = parsed;
+                }
+            }
+        }
+        if let Some(v) = map.get("strip_free_suffix") {
+            out.strip_free_suffix =
+                matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1");
+        }
+        if let Some(v) = map.get("log_file_path") {
+            out.log_file_path = v.trim().to_string();
+        }
 
         Ok(out)
     }
@@ -202,6 +220,16 @@ impl SettingsRepo {
                 .map(|v| v.clamp(1_000, 1_000_000).to_string())
                 .unwrap_or_default();
             self.set_raw("log_max_entries", &val, now).await?;
+        }
+        if let Some(aliases) = input.model_aliases {
+            self.set_raw("model_aliases", &aliases, now).await?;
+        }
+        if let Some(strip_free) = input.strip_free_suffix {
+            self.set_raw("strip_free_suffix", if strip_free { "true" } else { "false" }, now)
+                .await?;
+        }
+        if let Some(log_file_path) = input.log_file_path {
+            self.set_raw("log_file_path", &log_file_path, now).await?;
         }
 
         let updated = self.get_settings().await?;

@@ -587,6 +587,24 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("connect sqlite store: {e}"))?;
 
+    // Configure file logging from settings (hot-reloadable path stored in DB).
+    let settings = store.settings().get_settings().await.unwrap_or_default();
+    if !settings.log_file_path.is_empty() {
+        let log_file = tesie_core::LogFile::new();
+        if let Err(e) = log_file.apply(&settings.log_file_path) {
+            eprintln!("failed to open log file {}: {e}", settings.log_file_path);
+        } else {
+            let writer = tesie_core::LogFileWriter::new(log_file);
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| EnvFilter::new("info,tower_http=info")),
+                )
+                .with_writer(writer)
+                .init();
+        }
+    }
+
     if let Some(raw_urls) = cli.import_proxies_only {
         let normalized = raw_urls.replace(',', "\n");
         let imported = store

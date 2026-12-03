@@ -170,6 +170,9 @@ impl BackupRepo {
                     response_cache_max_entries: Some(s.response_cache_max_entries),
                     log_retention_days: Some(s.log_retention_days),
                     log_max_entries: Some(s.log_max_entries),
+                    model_aliases: None,
+                    strip_free_suffix: None,
+                    log_file_path: None,
                 })
                 .await?;
             summary.settings_updated = true;

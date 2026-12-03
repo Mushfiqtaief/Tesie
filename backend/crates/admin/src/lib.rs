@@ -2939,6 +2939,9 @@ struct UpdateSettingsBody {
     pub admin_password: Option<Option<String>>,
     #[serde(default)]
     pub clear_admin_password: Option<bool>,
+    pub model_aliases: Option<String>,
+    pub strip_free_suffix: Option<bool>,
+    pub log_file_path: Option<String>,
 }
 
 async fn update_settings(
@@ -2958,6 +2961,9 @@ async fn update_settings(
         response_cache_max_entries: body.response_cache_max_entries,
         log_retention_days: body.log_retention_days,
         log_max_entries: body.log_max_entries,
+        model_aliases: body.model_aliases,
+        strip_free_suffix: body.strip_free_suffix,
+        log_file_path: body.log_file_path,
     };
     state
         .store

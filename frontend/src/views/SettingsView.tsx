@@ -85,6 +85,12 @@ export const SettingsView = memo(function SettingsView({
   const [purgingCache, setPurgingCache] = useState(false);
   const [pruningLogs, setPruningLogs] = useState(false);
 
+  // Model aliases / strip-free-suffix / log file path state
+  const [modelAliasesInput, setModelAliasesInput] = useState("{}");
+  const [stripFreeSuffix, setStripFreeSuffix] = useState(false);
+  const [logFilePath, setLogFilePath] = useState("");
+  const [savingAliases, setSavingAliases] = useState(false);
+
   const loadCacheStats = useCallback(async () => {
     try {
       const stats = await api.getCacheStats();
@@ -100,6 +106,9 @@ export const SettingsView = memo(function SettingsView({
       const res = await api.getFullSettings();
       setData(res);
       setHealthIntervalInput(String(res.settings.proxy_test_interval_sec ?? 15));
+      setModelAliasesInput(JSON.stringify(res.settings.model_aliases ?? {}, null, 2));
+      setStripFreeSuffix(!!res.settings.strip_free_suffix);
+      setLogFilePath(res.settings.log_file_path ?? "");
       void loadCacheStats();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Failed to load Tesie settings", true);
@@ -426,6 +435,52 @@ export const SettingsView = memo(function SettingsView({
       onNotify(err instanceof Error ? err.message : "Failed to prune logs", true);
     } finally {
       setPruningLogs(false);
+    }
+  }
+
+  async function handleSaveModelAliases() {
+    if (!data) return;
+    let aliases: Record<string, string>;
+    try {
+      aliases = JSON.parse(modelAliasesInput || "{}");
+    } catch {
+      onNotify("Model aliases must be valid JSON", true);
+      return;
+    }
+    setSavingAliases(true);
+    try {
+      const updated = await api.updateFullSettings({ model_aliases: aliases });
+      setData(updated);
+      setModelAliasesInput(JSON.stringify(updated.settings.model_aliases ?? {}, null, 2));
+      onNotify("Model aliases saved");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to save model aliases", true);
+    } finally {
+      setSavingAliases(false);
+    }
+  }
+
+  async function handleToggleStripFreeSuffix(enabled: boolean) {
+    if (!data) return;
+    try {
+      const updated = await api.updateFullSettings({ strip_free_suffix: enabled });
+      setData(updated);
+      setStripFreeSuffix(enabled);
+      onNotify(enabled ? "Strip -free suffix enabled" : "Strip -free suffix disabled");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to update strip -free suffix", true);
+    }
+  }
+
+  async function handleSaveLogFilePath() {
+    if (!data) return;
+    try {
+      const updated = await api.updateFullSettings({ log_file_path: logFilePath.trim() });
+      setData(updated);
+      setLogFilePath(updated.settings.log_file_path ?? "");
+      onNotify(updated.settings.log_file_path ? "Log file path saved" : "File logging disabled");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to save log file path", true);
     }
   }
 
@@ -1114,6 +1169,81 @@ export const SettingsView = memo(function SettingsView({
                   <Database className="h-3.5 w-3.5" />
                   {pruningLogs ? "Vacuuming…" : "Prune & Vacuum"}
                 </Button>
+              </div>
+            </div>
+          </div>
+
+          {/* Row 3.5: Model Aliases, Strip -free Suffix & Log File Path */}
+          <div className="px-6 py-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="max-w-md">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-medium text-[var(--text-primary)]">
+                    Model Public Aliases
+                  </span>
+                  <StatusPill tone={Object.keys(data?.settings.model_aliases ?? {}).length > 0 ? "success" : "neutral"} dot>
+                    Active
+                  </StatusPill>
+                </div>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)] leading-relaxed">
+                  Map public model names to upstream IDs (e.g. <code className="font-mono text-[11px]">{'"beam-pro": "beam-free"'}</code>). Requests using a public alias are routed to the upstream ID; responses echo the alias.
+                </p>
+              </div>
+              <div className="flex items-center gap-3">
+                <textarea
+                  value={modelAliasesInput}
+                  onChange={(e) => setModelAliasesInput(e.target.value)}
+                  className={`${INPUT_CLASS} w-80 font-mono text-[11px] py-1.5 px-2.5`}
+                  placeholder="{ }"
+                  spellCheck="false"
+                />
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={savingAliases}
+                  onClick={() => void handleSaveModelAliases()}
+                >
+                  {savingAliases ? "Saving…" : "Save Aliases"}
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 px-2">
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={stripFreeSuffix}
+                  onChange={(e) => void handleToggleStripFreeSuffix(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent)]"
+                />
+                <label className="text-xs text-[var(--text-secondary)] cursor-pointer">
+                  Automatically strip <code className="font-mono text-[11px]">-free</code> from public model names (upstream IDs remain accepted)
+                </label>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 px-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs text-[var(--text-muted)] shrink-0">Log file path:</span>
+                <input
+                  type="text"
+                  value={logFilePath}
+                  onChange={(e) => setLogFilePath(e.target.value)}
+                  placeholder="logs/gateway.log"
+                  className={`${INPUT_CLASS} w-64 text-[11px] py-1.5 px-2 font-mono`}
+                  spellCheck="false"
+                  autoComplete="off"
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void handleSaveLogFilePath()}
+                >
+                  Save Log Path
+                </Button>
+                <p className="text-[10px] text-[var(--text-muted)] leading-relaxed flex-1">
+                  Empty disables file logging. Relative paths resolve beside the configuration file. Rotates at ~32 MiB, retaining one .1 backup.
+                </p>
               </div>
             </div>
           </div>

@@ -736,6 +736,9 @@ export interface GatewaySettings {
   response_cache_max_entries: number;
   log_retention_days: number | null;
   log_max_entries: number | null;
+  model_aliases: Record<string, string>;
+  strip_free_suffix: boolean;
+  log_file_path: string;
 }
 
 export interface SettingsSystemInfo {

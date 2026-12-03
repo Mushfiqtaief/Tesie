@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -408,6 +409,15 @@ pub struct GatewaySettings {
     pub response_cache_max_entries: i64,
     pub log_retention_days: Option<i64>,
     pub log_max_entries: Option<i64>,
+    /// Public model name -> upstream ID mapping. Requests using a public alias are
+    /// routed to the upstream ID; responses echo the public alias.
+    pub model_aliases: HashMap<String, String>,
+    /// Automatically publish routable `*-free` models without the `-free` suffix
+    /// (when the name is not reserved or already a known upstream ID).
+    pub strip_free_suffix: bool,
+    /// Optional path to a file that mirrors structured log records to disk.
+    /// Empty disables file logging. Relative paths resolve beside the configuration.
+    pub log_file_path: String,
 }
 
 impl Default for GatewaySettings {
@@ -425,6 +435,9 @@ impl Default for GatewaySettings {
             response_cache_max_entries: 5_000,
             log_retention_days: Some(30),
             log_max_entries: Some(25_000),
+            model_aliases: HashMap::new(),
+            strip_free_suffix: false,
+            log_file_path: String::new(),
         }
     }
 }

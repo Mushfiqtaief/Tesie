@@ -1,9 +1,10 @@
-﻿pub mod aggregator;
+pub mod aggregator;
 pub mod bridge;
 pub mod cache_engine;
 
 pub use cache_engine::*;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -139,7 +140,13 @@ async fn list_models(
     if let Err(err) = authorize_client(&state, &headers).await {
         return Err(error_to_response(&err));
     }
-    let models = state
+    let settings = state
+        .store
+        .settings()
+        .get_settings()
+        .await
+        .unwrap_or_default();
+    let mut models = state
         .catalog
         .list_models(
             &state.store,
@@ -148,6 +155,34 @@ async fn list_models(
             state.fetch_live_models,
         )
         .await;
+    // Apply model aliases: show the public alias instead of the upstream ID.
+    let reverse_aliases: HashMap<&String, &String> = settings
+        .model_aliases
+        .iter()
+        .map(|(public, upstream)| (upstream, public))
+        .collect();
+    let existing_ids: HashSet<String> = models.iter().map(|m| m.id.clone()).collect();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for entry in &mut models {
+        let mut new_id = entry.id.clone();
+        if let Some(alias) = reverse_aliases.get(&entry.id) {
+            new_id = alias.to_string();
+        } else if settings.strip_free_suffix {
+            if let Some(base) = entry.id.strip_suffix("-free") {
+                if !base.is_empty()
+                    && !seen_ids.contains(base)
+                    && !settings.model_aliases.contains_key(base)
+                    && !existing_ids.contains(base)
+                {
+                    new_id = base.to_string();
+                }
+            }
+        }
+        if new_id != entry.id {
+            seen_ids.insert(new_id.clone());
+            entry.id = new_id;
+        }
+    }
     Ok(Json(json!({ "object": "list", "data": models })))
 }
 
@@ -1053,9 +1088,26 @@ async fn handle_gateway_request_with_auth(
         .get_settings()
         .await
         .unwrap_or_default();
+    // Resolve model aliases: public name -> upstream ID (direct models only, not combos).
+    // The body's model field is rewritten to the upstream ID before execution; `public_model`
+    // tracks the alias (or the model itself) for response echoing. `resolved_model` is the
+    // upstream ID used for routing and execution.
+    let (resolved_model, public_model) = if !raw_model.starts_with("combo/") {
+        if let Some(upstream) = settings.model_aliases.get(&raw_model) {
+            let alias = raw_model.clone();
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("model".into(), Value::String(upstream.clone()));
+            }
+            (upstream.clone(), alias)
+        } else {
+            (raw_model.clone(), raw_model.clone())
+        }
+    } else {
+        (raw_model.clone(), raw_model.clone())
+    };
     let is_cacheable = is_request_cacheable(&body, &headers, &settings);
     let cache_key = if is_cacheable {
-        compute_cache_key(&raw_model, &body, source_format)
+        compute_cache_key(&resolved_model, &body, source_format)
     } else {
         None
     };
@@ -1080,7 +1132,7 @@ async fn handle_gateway_request_with_auth(
         if let Some(cached) = cached_opt {
             if let Ok(payload) = serde_json::from_str::<Value>(&cached.response_payload) {
                 if client_wants_stream {
-                    let stream = replay_cached_as_sse_stream(source_format, &raw_model, &payload);
+                    let stream = replay_cached_as_sse_stream(source_format, &resolved_model, &payload);
                     let mut resp = Response::builder()
                         .status(StatusCode::OK)
                         .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -1204,7 +1256,7 @@ async fn handle_gateway_request_with_auth(
             &state.engine,
             &mut body,
             source_format,
-            &raw_model,
+            &resolved_model,
             &header_pairs,
             &api_key_id,
             &bridge_cfg,
@@ -1216,7 +1268,7 @@ async fn handle_gateway_request_with_auth(
             .execute_chat(ProviderRequest {
                 request_id: Uuid::new_v4().to_string(),
                 source_format,
-                raw_model,
+                raw_model: resolved_model,
                 body,
                 headers: header_pairs,
                 api_key_id,
@@ -1307,7 +1359,7 @@ async fn handle_gateway_request_with_auth(
             resp.headers_mut(),
             &proxy_name,
             egress_ip.as_deref(),
-            &model,
+            &public_model,
             resolved_combo_name.as_deref(),
             ts_report.saved_tokens,
         );
@@ -1315,7 +1367,7 @@ async fn handle_gateway_request_with_auth(
     }
 
     match drain_and_aggregate(source_format, &model, provider_resp.stream).await {
-        Ok(payload) => {
+        Ok(mut payload) => {
             if let Some(key_str) = cache_key {
                 let (prompt_tok, comp_tok, tot_tok) = extract_usage_tokens(&payload);
                 let now = tesie_store::now_ms();
@@ -1340,13 +1392,20 @@ async fn handle_gateway_request_with_auth(
                 });
             }
 
+            // Echo the public alias in the response body when an alias was used.
+            if public_model != model {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("model".into(), Value::String(public_model.clone()));
+                }
+            }
+
             let mut resp = (StatusCode::OK, Json(payload)).into_response();
             resp.headers_mut().insert(HeaderName::from_static("x-tesie-cache"), HeaderValue::from_static("MISS"));
             attach_proxy_headers(
                 resp.headers_mut(),
                 &proxy_name,
                 egress_ip.as_deref(),
-                &model,
+                &public_model,
                 resolved_combo_name.as_deref(),
                 ts_report.saved_tokens,
             );
