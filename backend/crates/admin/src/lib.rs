@@ -2325,6 +2325,7 @@ async fn get_provider_quotas(
                 max_tokens_per_window: None,
                 session_ttl_ms: 14_400_000,
                 thinking_level: "auto".into(),
+                max_attempts: None,
                 probe_enabled: true,
                 probe_interval_sec: 60,
                 routing_strategy: "round-robin".into(),
