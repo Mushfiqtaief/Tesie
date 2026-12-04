@@ -622,3 +622,103 @@ async fn status_counts_match_the_materialized_quota_list() {
         "cooling count must match the materialized list"
     );
 }
+
+#[tokio::test]
+async fn factory_reset_wipes_data_but_keeps_the_admin_password() {
+    let store = Store::connect_in_memory().await.unwrap();
+    store
+        .settings()
+        .set_admin_password(Some("super-secret-dashboard-pw"))
+        .await
+        .unwrap();
+    store
+        .settings()
+        .update_settings(UpdateSettingsInput {
+            strict_proxy_mode: Some(true),
+            log_retention_days: Some(Some(90)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .proxies()
+        .upsert_proxy(CreateProxyInput {
+            name: "p1".into(),
+            proxy_url: Some("http://127.0.0.1:8001".into()),
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .keys()
+        .create_key(CreateApiKeyInput {
+            name: "k1".into(),
+            quota_tokens_limit: None,
+            quota_requests_limit: None,
+        })
+        .await
+        .unwrap();
+    store
+        .usage()
+        .insert_log(tesie_core::UsageLogInput {
+            request_id: "req-1".into(),
+            api_key_id: None,
+            provider_id: "opencode".into(),
+            model: "m".into(),
+            proxy_name: "direct".into(),
+            egress_ip: None,
+            status_code: 200,
+            prompt_tokens: 1,
+            cached_tokens: 0,
+            completion_tokens: 1,
+            total_tokens: 2,
+            latency_ms: 10,
+            ttft_ms: None,
+            tokens_per_sec: None,
+            error_kind: None,
+            error_detail: None,
+            upstream_url: None,
+            attempt_count: 1,
+            attempt_trace: None,
+            session_id: None,
+            wire_format: None,
+        })
+        .await
+        .unwrap();
+
+    let summary = store.factory_reset().await.unwrap();
+
+    assert_eq!(summary.proxy_nodes, 1);
+    assert_eq!(summary.api_keys, 1);
+    assert_eq!(summary.usage_logs, 1);
+    assert!(summary.settings_reset >= 1);
+
+    let remaining_proxies = store.proxies().list_proxies().await.unwrap();
+    assert!(
+        remaining_proxies.iter().all(|p| p.is_direct),
+        "only the structural direct node may survive"
+    );
+    assert_eq!(store.keys().list_keys().await.unwrap().len(), 0);
+    assert_eq!(store.usage().count_logs().await.unwrap(), 0);
+
+    let settings = store.settings().get_settings().await.unwrap();
+    let defaults = tesie_core::GatewaySettings::default();
+    assert_eq!(settings.strict_proxy_mode, defaults.strict_proxy_mode);
+    assert_eq!(settings.log_retention_days, defaults.log_retention_days);
+
+    assert!(
+        store.settings().verify_admin_password("super-secret-dashboard-pw").await.unwrap(),
+        "factory reset must not lock the user out of the dashboard"
+    );
+
+    // Provider defaults are re-seeded so the gateway still has a usable config.
+    assert!(
+        store
+            .provider_configs()
+            .get_or_default("opencode")
+            .await
+            .unwrap()
+            .enabled
+    );
+}

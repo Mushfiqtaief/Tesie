@@ -25,6 +25,7 @@ import type {
   IpQuotaWithProxies,
   LogQueryParams,
   MihomoProxyState,
+  FactoryResetResponse,
   MultimodalBridgeConfig,
   OAuthSessionPollStatus,
   OpenAiModelEntry,
@@ -883,6 +884,13 @@ export const api = {
   resetAllCooldownsMaintenance: async (): Promise<ResetCooldownsResponse> => {
     return requestJson<ResetCooldownsResponse>("/api/admin/maintenance/reset-cooldowns", {
       method: "POST",
+    });
+  },
+
+  factoryReset: async (): Promise<FactoryResetResponse> => {
+    return requestJson<FactoryResetResponse>("/api/admin/maintenance/factory-reset", {
+      method: "POST",
+      body: JSON.stringify({ confirm: "RESET" }),
     });
   },
 };
