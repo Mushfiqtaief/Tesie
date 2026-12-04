@@ -291,11 +291,14 @@ impl QuotasRepo {
             .list_for_provider_config(cfg)
             .await?;
 
-        for node in &proxies {
-            let ovh_key = format!("ovh:{}", node.ip_key());
-            self.ensure_ip_quota_row_for_provider("ovh", &ovh_key, 60_000, Some(2), now)
-                .await?;
-        }
+        // One bulk INSERT for the whole selection. A per-node loop here meant a
+        // 12k-iteration sequence of SQLite round trips on every OVH request.
+        let ovh_keys: Vec<String> = proxies
+            .iter()
+            .map(|node| format!("ovh:{}", node.ip_key()))
+            .collect();
+        self.ensure_ip_quota_rows_bulk_for_provider("ovh", &ovh_keys, 60_000, Some(2), now)
+            .await?;
 
         let all_quotas = self.list_ip_quotas_raw().await?;
         let quota_map: HashMap<String, IpQuota> = all_quotas
@@ -797,10 +800,23 @@ impl QuotasRepo {
     ) -> Result<Vec<IpQuotaWithProxies>> {
         let now = now_ms();
         self.refresh_windows_and_cooldowns(now).await?;
-        let settings = SettingsRepo::new(self.pool.clone()).get_settings().await?;
         let selected_proxies = ProxiesRepo::new(self.pool.clone())
             .list_for_provider_config(cfg)
             .await?;
+        self.list_ip_quotas_for_config_with_proxies(cfg, selected_proxies, now)
+            .await
+    }
+
+    /// Same as [`list_ip_quotas_for_config`], but reuses a proxy list the caller
+    /// already loaded. The admin quota endpoint needs both the OpenCode and OVH
+    /// views of one pool; reloading 12k rows for the second one was pure waste.
+    pub async fn list_ip_quotas_for_config_with_proxies(
+        &self,
+        cfg: &ProviderConfig,
+        selected_proxies: Vec<ProxyNode>,
+        now: i64,
+    ) -> Result<Vec<IpQuotaWithProxies>> {
+        let settings = SettingsRepo::new(self.pool.clone()).get_settings().await?;
 
         let is_ovh = cfg.provider_id == "ovh";
         let mut ordered_ip_keys: Vec<String> = Vec::new();
@@ -906,6 +922,99 @@ impl QuotasRepo {
             .await
             .map_err(map_sqlx_err)?;
         row.try_get::<i64, _>("n").map_err(map_sqlx_err)
+    }
+
+    /// Counts quotas by status restricted to IPs that still belong to a live
+    /// proxy. `ip_quotas` keeps rows for egress IPs after a proxy is deleted or
+    /// re-probed elsewhere, so an unrestricted `COUNT(*)` over-reports compared
+    /// to the list views, which only surface rows matching the current pool.
+    ///
+    /// One `GROUP BY` over a join against the live key set, instead of building
+    /// the list: the dashboard `/status` endpoint calls this on every poll and
+    /// previously materialized 12k rows to produce two numbers.
+    pub async fn count_live_ip_quotas_by_statuses(
+        &self,
+        statuses: &[&str],
+        is_ovh: bool,
+    ) -> Result<HashMap<String, i64>> {
+        let mut out: HashMap<String, i64> =
+            statuses.iter().map(|s| ((*s).to_string(), 0)).collect();
+        if statuses.is_empty() {
+            return Ok(out);
+        }
+
+        // Temp table of live keys, then one grouped join. A 12k-element IN list
+        // and a VALUES CTE both made SQLite pick pathological plans here (33-50s
+        // at 12k keys); a small temp table lets it use the ip_quotas primary key.
+        let keys = ProxiesRepo::new(self.pool.clone()).list_ip_keys().await?;
+        if keys.is_empty() {
+            return Ok(out);
+        }
+
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx_err)?;
+        sqlx::query("CREATE TEMP TABLE IF NOT EXISTS _live_keys (key TEXT PRIMARY KEY)")
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+        sqlx::query("DELETE FROM _live_keys")
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        const CHUNK: usize = 500;
+        for chunk in keys.chunks(CHUNK) {
+            let placeholders = vec!["(?)"; chunk.len()].join(", ");
+            let sql = format!("INSERT OR IGNORE INTO _live_keys (key) VALUES {placeholders}");
+            let mut q = sqlx::query(&sql);
+            for key in chunk {
+                q = q.bind(if is_ovh {
+                    format!("ovh:{key}")
+                } else {
+                    key.clone()
+                });
+            }
+            q.execute(&mut *conn).await.map_err(map_sqlx_err)?;
+        }
+
+        let status_placeholders = vec!["?"; statuses.len()].join(", ");
+        let sql = format!(
+            "SELECT q.status AS status, COUNT(*) AS n
+             FROM ip_quotas q
+             JOIN _live_keys l ON l.key = q.ip_key
+             WHERE q.status IN ({status_placeholders})
+             GROUP BY q.status"
+        );
+        let mut q = sqlx::query(&sql);
+        for st in statuses {
+            q = q.bind(*st);
+        }
+        let rows = q.fetch_all(&mut *conn).await.map_err(map_sqlx_err)?;
+        let mut counted: HashMap<String, i64> = HashMap::new();
+        for row in rows.iter() {
+            let st: String = row.try_get("status").map_err(map_sqlx_err)?;
+            let n: i64 = row.try_get("n").map_err(map_sqlx_err)?;
+            counted.insert(st, n);
+        }
+        let _ = sqlx::query("DROP TABLE IF EXISTS _live_keys")
+            .execute(&mut *conn)
+            .await;
+
+        for (k, v) in counted {
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    /// Single-status convenience wrapper around
+    /// [`count_live_ip_quotas_by_statuses`]. Prefer the plural form when more
+    /// than one count is needed.
+    pub async fn count_live_ip_quotas_by_status(
+        &self,
+        status: &str,
+        is_ovh: bool,
+    ) -> Result<i64> {
+        let mut counts = self.count_live_ip_quotas_by_statuses(&[status], is_ovh).await?;
+        Ok(counts.remove(status).unwrap_or(0))
     }
 
     pub async fn reset_all_cooling(&self, now: i64) -> Result<u64> {

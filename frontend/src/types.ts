@@ -122,6 +122,12 @@ export interface ProxyBriefListResponse {
   last_auto_test_at: number | null;
 }
 
+export interface IpQuotaSummary {
+  total: number;
+  active: number;
+  cooling: number;
+}
+
 export interface IpQuotaWithProxies {
   ip_key: string;
   provider_id: string;

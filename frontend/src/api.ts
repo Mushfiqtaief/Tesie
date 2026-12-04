@@ -21,6 +21,7 @@ import type {
   CreateProxyPayload,
   CustomProvider,
   GatewaySettings,
+  IpQuotaSummary,
   IpQuotaWithProxies,
   LogQueryParams,
   MihomoProxyState,
@@ -299,20 +300,34 @@ export const api = {
     });
   },
 
-  getIpQuotasWithMeta: async (): Promise<{
+  getIpQuotasWithMeta: async (params?: {
+    limit?: number;
+    offset?: number;
+  }): Promise<{
     ip_quotas: IpQuotaWithProxies[];
+    total: number;
+    summary: IpQuotaSummary | null;
     refreshed_at: number;
     refresh_interval_sec: number;
     probe_status: QuotaProbeStatus | null;
   }> => {
+    const search = new URLSearchParams();
+    if (params?.limit !== undefined) search.set("limit", String(params.limit));
+    if (params?.offset !== undefined) search.set("offset", String(params.offset));
+    const qs = search.toString();
     const res = await requestJson<{
       ip_quotas: IpQuotaWithProxies[];
+      total?: number;
+      summary?: IpQuotaSummary;
       refreshed_at?: number;
       refresh_interval_sec?: number;
       probe_status?: QuotaProbeStatus;
-    }>("/api/admin/quotas/ips");
+    }>(`/api/admin/quotas/ips${qs ? `?${qs}` : ""}`);
+    const rows = res.ip_quotas || [];
     return {
-      ip_quotas: res.ip_quotas || [],
+      ip_quotas: rows,
+      total: res.total ?? rows.length,
+      summary: res.summary ?? null,
       refreshed_at: res.refreshed_at ?? Date.now(),
       refresh_interval_sec: res.refresh_interval_sec ?? 30,
       probe_status: res.probe_status ?? null,

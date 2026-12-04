@@ -442,27 +442,22 @@ async fn get_auth_status(
 async fn get_status(State(state): State<AdminState>) -> std::result::Result<Json<Value>, Response> {
     let core_health = state.mihomo.health().await.ok();
     let total_proxies = state.store.proxies().count_proxies().await.map_err(err_resp)?;
-    let oc_cfg = state
-        .store
-        .provider_configs()
-        .get_or_default("opencode")
-        .await
-        .map_err(err_resp)?;
-    let quotas = state
+
+    // Counted in SQL. This endpoint is polled every few seconds from every
+    // dashboard route, so it must never build the quota list: doing that ran a
+    // full-table UPDATE, a 12k-row insert and two 12k-row reads just to count
+    // two values.
+    // Scoped to IPs still present in the pool so the numbers match what the
+    // quota views list (ip_quotas retains rows for removed proxies). Both counts
+    // come from one pool scan.
+    let status_counts = state
         .store
         .quotas()
-        .list_ip_quotas_for_config(&oc_cfg)
+        .count_live_ip_quotas_by_statuses(&["active", "cooldown"], false)
         .await
-        .map_err(err_resp)?;
-
-    let active_ips = quotas
-        .iter()
-        .filter(|q| q.quota.status == IpQuotaStatus::Active)
-        .count();
-    let cooling_ips = quotas
-        .iter()
-        .filter(|q| q.quota.status == IpQuotaStatus::Cooldown)
-        .count();
+        .unwrap_or_default();
+    let active_ips = status_counts.get("active").copied().unwrap_or(0);
+    let cooling_ips = status_counts.get("cooldown").copied().unwrap_or(0);
 
     let data_dir = state
         .mihomo
@@ -658,10 +653,10 @@ async fn list_proxies(
             let Some(q) = q_lower.as_deref() else {
                 return true;
             };
-            p.name.to_ascii_lowercase().contains(q)
-                || p.proxy_type.to_ascii_lowercase().contains(q)
-                || p.ip.as_deref().is_some_and(|v| v.to_ascii_lowercase().contains(q))
-                || p.host.as_deref().is_some_and(|v| v.to_ascii_lowercase().contains(q))
+            contains_ascii_ci(&p.name, q)
+                || contains_ascii_ci(&p.proxy_type, q)
+                || p.ip.as_deref().is_some_and(|v| contains_ascii_ci(v, q))
+                || p.host.as_deref().is_some_and(|v| contains_ascii_ci(v, q))
                 || p.port.map(|v| v.to_string()).is_some_and(|v| v.contains(q))
         })
         .collect();
@@ -713,7 +708,7 @@ async fn list_proxies(
         "total": total,
         "offset": offset,
         "limit": limit,
-        "next_node_index": state.store.proxies().next_node_index().await.unwrap_or(1),
+        "next_node_index": next_node_index_from_pool(&proxies),
         "summary": {
             "total": external_total,
             "healthy": healthy_count,
@@ -1122,8 +1117,19 @@ async fn probe_single_proxy(
     test_single_proxy(State(state), Path(id), Query(q)).await
 }
 
+#[derive(Deserialize, Default)]
+struct QuotaListQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
+const QUOTA_PAGE_MAX: usize = 1000;
+
 async fn list_ip_quotas(
     State(state): State<AdminState>,
+    Query(query): Query<QuotaListQuery>,
 ) -> std::result::Result<Json<Value>, Response> {
     let now = now_ms();
     let oc_cfg = state
@@ -1154,17 +1160,68 @@ async fn list_ip_quotas(
             updated_at: now,
         });
 
+    // Load the pool once and derive both provider views from it. Previously this
+    // ran the full quota pipeline twice, each scanning and re-inserting 12k rows.
+    let pool = state
+        .store
+        .proxies()
+        .list_for_provider_config(&oc_cfg)
+        .await
+        .map_err(err_resp)?;
+    let pool_for_ovh = pool.clone();
     let (oc_quotas_res, ovh_quotas_res) = tokio::join!(
-        async { state.store.quotas().list_ip_quotas_for_config(&oc_cfg).await },
-        async { state.store.quotas().list_ip_quotas_for_config(&ovh_cfg).await },
+        async {
+            state
+                .store
+                .quotas()
+                .list_ip_quotas_for_config_with_proxies(&oc_cfg, pool, now)
+                .await
+        },
+        async {
+            state
+                .store
+                .quotas()
+                .list_ip_quotas_for_config_with_proxies(&ovh_cfg, pool_for_ovh, now)
+                .await
+        },
     );
     let mut all_quotas = oc_quotas_res.map_err(err_resp)?;
     if let Ok(ovh_quotas) = ovh_quotas_res {
         all_quotas.extend(ovh_quotas);
     }
+
+    // Whole-set counters so the UI never needs every row to show a total.
+    let total = all_quotas.len();
+    let active = all_quotas
+        .iter()
+        .filter(|q| q.quota.status == IpQuotaStatus::Active)
+        .count();
+    let cooling = all_quotas
+        .iter()
+        .filter(|q| q.quota.status == IpQuotaStatus::Cooldown)
+        .count();
+
+    // Pagination is opt-in: the quota view pages and filters client-side over the
+    // full set, so truncating by default would silently hide rows and corrupt its
+    // counts. Callers that only need a window can pass limit/offset.
+    let offset = query.offset.unwrap_or(0).min(total);
+    let limit = query
+        .limit
+        .unwrap_or(total.saturating_sub(offset))
+        .clamp(1, QUOTA_PAGE_MAX.max(1));
+    let page: Vec<_> = all_quotas.into_iter().skip(offset).take(limit).collect();
+
     let probe_status = state.engine.quota_probe_status().await;
     Ok(Json(json!({
-        "ip_quotas": all_quotas,
+        "ip_quotas": page,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "summary": {
+            "total": total,
+            "active": active,
+            "cooling": cooling,
+        },
         "proxy_mode": oc_cfg.proxy_mode,
         "selected_proxy_count": oc_cfg.selected_proxy_ids.len(),
         "refreshed_at": now,
@@ -1483,6 +1540,86 @@ async fn delete_connection(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Case-insensitive substring test that avoids allocating a lowercased copy.
+/// The pool filter runs over every proxy on each poll, so a per-row `String`
+/// allocation was measurable at 12k nodes.
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Highest `NODE - N` index in an already-loaded pool, +1. Avoids re-reading and
+/// re-parsing every proxy name on each poll just to pick the next default name.
+fn next_node_index_from_pool(pool: &[ProxyNode]) -> usize {
+    pool.iter()
+        .filter(|p| !p.is_direct)
+        .filter_map(|p| tesie_store::proxies::parse_node_number(&p.name))
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+/// Applies a provider's proxy-selection mode to an already-loaded pool.
+///
+/// Mirrors `ProxiesRepo::list_for_provider_config` without re-reading the pool,
+/// so handlers that need several provider views scan the table once instead of
+/// once per provider (a 12k-row scan each time).
+fn proxies_for_cfg(pool: &[ProxyNode], cfg: &tesie_core::ProviderConfig) -> Vec<ProxyNode> {
+    let direct_nodes: Vec<ProxyNode> = pool
+        .iter()
+        .filter(|p| p.enabled && p.is_direct)
+        .cloned()
+        .collect();
+
+    match cfg.proxy_mode.as_str() {
+        "direct" | "none" => direct_nodes,
+        "selected" => {
+            if cfg.selected_proxy_ids.is_empty() {
+                return direct_nodes;
+            }
+            let wanted: std::collections::HashSet<&str> =
+                cfg.selected_proxy_ids.iter().map(String::as_str).collect();
+            let selected: Vec<ProxyNode> = pool
+                .iter()
+                .filter(|p| p.enabled && !p.is_direct && wanted.contains(p.id.as_str()))
+                .cloned()
+                .collect();
+            if selected.is_empty() {
+                direct_nodes
+            } else {
+                selected
+            }
+        }
+        "pool_strict" => pool
+            .iter()
+            .filter(|p| p.enabled && !p.is_direct)
+            .cloned()
+            .collect(),
+        "pool_with_direct" | "pool" => pool.iter().filter(|p| p.enabled).cloned().collect(),
+        // Default / "all"
+        _ => {
+            let external: Vec<ProxyNode> = pool
+                .iter()
+                .filter(|p| p.enabled && !p.is_direct)
+                .cloned()
+                .collect();
+            if external.is_empty() {
+                direct_nodes
+            } else {
+                external
+            }
+        }
+    }
+}
+
 fn redact_api_key(k: &ApiKeyRecord) -> Value {
     json!({
         "id": k.id,
@@ -1645,8 +1782,16 @@ async fn get_topology(
     let combos = combos_res.unwrap_or_default();
     let custom_providers = custom_providers_res.unwrap_or_default();
 
+    // Reuse the pool already loaded above instead of scanning 12k rows again.
+    let oc_pool = proxies_for_cfg(&proxies, &oc_cfg);
     let (quotas_res, ovh_cands_res) = tokio::join!(
-        async { state.store.quotas().list_ip_quotas_for_config(&oc_cfg).await },
+        async {
+            state
+                .store
+                .quotas()
+                .list_ip_quotas_for_config_with_proxies(&oc_cfg, oc_pool, now_ts)
+                .await
+        },
         async {
             state
                 .store
@@ -2053,17 +2198,24 @@ async fn list_providers(
     let ag_accounts = ag_accounts_res.unwrap_or_default();
     let custom_providers = custom_providers_res.map_err(err_resp)?;
 
-    let (oc_proxies_res, ag_proxies_res, ovh_proxies_res, quotas_res) = tokio::join!(
-        async { state.store.proxies().list_for_provider_config(&oc_cfg).await },
-        async { state.store.proxies().list_for_provider_config(&ag_cfg).await },
-        async { state.store.proxies().list_for_provider_config(&ovh_cfg).await },
-        async { state.store.quotas().list_ip_quotas_for_config(&oc_cfg).await },
-    );
-
-    let oc_proxies = oc_proxies_res.map_err(err_resp)?;
-    let ag_proxies = ag_proxies_res.map_err(err_resp)?;
-    let ovh_proxies = ovh_proxies_res.map_err(err_resp)?;
-    let quotas = quotas_res.map_err(err_resp)?;
+    // Load the pool once and derive every provider view from it. Each
+    // list_for_provider_config call scanned all 12k rows, and this ran it three
+    // times plus once more inside the quota listing.
+    let full_pool = state
+        .store
+        .proxies()
+        .list_proxies_lean()
+        .await
+        .map_err(err_resp)?;
+    let oc_proxies = proxies_for_cfg(&full_pool, &oc_cfg);
+    let ag_proxies = proxies_for_cfg(&full_pool, &ag_cfg);
+    let ovh_proxies = proxies_for_cfg(&full_pool, &ovh_cfg);
+    let quotas = state
+        .store
+        .quotas()
+        .list_ip_quotas_for_config_with_proxies(&oc_cfg, oc_proxies.clone(), now_ms())
+        .await
+        .map_err(err_resp)?;
 
     let count_health = |nodes: &[ProxyNode]| -> (usize, usize) {
         let mut h = 0usize;

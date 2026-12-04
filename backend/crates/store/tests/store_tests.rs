@@ -541,3 +541,84 @@ async fn prune_logs_respects_time_and_max_entries() {
     assert_eq!(deleted_capacity, 3);
     assert_eq!(usage.count_logs().await.unwrap(), 4);
 }
+
+/// The dashboard `/status` endpoint counts active/cooling IPs with SQL
+/// aggregates instead of materializing the quota list. This pins the cheap path
+/// to the same numbers the list-based path produced, so the optimization cannot
+/// silently drift from the old semantics.
+#[tokio::test]
+async fn status_counts_match_the_materialized_quota_list() {
+    let store = Store::connect_in_memory().await.unwrap();
+    let now = now_ms();
+
+    // Three distinct exit IPs.
+    for (i, ip) in ["203.0.113.11", "203.0.113.12", "203.0.113.13"]
+        .iter()
+        .enumerate()
+    {
+        let p = store
+            .proxies()
+            .upsert_proxy(CreateProxyInput {
+                name: format!("NODE - {}", i + 1),
+                proxy_type: Some("socks5".into()),
+                host: Some(format!("10.0.0.{}", i + 1)),
+                port: Some(1080),
+                username: None,
+                password: None,
+                proxy_url: Some(format!("socks5://10.0.0.{}:1080", i + 1)),
+                raw_outbound_json: None,
+                enabled: Some(true),
+            })
+            .await
+            .unwrap();
+        store
+            .proxies()
+            .update_proxy_probe(&p.id, ip, 10, now)
+            .await
+            .unwrap();
+    }
+
+    let cfg = store
+        .provider_configs()
+        .get_or_default("opencode")
+        .await
+        .unwrap();
+
+    // Put one IP into cooldown so both counters are non-trivial.
+    store
+        .quotas()
+        .record_rate_limit("203.0.113.12", Some(now + 600_000), "test", now)
+        .await
+        .unwrap();
+
+    let listed = store.quotas().list_ip_quotas_for_config(&cfg).await.unwrap();
+    let listed_active = listed
+        .iter()
+        .filter(|q| q.quota.status == IpQuotaStatus::Active)
+        .count() as i64;
+    let listed_cooling = listed
+        .iter()
+        .filter(|q| q.quota.status == IpQuotaStatus::Cooldown)
+        .count() as i64;
+
+    let counted_active = store
+        .quotas()
+        .count_live_ip_quotas_by_status("active", false)
+        .await
+        .unwrap();
+    let counted_cooling = store
+        .quotas()
+        .count_live_ip_quotas_by_status("cooldown", false)
+        .await
+        .unwrap();
+
+    assert!(listed_cooling >= 1, "expected at least one cooling IP");
+    assert_eq!(
+        counted_active, listed_active,
+        "active count must match the materialized list"
+    );
+    assert_eq!(
+        counted_cooling, listed_cooling,
+        "cooling count must match the materialized list"
+    );
+}

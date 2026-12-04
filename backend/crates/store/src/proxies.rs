@@ -112,6 +112,61 @@ impl ProxiesRepo {
         Ok(nodes)
     }
 
+    /// Returns the `ip_key` of every proxy without loading full `ProxyNode`s.
+    ///
+    /// `ProxyNode::ip_key()` resolves to `egress_ip`, else the host when it
+    /// parses as a non-loopback IP, else `unprobed:<name>`. This selects only
+    /// the three columns that derivation needs, skipping the natural sort and
+    /// the per-row `ProxyNode` construction that `list_proxies_lean` pays for
+    /// (~150ms at 12k rows) when a caller only needs the key set.
+    pub async fn list_ip_keys(&self) -> Result<Vec<String>> {
+        // `proxy_nodes` stores no host column: the endpoint host is always
+        // derived from `proxy_url` (or the raw outbound JSON, which is a
+        // last-resort fallback handled by `parse_proxy_endpoint`).
+        let rows = sqlx::query(
+            "SELECT name, egress_ip, proxy_url
+             FROM proxy_nodes",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            let name: String = row.try_get("name").map_err(map_sqlx_err)?;
+            let egress_ip: Option<String> = row.try_get("egress_ip").ok().flatten();
+            let proxy_url: Option<String> = row.try_get("proxy_url").ok().flatten();
+
+            if let Some(ip) = egress_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                // Fast path: probed proxies already carry their egress IP, so no
+                // URL parsing is needed.
+                out.push(ip.to_string());
+                continue;
+            }
+
+            // `ProxyNode.ip` falls back to the host parsed out of the URL.
+            let candidate = proxy_url.as_deref().and_then(|u| {
+                Url::parse(u.trim()).ok().and_then(|parsed| {
+                    parsed
+                        .host_str()
+                        .map(|h| h.trim_matches(['[', ']']).to_string())
+                })
+            });
+
+            if let Some(ip) = candidate
+                && let Ok(parsed) = ip.parse::<std::net::IpAddr>()
+                && !parsed.is_loopback()
+                && !parsed.is_unspecified()
+            {
+                out.push(parsed.to_string());
+                continue;
+            }
+
+            out.push(format!("unprobed:{name}"));
+        }
+        Ok(out)
+    }
+
     /// Counts proxy rows directly in SQLite without loading or deserializing any rows.
     /// Cheap even for very large pools (11k+ nodes).
     pub async fn count_proxies(&self) -> Result<i64> {

@@ -84,8 +84,9 @@ pub struct MihomoController {
 
 /// How long a `/proxies` state snapshot stays reusable. Short enough that
 /// liveness still tracks the 15s auto-test sweep, long enough that concurrent
-/// dashboard polls share one fetch.
-const STATES_CACHE_TTL_MS: i64 = 2_000;
+/// dashboard polls share one fetch. Dashboard routes poll at 5-10s, so a 2s TTL
+/// almost always missed and every poll re-parsed the whole payload.
+const STATES_CACHE_TTL_MS: i64 = 5_000;
 
 impl MihomoController {
     pub fn connect_external(
@@ -538,7 +539,12 @@ impl MihomoController {
         // `alive` and `history` on every member before returning.
         let _ = req.send().await;
 
-        let states_map = self.fetch_proxy_states_internal(false).await?;
+        // Refresh the shared snapshot instead of fetching behind the cache's
+        // back: this is the authoritative liveness sweep, so priming the cache
+        // here means the dashboard polls reuse it rather than competing with it.
+        let fetched = Arc::new(self.fetch_proxy_states_internal(false).await?);
+        *self.states_cache.lock().await = Some((now_ms(), Arc::clone(&fetched)));
+        let states_map = fetched;
         let tested_at = now_ms();
         self.last_auto_test_at.store(tested_at, Ordering::Relaxed);
 

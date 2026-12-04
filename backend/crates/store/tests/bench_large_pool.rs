@@ -158,3 +158,119 @@ async fn bench_payload_size_12k() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+#[ignore = "manual benchmark"]
+async fn bench_quota_endpoint_12k() {
+    use std::time::Instant;
+    let dir = std::env::temp_dir().join(format!("tesie-bench-quota-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::connect_file(&dir.join("bench.db")).await.unwrap();
+
+    for i in 0..12_000u32 {
+        let host = format!("10.{}.{}.{}", (i >> 16) & 255, (i >> 8) & 255, i & 255);
+        store
+            .proxies()
+            .upsert_proxy(tesie_store::proxies::CreateProxyInput {
+                name: format!("NODE - {}", i + 1),
+                proxy_type: Some("socks5".into()),
+                host: Some(host.clone()),
+                port: Some(1080),
+                username: Some(format!("user{i}")),
+                password: Some(format!("pass{i}")),
+                proxy_url: Some(format!("socks5://user{i}:pass{i}@{host}:1080")),
+                raw_outbound_json: None,
+                enabled: Some(true),
+            })
+            .await
+            .unwrap();
+    }
+
+    let cfg = store.provider_configs().get_or_default("opencode").await.unwrap();
+    let t = Instant::now();
+    let quotas = store.quotas().list_ip_quotas_for_config(&cfg).await.unwrap();
+    println!("list_ip_quotas_for_config (one provider): {:?} ({} rows)", t.elapsed(), quotas.len());
+
+    let body = serde_json::to_string(&quotas).unwrap();
+    println!("  -> JSON body: {:.2} MB", body.len() as f64 / 1_048_576.0);
+    println!("  -> two providers (oc+ovh) approx: {:.2} MB", (body.len() * 2) as f64 / 1_048_576.0);
+
+    let t = Instant::now();
+    let active = store.quotas().count_ip_quotas_by_status("active").await.unwrap();
+    let cooling = store.quotas().count_ip_quotas_by_status("cooldown").await.unwrap();
+    println!("count by status (what /status now does): {:?} (active={active} cooling={cooling})", t.elapsed());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[ignore = "manual benchmark"]
+async fn bench_status_and_ovh_paths_12k() {
+    use std::time::Instant;
+    let dir = std::env::temp_dir().join(format!("tesie-bench-status-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::connect_file(&dir.join("bench.db")).await.unwrap();
+
+    for i in 0..12_000u32 {
+        let host = format!("10.{}.{}.{}", (i >> 16) & 255, (i >> 8) & 255, i & 255);
+        store
+            .proxies()
+            .upsert_proxy(tesie_store::proxies::CreateProxyInput {
+                name: format!("NODE - {}", i + 1),
+                proxy_type: Some("socks5".into()),
+                host: Some(host.clone()),
+                port: Some(1080),
+                username: None,
+                password: None,
+                proxy_url: Some(format!("socks5://{host}:1080")),
+                raw_outbound_json: None,
+                enabled: Some(true),
+            })
+            .await
+            .unwrap();
+    }
+
+    // Warm the quota table once, as production would be.
+    let cfg = store.provider_configs().get_or_default("opencode").await.unwrap();
+    let _ = store.quotas().list_ip_quotas_for_config(&cfg).await.unwrap();
+    let ovh_cfg = store.provider_configs().get_or_default("ovh").await.unwrap();
+
+    // OLD /status: build the whole list to count two numbers.
+    let t = Instant::now();
+    let list = store.quotas().list_ip_quotas_for_config(&cfg).await.unwrap();
+    let _ = list.iter().filter(|q| q.quota.status == tesie_core::IpQuotaStatus::Active).count();
+    let _ = list.iter().filter(|q| q.quota.status == tesie_core::IpQuotaStatus::Cooldown).count();
+    println!("/status OLD (list_ip_quotas_for_config): {:?}", t.elapsed());
+
+    // NEW /status: two pool-scoped aggregate counts.
+    let t = Instant::now();
+    let _ = store.proxies().list_proxies_lean().await.unwrap();
+    println!("  [new] list_proxies_lean alone:        {:?}", t.elapsed());
+    let t = Instant::now();
+    let k = store.proxies().list_ip_keys().await.unwrap();
+    println!("  [new] list_ip_keys alone:             {:?} ({} keys)", t.elapsed(), k.len());
+    let t = Instant::now();
+    let _ = store
+        .quotas()
+        .count_live_ip_quotas_by_statuses(&["active", "cooldown"], false)
+        .await
+        .unwrap();
+    println!("/status NEW (single-load counts):       {:?}", t.elapsed());
+    let t = Instant::now();
+    let _ = store.quotas().count_ip_quotas_by_status("active").await.unwrap();
+    let _ = store.quotas().count_ip_quotas_by_status("cooldown").await.unwrap();
+    println!("  [new] unscoped counts only:           {:?}", t.elapsed());
+
+    // OVH selection path (the former 12k-sequential-INSERT N+1).
+    let t = Instant::now();
+    let cands = store
+        .quotas()
+        .select_healthy_ovh_candidates(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64, &ovh_cfg, |_| true)
+        .await
+        .unwrap();
+    println!("ovh select_healthy_ovh_candidates:      {:?} ({} cands)", t.elapsed(), cands.len());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
