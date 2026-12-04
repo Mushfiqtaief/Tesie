@@ -1,33 +1,16 @@
 import { Suspense, lazy, startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Dispatch, SetStateAction } from "react";
+import type { Dispatch, MouseEvent, SetStateAction } from "react";
+import { flushSync } from "react-dom";
 import {
-  Activity,
   AlertCircle,
-  Blocks,
   CheckCircle2,
-  Gauge,
-  HardDrive,
-  KeyRound,
-  Layers,
-  LayoutDashboard,
   Menu,
-  Moon,
-  Network,
-  Power,
-  RefreshCw,
-  Scissors,
-  ScrollText,
-  Settings,
-  Sparkles,
-  Sun,
-  Terminal,
-  Wrench,
-  X,
 } from "lucide-react";
 import { ApiError, api, getStoredAdminToken, setStoredAdminToken } from "./api";
+import { NAV_GROUPS, Sidebar, type RoutePath } from "./components/Sidebar";
 import { DashboardSkeleton } from "./components/Skeleton";
-import { TesieLogo } from "./components/TesieLogo";
-import { Button, INPUT_CLASS, Modal, StatusPill } from "./components/UiPrimitives";
+import { ThemeSwitch } from "./components/ThemeSwitch";
+import { Button, INPUT_CLASS, Modal } from "./components/UiPrimitives";
 import type {
   AntigravityAccountView,
   ApiKeyView,
@@ -62,20 +45,6 @@ import type {
   UsagePeriod,
   UsageSummary,
 } from "./types";
-type RoutePath =
-  | "/"
-  | "/logs"
-  | "/providers"
-  | "/combos"
-  | "/token-saver"
-  | "/bridge"
-  | "/quotas"
-  | "/proxies"
-  | "/cli-tools"
-  | "/endpoint"
-  | "/playground"
-  | "/settings";
-
 const ROUTE_LOADERS = {
   "/": () => import("./views/DashboardView"),
   "/logs": () => import("./views/LogsView"),
@@ -155,110 +124,17 @@ function setIfChanged<S, T extends S>(setter: Dispatch<SetStateAction<S>>, next:
   setter((prev) => (getJsonSig(prev) === nextSig ? prev : next));
 }
 
-interface NavItem {
-  path: RoutePath;
-  label: string;
-  subtitle: string;
-  icon: typeof LayoutDashboard;
-}
-
-interface NavGroup {
-  label: string;
-  items: NavItem[];
-}
-
-const NAV_GROUPS: NavGroup[] = [
-  {
-    label: "Analytics",
-    items: [
-      {
-        path: "/",
-        label: "Dashboard",
-        subtitle: "Traffic, tokens, latency & live routing",
-        icon: LayoutDashboard,
-      },
-      {
-        path: "/logs",
-        label: "Live Logs",
-        subtitle: "Routed requests & failover inspector",
-        icon: ScrollText,
-      },
-    ],
-  },
-  {
-    label: "Routing & Quotas",
-    items: [
-      {
-        path: "/providers",
-        label: "Providers",
-        subtitle: "Accounts, proxy selection & model catalogs",
-        icon: Layers,
-      },
-      {
-        path: "/combos",
-        label: "Combos",
-        subtitle: "Virtual fallback & round-robin model chains",
-        icon: Blocks,
-      },
-      {
-        path: "/token-saver",
-        label: "Token Saver",
-        subtitle: "RTK tool-output compression & terse response modes",
-        icon: Scissors,
-      },
-      {
-        path: "/bridge",
-        label: "Multimodal Bridge",
-        subtitle: "Vision & audio adapters for text-only models",
-        icon: Sparkles,
-      },
-      {
-        path: "/quotas",
-        label: "Quota Tracker",
-        subtitle: "Live per-IP & per-account capacity",
-        icon: Gauge,
-      },
-      {
-        path: "/proxies",
-        label: "Proxy Pool",
-        subtitle: "Global TesieCore nodes & health checks",
-        icon: Network,
-      },
-    ],
-  },
-  {
-    label: "Clients & Gateway",
-    items: [
-      {
-        path: "/cli-tools",
-        label: "CLI Tools",
-        subtitle: "Auto-configure OpenCode, Claude & Codex",
-        icon: Wrench,
-      },
-      {
-        path: "/endpoint",
-        label: "API Endpoint",
-        subtitle: "Local endpoints, API keys & SDK snippets",
-        icon: KeyRound,
-      },
-      {
-        path: "/playground",
-        label: "Playground",
-        subtitle: "Live SSE chat & latency bench",
-        icon: Terminal,
-      },
-      {
-        path: "/settings",
-        label: "Settings",
-        subtitle: "Backup export/import, System Tray & gateway security",
-        icon: Settings,
-      },
-    ],
-  },
-];
-
 const THEME_STORAGE_KEY = "tesie_theme";
 const LEGACY_THEME_STORAGE_KEY = "tesroute_theme";
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "tesie_sidebar_collapsed";
+
+function readInitialSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
 
 function normalizeRoutePath(pathname: string): RoutePath {
   const clean = pathname.replace(/\/+$/, "") || "/";
@@ -292,8 +168,11 @@ function readInitialTheme(): ThemeMode {
   } catch {
     // ignore
   }
-  document.documentElement.classList.add("dark");
-  return "dark";
+  const prefersDark =
+    typeof window !== "undefined" &&
+    window.matchMedia?.("(prefers-color-scheme: light)").matches === false;
+  document.documentElement.classList.toggle("dark", prefersDark);
+  return prefersDark ? "dark" : "light";
 }
 
 export function App() {
@@ -301,6 +180,9 @@ export function App() {
     normalizeRoutePath(window.location.pathname),
   );
   const [theme, setTheme] = useState<ThemeMode>(() => readInitialTheme());
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    readInitialSidebarCollapsed(),
+  );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [period, setPeriod] = useState<UsagePeriod>("today");
@@ -315,7 +197,6 @@ export function App() {
 
   // Core gateway state
   const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
   const [logsRefreshSignal, setLogsRefreshSignal] = useState(0);
   const pollInFlightRef = useRef(false);
   const initialBootRef = useRef(false);
@@ -344,7 +225,6 @@ export function App() {
   const [models, setModels] = useState<OpenAiModelEntry[]>([]);
 
   const [testingAllProxies, setTestingAllProxies] = useState(false);
-  const [togglingAutostart, setTogglingAutostart] = useState(false);
   const [playgroundModel, setPlaygroundModel] = useState("oc/deepseek-v4.1-flash-free");
 
   // Toast feedback
@@ -363,12 +243,141 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+    if (meta) {
+      meta.content = theme;
+    }
     try {
       localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {
       // ignore
     }
   }, [theme]);
+
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === THEME_STORAGE_KEY && (e.newValue === "light" || e.newValue === "dark")) {
+        setTheme(e.newValue);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  const handleToggleTheme = useCallback(
+    (e?: MouseEvent<HTMLButtonElement>) => {
+      const nextTheme: ThemeMode = theme === "dark" ? "light" : "dark";
+      const applyTheme = (target: ThemeMode) => {
+        document.documentElement.classList.toggle("dark", target === "dark");
+        const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+        if (meta) {
+          meta.content = target;
+        }
+        try {
+          localStorage.setItem(THEME_STORAGE_KEY, target);
+        } catch {
+          // ignore
+        }
+        flushSync(() => setTheme(target));
+      };
+
+      const prefersReducedMotion =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      const doc = document as Document & {
+        startViewTransition?: (cb: () => void) => {
+          ready: Promise<void>;
+          finished: Promise<void>;
+        };
+      };
+      const startViewTransition = doc.startViewTransition?.bind(document);
+
+      if (!startViewTransition || prefersReducedMotion) {
+        applyTheme(nextTheme);
+        return;
+      }
+
+      let x = window.innerWidth - 36;
+      let y = 32;
+      if (e) {
+        if (e.clientX > 0 || e.clientY > 0) {
+          x = e.clientX;
+          y = e.clientY;
+        } else {
+          const rect = e.currentTarget.getBoundingClientRect();
+          x = rect.left + rect.width / 2;
+          y = rect.top + rect.height / 2;
+        }
+      }
+      const endRadius = Math.hypot(
+        Math.max(x, window.innerWidth - x),
+        Math.max(y, window.innerHeight - y),
+      );
+
+      document.documentElement.classList.add("theme-transitioning");
+      const transition = startViewTransition(() => {
+        applyTheme(nextTheme);
+      });
+
+      transition.ready
+        .then(() => {
+          document.documentElement.animate(
+            {
+              clipPath: [
+                `circle(0px at ${x}px ${y}px)`,
+                `circle(${endRadius}px at ${x}px ${y}px)`,
+              ],
+            },
+            {
+              duration: 500,
+              easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+              pseudoElement: "::view-transition-new(root)",
+            },
+          );
+        })
+        .catch(() => {
+          // ignore interrupted transition
+        });
+
+      transition.finished.finally(() => {
+        document.documentElement.classList.remove("theme-transitioning");
+      });
+    },
+    [theme],
+  );
+
+  const handleToggleSidebarCollapse = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        handleToggleSidebarCollapse();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleToggleSidebarCollapse]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -430,7 +439,6 @@ export function App() {
   const loadAll = useCallback(
     async (opts?: { silent?: boolean; periodOverride?: UsagePeriod }) => {
       const targetPeriod = opts?.periodOverride ?? period;
-      if (!opts?.silent) setRefreshing(true);
       try {
         const [st, topo, provCat, cmbs, cliSt, pxMeta, ipMeta, pqWithAccounts, usg, ks, mdls] =
           await Promise.all([
@@ -478,7 +486,6 @@ export function App() {
         }
       } finally {
         setLoading(false);
-        if (!opts?.silent) setRefreshing(false);
       }
     },
     [notify, period],
@@ -881,7 +888,9 @@ export function App() {
       (id === "antigravity" ? "Antigravity" : id === "opencode" ? "OpenCode" : id);
     try {
       await api.updateProviderConfig(id, payload);
-      if (payload.thinking_level !== undefined) {
+      if (payload.enabled !== undefined) {
+        notify(payload.enabled ? `Enabled ${provLabel}` : `Disabled ${provLabel}`);
+      } else if (payload.thinking_level !== undefined) {
         notify(`OpenCode thinking level set to ${payload.thinking_level}`);
       } else if (payload.routing_strategy !== undefined) {
         notify(`Set ${provLabel} routing strategy to ${payload.routing_strategy}`);
@@ -1264,27 +1273,9 @@ export function App() {
     navigate("/playground");
   }
 
-  async function handleToggleAutostart() {
-    setTogglingAutostart(true);
-    try {
-      const next = !(status?.auto_start_enabled ?? false);
-      const res = await api.updateAutostart(next);
-      setStatus((prev) =>
-        prev
-          ? { ...prev, auto_start_enabled: res.auto_start_enabled, data_dir: res.data_dir }
-          : prev,
-      );
-      notify(
-        res.auto_start_enabled
-          ? "Enabled background auto-start on PC boot"
-          : "Disabled background auto-start on PC boot",
-      );
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to toggle auto-start", true);
-    } finally {
-      setTogglingAutostart(false);
-    }
-  }
+  const handleModelsChanged = useCallback(async () => {
+    await loadAll({ silent: true });
+  }, [loadAll]);
 
   function handleSaveAdminToken(e: React.FormEvent) {
     e.preventDefault();
@@ -1298,7 +1289,6 @@ export function App() {
     () => allNavItems.find((i) => i.path === route) ?? allNavItems[0],
     [allNavItems, route],
   );
-  const activeStreamCount = topology?.active_requests.length ?? 0;
   const sampleModel = useMemo(
     () => combos.find((c) => c.enabled)?.name || "oc/deepseek-v4.1-flash-free",
     [combos],
@@ -1364,150 +1354,32 @@ export function App() {
     setStatus((prev) => (prev ? { ...prev, auto_start_enabled: enabled } : prev));
   }, []);
 
-  const sidebarContent = (
-    <div className="flex h-full flex-col justify-between p-4 sm:p-5">
-      <div className="space-y-6">
-        {/* Brand */}
-        <div className="flex items-center justify-between gap-2 px-1">
-          <button
-            type="button"
-            onClick={() => navigate("/")}
-            className="flex items-center gap-3 text-left"
-          >
-            <TesieLogo size={36} />
-            <div>
-              <div className="font-[family-name:var(--font-display)] text-base font-semibold tracking-tight text-[var(--text-primary)]">
-                Tesie
-              </div>
-              <div className="text-xs text-[var(--text-muted)]">AI Routing Gateway</div>
-            </div>
-          </button>
-          <button
-            type="button"
-            onClick={() => setMobileNavOpen(false)}
-            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] lg:hidden"
-            aria-label="Close navigation"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        {/* Grouped Navigation */}
-        <nav className="space-y-5" aria-label="Primary navigation">
-          {NAV_GROUPS.map((group) => (
-            <div key={group.label} className="space-y-1">
-              <div className="px-3 pb-1 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                {group.label}
-              </div>
-              {group.items.map((item) => {
-                const Icon = item.icon;
-                const active = route === item.path;
-                return (
-                  <button
-                    key={item.path}
-                    type="button"
-                    onClick={() => navigate(item.path)}
-                    onMouseEnter={() => prefetchRoute(item.path)}
-                    onFocus={() => prefetchRoute(item.path)}
-                    className={`flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm font-medium transition-colors ${
-                      active
-                        ? "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
-                        : "border border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    <span className="flex min-w-0 items-center gap-2.5">
-                      <Icon
-                        className={`h-[18px] w-[18px] shrink-0 ${
-                          active ? "text-[var(--accent)]" : "text-[var(--text-muted)]"
-                        }`}
-                      />
-                      <span className="truncate">{item.label}</span>
-                    </span>
-                    {item.path === "/combos" && combos.length > 0 && (
-                      <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-xs text-[var(--text-muted)]">
-                        {combos.length}
-                      </span>
-                    )}
-                    {item.path === "/providers" && providersCatalog.length > 0 && (
-                      <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-xs text-[var(--text-muted)]">
-                        {providersCatalog.length}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          ))}
-        </nav>
-      </div>
-
-      {/* Bottom TesieCore Live Proxy Pool Status Only */}
-      <button
-        type="button"
-        onClick={() => navigate("/proxies")}
-        title="View and manage global TesieCore proxy pool"
-        className="w-full space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 text-left text-[13px] transition-colors hover:border-[var(--border-strong)]"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <span className="font-semibold text-[var(--text-primary)]">Proxy Pool</span>
-          <StatusPill tone={coreOnline ? "success" : "danger"} dot>
-            {coreOnline ? "Online" : "Offline"}
-          </StatusPill>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2 text-xs tabular-nums">
-          <div className="rounded-lg bg-[var(--bg-elevated)] px-2.5 py-2">
-            <div className="text-[var(--text-muted)]">Healthy</div>
-            <div className="mt-0.5 font-mono text-base font-semibold text-[var(--success)]">
-              {loading && externalProxies.length === 0 ? "—" : healthyProxiesCount}
-            </div>
-          </div>
-          <div className="rounded-lg bg-[var(--bg-elevated)] px-2.5 py-2">
-            <div className="text-[var(--text-muted)]">Timed out</div>
-            <div
-              className={`mt-0.5 font-mono text-base font-semibold ${
-                timeoutProxiesCount > 0 ? "text-[var(--danger)]" : "text-[var(--text-muted)]"
-              }`}
-            >
-              {loading && externalProxies.length === 0 ? "—" : timeoutProxiesCount}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center justify-between gap-2 px-0.5 font-mono text-xs text-[var(--text-muted)] tabular-nums">
-          <span>
-            {externalProxies.length} {externalProxies.length === 1 ? "node" : "nodes"}
-            {avgProxyLatencyMs !== null ? ` · ${avgProxyLatencyMs}ms` : ""}
-          </span>
-          <span>{proxyTestIntervalSec}s</span>
-        </div>
-      </button>
-    </div>
-  );
+  const handleCloseMobileNav = useCallback(() => setMobileNavOpen(false), []);
 
   return (
     <div className="flex min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Desktop Sidebar */}
-      <aside className="hidden w-64 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] lg:block">
-        <div className="sticky top-0 h-screen overflow-y-auto">{sidebarContent}</div>
-      </aside>
-
-      {/* Mobile Drawer Sidebar */}
-      {mobileNavOpen && (
-        <div className="fixed inset-0 z-40 flex lg:hidden">
-          <div
-            className="fixed inset-0 bg-black/55 backdrop-blur-[2px]"
-            onClick={() => setMobileNavOpen(false)}
-          />
-          <aside className="relative z-10 h-full w-72 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
-            {sidebarContent}
-          </aside>
-        </div>
-      )}
+      <Sidebar
+        route={route}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={handleToggleSidebarCollapse}
+        mobileOpen={mobileNavOpen}
+        onCloseMobile={handleCloseMobileNav}
+        onNavigate={navigate}
+        onPrefetch={prefetchRoute}
+        providersCount={providersCatalog.length}
+        combosCount={combos.length}
+        coreOnline={coreOnline}
+        loading={loading}
+        healthyProxiesCount={healthyProxiesCount}
+        timeoutProxiesCount={timeoutProxiesCount}
+        totalExternalProxies={externalProxies.length}
+        avgProxyLatencyMs={avgProxyLatencyMs}
+        proxyTestIntervalSec={proxyTestIntervalSec}
+      />
 
       {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/98 px-4 sm:px-6">
+        <header className="mx-auto flex w-full max-w-[1560px] items-center justify-between gap-3 px-4 pt-5 pb-1 sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
@@ -1518,7 +1390,7 @@ export function App() {
               <Menu className="h-4 w-4" />
             </button>
             <div className="min-w-0">
-              <h1 className="truncate text-base font-semibold tracking-tight text-[var(--text-primary)]">
+              <h1 className="truncate text-lg font-semibold tracking-tight text-[var(--text-primary)]">
                 {currentMeta.label}
               </h1>
               <p className="hidden truncate text-xs text-[var(--text-muted)] sm:block">
@@ -1527,96 +1399,12 @@ export function App() {
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            {activeStreamCount > 0 && (
-              <StatusPill tone="accent" dot pulse>
-                <Activity className="h-3.5 w-3.5" />
-                {activeStreamCount} streaming
-              </StatusPill>
-            )}
-
-            <Button
-              variant="ghost"
-              size="sm"
-              className="hidden md:inline-flex"
-              disabled={togglingAutostart}
-              onClick={() => void handleToggleAutostart()}
-              title="Keep Tesie running silently in the background even after PC restart"
-            >
-              <Power
-                className={`h-4 w-4 ${
-                  status?.auto_start_enabled ? "text-[var(--success)]" : "text-[var(--text-muted)]"
-                }`}
-              />
-              <span className="text-[var(--text-muted)]">Boot</span>
-              <span
-                className={`font-mono text-xs font-semibold ${
-                  status?.auto_start_enabled ? "text-[var(--success)]" : "text-[var(--text-muted)]"
-                }`}
-              >
-                {status?.auto_start_enabled ? "ON" : "OFF"}
-              </span>
-            </Button>
-
-            <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-1">
-              {status?.data_dir && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (status.data_dir && navigator.clipboard) {
-                      void navigator.clipboard.writeText(status.data_dir);
-                      notify("Copied dedicated data path");
-                    }
-                  }}
-                  className="rounded-md p-2 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                  title={`Copy data path: ${status.data_dir}`}
-                  aria-label="Copy data directory"
-                >
-                  <HardDrive className="h-4 w-4" />
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => navigate("/settings")}
-                className="hidden rounded-md p-2 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] sm:inline-flex"
-                title="Tesie Settings, Backup & Security"
-                aria-label="Settings"
-              >
-                <Settings className="h-4 w-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setLogsRefreshSignal((n) => n + 1);
-                  void loadAll();
-                }}
-                className="rounded-md p-2 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                title="Refresh gateway telemetry"
-                aria-label="Refresh telemetry"
-              >
-                <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-                title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-                aria-label="Toggle color theme"
-              >
-                {theme === "dark" ? (
-                  <Sun className="h-4 w-4" />
-                ) : (
-                  <Moon className="h-4 w-4" />
-                )}
-              </button>
-            </div>
+          <div className="flex shrink-0 items-center">
+            <ThemeSwitch theme={theme} onToggle={handleToggleTheme} />
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1560px] flex-1 px-4 py-6 sm:px-6">
+        <main className="mx-auto w-full max-w-[1560px] flex-1 px-4 pt-4 pb-6 sm:px-6">
           <div key={route} className="animate-view-enter">
             <Suspense fallback={<DashboardSkeleton />}>
             {route === "/" && (
@@ -1625,6 +1413,7 @@ export function App() {
                 onChangePeriod={handleChangePeriod}
                 usage={usage}
                 topology={topology}
+                providers={providersCatalog}
                 loading={loading}
                 onInspectProviderQuota={handleInspectProviderQuota}
                 onOpenAllLogs={handleOpenAllLogs}
@@ -1680,6 +1469,7 @@ export function App() {
                 onDeleteCustomProvider={handleDeleteCustomProvider}
                 onRefreshCustomFavicon={handleRefreshCustomFavicon}
                 onFetchCustomModels={handleFetchCustomModels}
+                onModelsChanged={handleModelsChanged}
               />
             )}
 

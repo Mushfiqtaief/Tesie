@@ -76,12 +76,21 @@ export function Card({
   bodyClassName?: string;
   noPadding?: boolean;
 }) {
+  const hasHeader = Boolean(title || actions);
+  const bodyPadClass = noPadding
+    ? ""
+    : hasHeader
+      ? "tr-card-body-padded px-5 pt-3 pb-5 sm:px-6 sm:pb-6"
+      : "tr-card-body-padded p-5 sm:p-6";
+
   return (
     <section
-      className={`rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] ${className}`}
+      className={`tr-card tr-surface-card flex min-w-0 flex-col overflow-hidden rounded-2xl ${className}`}
     >
-      {(title || actions) && (
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4">
+      {hasHeader && (
+        <header
+          className={`tr-card-header flex flex-wrap items-center justify-between gap-3 px-5 pt-4 ${noPadding ? "pb-3" : "pb-1"}`}
+        >
           <div className="min-w-0">
             {title && (
               <h2 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
@@ -95,7 +104,9 @@ export function Card({
           {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
         </header>
       )}
-      <div className={`${noPadding ? "" : "p-5 sm:p-6"} ${bodyClassName}`.trim()}>{children}</div>
+      <div className={`min-w-0 flex-1 ${bodyPadClass} ${bodyClassName}`.trim()}>
+        {children}
+      </div>
     </section>
   );
 }
@@ -154,11 +165,11 @@ export function SegmentedControl<T extends string>({
   size?: "sm" | "md";
   className?: string;
 }) {
-  const pad = size === "sm" ? "px-3 py-1.5 text-[13px]" : "px-3.5 py-2 text-sm";
+  const pad = size === "sm" ? "px-3 py-1.5 text-[12.5px]" : "px-3.5 py-2 text-sm";
   return (
     <div
       role="tablist"
-      className={`inline-flex items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 ${className}`}
+      className={`inline-flex items-center gap-1 rounded-full bg-[var(--bg-elevated)] p-1 ${className}`}
     >
       {options.map((opt) => {
         const active = opt.value === value;
@@ -169,10 +180,10 @@ export function SegmentedControl<T extends string>({
             role="tab"
             aria-selected={active}
             onClick={() => onChange(opt.value)}
-            className={`inline-flex items-center gap-1.5 ${pad} rounded-md font-medium whitespace-nowrap transition-[background-color,border-color,color,transform] duration-150 [transition-timing-function:var(--ease-out)] active:scale-[0.97] ${
+            className={`inline-flex items-center gap-1.5 ${pad} rounded-full font-medium whitespace-nowrap transition-[background-color,color,transform] duration-150 [transition-timing-function:var(--ease-out)] active:scale-[0.97] ${
               active
-                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-subtle)] shadow-2xs"
-                : "text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-transparent"
+                ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             }`}
           >
             {opt.icon}
@@ -196,16 +207,11 @@ export function StatusPill({
   children: ReactNode;
 }) {
   const styles: Record<string, string> = {
-    success:
-      "bg-[var(--success-soft)] text-[var(--success)] border-[color-mix(in_srgb,var(--success)_28%,transparent)]",
-    warning:
-      "bg-[var(--warning-soft)] text-[var(--warning)] border-[color-mix(in_srgb,var(--warning)_28%,transparent)]",
-    danger:
-      "bg-[var(--danger-soft)] text-[var(--danger)] border-[color-mix(in_srgb,var(--danger)_28%,transparent)]",
-    accent:
-      "bg-[var(--accent-soft)] text-[var(--accent)] border-[color-mix(in_srgb,var(--accent)_28%,transparent)]",
-    neutral:
-      "bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--border-subtle)]",
+    success: "bg-[var(--success-soft)] text-[var(--success)]",
+    warning: "bg-[var(--warning-soft)] text-[var(--warning)]",
+    danger: "bg-[var(--danger-soft)] text-[var(--danger)]",
+    accent: "bg-[var(--accent-soft)] text-[var(--accent)]",
+    neutral: "bg-[var(--bg-elevated)] text-[var(--text-secondary)]",
   };
   const dotColors: Record<string, string> = {
     success: "bg-[var(--success)]",
@@ -217,7 +223,7 @@ export function StatusPill({
 
   return (
     <span
-      className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-medium tabular-nums ${styles[tone]}`}
+      className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-medium tabular-nums ${styles[tone]}`}
     >
       {dot && (
         <span
@@ -283,7 +289,7 @@ export function MeterBar({
           {hasCap ? ` / ${formatCompactNumber(limit)}` : " / unlimited"}
         </span>
       </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
         <div
           className="h-full rounded-full transition-[width] duration-300"
           style={{
@@ -430,3 +436,53 @@ export function EmptyState({
 
 export const INPUT_CLASS =
   "w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none";
+
+export function ToggleSwitch({
+  checked,
+  disabled = false,
+  onChange,
+  ariaLabel,
+  title,
+  label,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+  ariaLabel: string;
+  title?: string;
+  label?: string;
+}) {
+  return (
+    <label
+      title={title}
+      onClick={(e) => e.stopPropagation()}
+      className={`inline-flex shrink-0 items-center gap-2 select-none ${
+        disabled ? "cursor-not-allowed opacity-55" : "cursor-pointer"
+      }`}
+    >
+      {label && (
+        <span className="text-xs font-medium text-[var(--text-secondary)]">{label}</span>
+      )}
+      <span className="relative inline-flex h-5 w-9 shrink-0 items-center">
+        <input
+          type="checkbox"
+          role="switch"
+          {...({ switch: "" } as Record<string, unknown>)}
+          checked={checked}
+          disabled={disabled}
+          aria-label={ariaLabel}
+          onChange={(e) => onChange(e.target.checked)}
+          className="peer sr-only"
+        />
+        <span
+          aria-hidden="true"
+          className="h-5 w-9 rounded-full border border-transparent bg-[var(--border-strong)] transition-colors duration-150 peer-checked:bg-[var(--accent)] peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[var(--accent)]"
+        />
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow-xs transition-transform duration-150 peer-checked:translate-x-4"
+        />
+      </span>
+    </label>
+  );
+}

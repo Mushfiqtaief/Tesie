@@ -11,6 +11,8 @@ import {
 } from "lucide-react";
 import type {
   ComboRecord,
+  ProviderCatalogItem,
+  QuotaStrategy,
   TopologyProviderNode,
   TopologyResponse,
 } from "../types";
@@ -32,11 +34,38 @@ const CLIENT_INGRESS_X = -195;
 const CORE_HUB_X = 0;
 const PROVIDER_COL_X = 195;
 
+function strategyDisplayLabel(strategy?: string): string {
+  switch ((strategy || "").toLowerCase()) {
+    case "round-robin":
+    case "round_robin":
+      return "Round Robin";
+    case "random":
+      return "Random";
+    case "fallback":
+    case "sticky":
+      return "Fallback";
+    default:
+      return strategy ? strategy : "Auto";
+  }
+}
+
+function quotaStrategyDisplay(qs: string): { modeLabel: string; unitLabel: string } {
+  if (qs === "ip_pool" || qs === "per_ip") {
+    return { modeLabel: "Per-IP", unitLabel: "ready IPs" };
+  }
+  if (qs === "api_key" || qs === "per_key") {
+    return { modeLabel: "Per-Key", unitLabel: "ready keys" };
+  }
+  return { modeLabel: "Per-Acct", unitLabel: "ready acct" };
+}
+
 export const LiveTopologyMap = memo(function LiveTopologyMap({
   topology,
+  providersCatalog,
   onSelectProvider,
 }: {
   topology: TopologyResponse | null;
+  providersCatalog?: ProviderCatalogItem[];
   onSelectProvider: (providerId: string) => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -51,7 +80,46 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
   const [dragging, setDragging] = useState(false);
   const dragOriginRef = useRef({ x: 0, y: 0 });
 
-  const providers: TopologyProviderNode[] = topology?.providers ?? [];
+  const providers: TopologyProviderNode[] = useMemo(() => {
+    const topoList = topology?.providers ?? [];
+    const byId = new Map<string, TopologyProviderNode>();
+    for (const p of topoList) {
+      byId.set(p.id.toLowerCase(), p);
+    }
+
+    // Merge any provider from catalog not yet in topology response so newly
+    // added providers appear dynamically without manual topology updates.
+    for (const cat of providersCatalog ?? []) {
+      const key = cat.id.toLowerCase();
+      if (!byId.has(key)) {
+        const qt: QuotaStrategy =
+          cat.quota_tracking === "per_ip"
+            ? "ip_pool"
+            : cat.quota_tracking === "per_account" || cat.quota_tracking === "per_acct"
+              ? "account"
+              : "api_key";
+        byId.set(key, {
+          id: cat.id,
+          name: cat.name,
+          color: cat.color,
+          logo: cat.favicon_url || cat.logo || undefined,
+          proxy_mode: cat.config.proxy_mode,
+          enabled: Boolean(cat.config.enabled),
+          quota_strategy: qt,
+          selection_strategy:
+            cat.config.routing_strategy ?? cat.routing_strategy ?? cat.selection_strategy,
+          active_units: cat.active_units ?? 0,
+          cooling_units: cat.cooling_units ?? 0,
+          total_requests: 0,
+          total_tokens: 0,
+          avg_tokens_per_sec: 0,
+        });
+      }
+    }
+
+    // Show ONLY enabled / active providers on the Live Routing Topology graph.
+    return Array.from(byId.values()).filter((p) => p.enabled);
+  }, [topology?.providers, providersCatalog]);
   const activeRequests = topology?.active_requests ?? [];
   const combos: ComboRecord[] = (topology?.combos ?? []).filter((c) => c.enabled);
 
@@ -71,7 +139,8 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
   // Clean 3-stage icon-only graph geometry (Client Ingress -> Tesie Core -> Providers)
   const flowLayout = useMemo(() => {
     const count = providers.length;
-    const verticalGap = count <= 2 ? 124 : Math.max(92, Math.round(240 / Math.max(1, count - 1)));
+    const verticalGap =
+      count <= 2 ? 124 : count <= 5 ? Math.max(82, Math.round(310 / (count - 1))) : 78;
     const totalSpan = Math.max(0, (count - 1) * verticalGap);
 
     const providerNodes = providers.map((p, idx) => {
@@ -80,7 +149,7 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
       const isActive = activeProviderIds.has(pid);
       const isError = !isActive && errorProvider === pid;
       const isLast = !isActive && !isError && lastProvider === pid;
-      const color = p.color || (pid === "antigravity" ? "#38BDF8" : "#E56A4A");
+      const color = p.color || "var(--accent)";
 
       const sx = CORE_HUB_X + 37;
       const sy = 0;
@@ -247,31 +316,16 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
   return (
     <Card
       title="Live routing topology"
-      subtitle="Directed live signal routing graph — hover any icon for telemetry"
       actions={
-        <div className="flex flex-wrap items-center gap-2">
-          {topology?.mihomo ? (
-            <StatusPill tone={topology.mihomo_healthy ? "success" : "danger"} dot>
-              TesieCore &middot; {healthyProxies}/{totalProxies} proxies
-            </StatusPill>
-          ) : (
-            <StatusPill tone="danger" dot>
-              Relay offline
-            </StatusPill>
-          )}
-
-          {activeCount > 0 ? (
-            <StatusPill tone="accent" dot pulse>
-              <Activity className="h-3.5 w-3.5" />
-              {activeCount} streaming
-            </StatusPill>
-          ) : (
-            <StatusPill tone="neutral">Idle</StatusPill>
-          )}
-        </div>
+        activeCount > 0 ? (
+          <StatusPill tone="accent" dot pulse>
+            <Activity className="h-3.5 w-3.5" />
+            {activeCount} streaming
+          </StatusPill>
+        ) : undefined
       }
       noPadding
-      className="flex min-w-0 flex-col overflow-hidden"
+      className="flex h-full min-w-0 flex-col overflow-hidden"
       bodyClassName="flex min-h-0 flex-1 flex-col"
     >
       {/* ================= FLOW TOPOLOGY CANVAS (ICON-ONLY NODES + HOVER DETAILS HUD) ================= */}
@@ -284,7 +338,7 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
         onWheel={onWheel}
-        className={`relative min-h-[360px] w-full flex-1 select-none overflow-hidden bg-[var(--bg-canvas)]/75 bg-blueprint-grid sm:min-h-[410px] ${
+        className={`relative mx-4 ${activeCombo ? "mb-3" : "mb-4"} min-h-[360px] flex-1 select-none overflow-hidden rounded-xl bg-[var(--bg-canvas)]/70 bg-blueprint-grid sm:min-h-[410px] ${
           dragging ? "cursor-grabbing" : "cursor-grab"
         }`}
       >
@@ -539,6 +593,14 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
             </div>
 
             {/* Stage 3 (Right): Upstream Provider Nodes — Pure Provider Icons Only */}
+            {flowLayout.providerNodes.length === 0 && (
+              <div
+                style={{ left: PROVIDER_COL_X - 30, top: 0, transform: "translate(-50%, -50%)" }}
+                className="pointer-events-none absolute z-10 whitespace-nowrap rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)]/90 px-3 py-2 text-xs text-[var(--text-muted)]"
+              >
+                No active providers
+              </div>
+            )}
             {flowLayout.providerNodes.map((node) => {
               const isHovered =
                 hoveredItem?.kind === "provider" && hoveredItem.id === node.id;
@@ -704,7 +766,8 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
                   (r) => r.provider_id.toLowerCase() === node.id.toLowerCase(),
                 );
                 const liveProxy = activeReqsForNode[0]?.proxy_name;
-                const isIpPool = node.quota_strategy === "ip_pool";
+                const qsMeta = quotaStrategyDisplay(node.quota_strategy);
+                const stratName = strategyDisplayLabel(node.selection_strategy);
                 const totalUnits = Math.max(1, node.active_units + node.cooling_units);
                 const readyPct = Math.max(
                   0,
@@ -726,7 +789,7 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
                             {node.name}
                           </div>
                           <div className="font-mono text-[11px] text-[var(--text-muted)]">
-                            {isIpPool ? "Round Robin · Per-IP" : "Smart Fallback · Per-Acct"}
+                            {stratName} &middot; {qsMeta.modeLabel}
                           </div>
                         </div>
                       </div>
@@ -750,7 +813,7 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
                     <div className="space-y-1">
                       <div className="flex items-center justify-between font-mono text-xs tabular-nums">
                         <span className="text-[var(--success)]">
-                          {node.active_units} {isIpPool ? "ready IPs" : "ready acct"}
+                          {node.active_units} {qsMeta.unitLabel}
                         </span>
                         <span
                           className={
@@ -796,11 +859,11 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
 
           {/* Bottom-left Zoom Controls + Readout */}
           <div className="absolute bottom-3 left-3 z-20 flex items-center gap-2">
-            <div className="flex overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 shadow-sm">
+            <div className="flex overflow-hidden rounded-xl bg-[var(--bg-surface)]/92 shadow-sm">
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.min(2.0, z * 1.16))}
-                className="flex items-center justify-center border-r border-[var(--border-subtle)] p-2 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="flex items-center justify-center p-2 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 title="Zoom in"
                 aria-label="Zoom in"
               >
@@ -809,7 +872,7 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.max(0.45, z / 1.16))}
-                className="flex items-center justify-center border-r border-[var(--border-subtle)] p-2 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="flex items-center justify-center p-2 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 title="Zoom out"
                 aria-label="Zoom out"
               >
@@ -825,13 +888,13 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
                 <Maximize2 className="h-3.5 w-3.5" />
               </button>
             </div>
-            <span className="hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 px-2.5 py-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums sm:inline">
+            <span className="hidden rounded-lg bg-[var(--bg-surface)]/92 px-2.5 py-1 font-mono text-[11px] text-[var(--text-muted)] shadow-sm tabular-nums sm:inline">
               {Math.round(zoom * 100)}%
             </span>
           </div>
 
           {/* Bottom-right Subtle Interaction Hint + Legend */}
-          <div className="pointer-events-none absolute right-3 bottom-3 z-20 hidden items-center gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3 py-1.5 text-[11px] text-[var(--text-muted)] sm:flex">
+          <div className="pointer-events-none absolute right-3 bottom-3 z-20 hidden items-center gap-3 rounded-xl bg-[var(--bg-surface)]/92 px-3 py-1.5 text-[11px] text-[var(--text-muted)] shadow-sm sm:flex">
             <span>Hover icon for details</span>
             <span className="text-[var(--border-strong)]">&middot;</span>
             <span className="inline-flex items-center gap-1.5">
@@ -851,7 +914,7 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
 
       {/* Active / Primary Combo Cascade Strip */}
       {activeCombo && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 px-4 py-2.5 text-xs">
+        <div className="mx-4 mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/65 px-3.5 py-2.5 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
               <Blocks className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -866,7 +929,7 @@ export const LiveTopologyMap = memo(function LiveTopologyMap({
             {activeCombo.models.map((m, idx) => (
               <span key={`${m}-${idx}`} className="inline-flex items-center gap-1.5">
                 {idx > 0 && <span className="text-[var(--text-muted)]">&rarr;</span>}
-                <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-secondary)]">
+                <span className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-secondary)]">
                   <span className="mr-1 text-[var(--text-muted)]">{idx + 1}.</span>
                   {m}
                 </span>

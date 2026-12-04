@@ -2,6 +2,58 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Registered palette colors so non-ViewTransition browsers and cross-tab sync smoothly ease themes */
+@property --bg-canvas {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+@property --bg-sidebar {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+@property --bg-surface {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+@property --bg-elevated {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+@property --bg-hover {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+@property --border-subtle {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+@property --border-strong {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+@property --text-primary {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+@property --text-secondary {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+@property --text-muted {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+
 @theme {
   --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-display: "Space Grotesk", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
@@ -14,6 +66,10 @@
   --bg-surface: #ffffff;
   --bg-elevated: #f6f4f0;
   --bg-hover: #edeae4;
+
+  --sidebar-active: rgba(18, 18, 20, 0.08);
+  --sidebar-hover: rgba(18, 18, 20, 0.045);
+  --sidebar-indicator: #18181b;
 
   --border-subtle: #e5e2dc;
   --border-strong: #d1cdc4;
@@ -40,19 +96,32 @@
   --danger-soft: rgba(220, 38, 38, 0.10);
 
   --grid-line: rgba(18, 18, 20, 0.032);
+  --card-shadow: 0 1px 2px rgba(18, 18, 20, 0.05), 0 0 0 1px rgba(18, 18, 20, 0.045);
   --shadow-float: 0 12px 28px -6px rgba(24, 24, 27, 0.10), 0 4px 10px -4px rgba(24, 24, 27, 0.05);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-  color-scheme: light;
+  color-scheme: light dark;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
 }
 
 .dark {
   --bg-canvas: #0c0c0e;
-  --bg-sidebar: #111114;
+  --bg-sidebar: #0e0e10;
   --bg-surface: #161619;
   --bg-elevated: #1d1d21;
   --bg-hover: #25252b;
+
+  --sidebar-active: #232326;
+  --sidebar-hover: rgba(255, 255, 255, 0.06);
+  --sidebar-indicator: #d4d4d8;
 
   --border-subtle: #26262c;
   --border-strong: #363640;
@@ -79,6 +148,7 @@
   --danger-soft: rgba(248, 113, 113, 0.12);
 
   --grid-line: rgba(255, 255, 255, 0.026);
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
   --shadow-float: 0 16px 40px -8px rgba(0, 0, 0, 0.65), 0 4px 12px -4px rgba(0, 0, 0, 0.45);
 
   color-scheme: dark;
@@ -208,6 +278,72 @@
 
   .smooth-scroll {
     scroll-behavior: smooth;
+  }
+
+  :root:not(.theme-transitioning) {
+    transition:
+      --bg-canvas 0.45s var(--ease-out),
+      --bg-sidebar 0.45s var(--ease-out),
+      --bg-surface 0.45s var(--ease-out),
+      --bg-elevated 0.45s var(--ease-out),
+      --bg-hover 0.45s var(--ease-out),
+      --border-subtle 0.45s var(--ease-out),
+      --border-strong 0.45s var(--ease-out),
+      --text-primary 0.45s var(--ease-out),
+      --text-secondary 0.45s var(--ease-out),
+      --text-muted 0.45s var(--ease-out);
+  }
+}
+
+/* Whole-UI circular theme View Transition reveal */
+.theme-transitioning,
+.theme-transitioning * {
+  transition-duration: 0s !important;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 9999;
+}
+
+/* Borderless tonal card surface */
+.tr-surface-card {
+  background-color: var(--bg-surface);
+  box-shadow: var(--card-shadow);
+  border: none;
+}
+
+/* Global container-aware widget wrapper rules */
+.widget-slot {
+  container-type: inline-size;
+  container-name: widget;
+  min-width: 0;
+  min-height: 0;
+}
+
+.widget-slot > * {
+  min-width: 0;
+  width: 100%;
+  flex: 1 1 auto;
+}
+
+@container widget (max-width: 680px) {
+  .widget-slot .tr-card-header {
+    padding: 0.875rem 1rem 0.25rem;
+    gap: 0.5rem;
+  }
+
+  .widget-slot .tr-card-body-padded {
+    padding: 0.75rem 1rem 1rem;
   }
 }
 
@@ -358,5 +494,22 @@
   .tr-card-interactive,
   .topology-node-interactive {
     transition: none !important;
+  }
+
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
+@media (forced-colors: active) {
+  [aria-current="page"] .sidebar-active-pill {
+    background-color: Highlight;
+    forced-color-adjust: none;
+  }
+
+  [aria-current="page"] {
+    outline: 1px solid Highlight;
   }
 }

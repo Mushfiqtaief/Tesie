@@ -1,6 +1,6 @@
 export type IpQuotaStatus = "active" | "cooldown";
 export type UsagePeriod = "today" | "24h" | "7d" | "30d" | "all";
-export type QuotaStrategy = "ip_pool" | "account";
+export type QuotaStrategy = "ip_pool" | "account" | "api_key";
 export type ThinkingLevel =
   | "auto"
   | "none"
@@ -811,6 +811,33 @@ export interface OpenAiModelEntry {
   limit?: ModelLimitInfo;
   context_length?: number;
   max_output_tokens?: number;
+  is_overridden?: boolean;
+}
+
+export interface ModelOverride {
+  provider_id: string;
+  model_id: string;
+  display_name?: string | null;
+  context_length?: number | null;
+  max_input_tokens?: number | null;
+  max_output_tokens?: number | null;
+  vision?: boolean | null;
+  reasoning?: boolean | null;
+  audio?: boolean | null;
+  tool_call?: boolean | null;
+  updated_at: number;
+}
+
+export interface UpsertModelOverridePayload {
+  model_id: string;
+  display_name?: string | null;
+  context_length?: number | null;
+  max_input_tokens?: number | null;
+  max_output_tokens?: number | null;
+  vision?: boolean | null;
+  reasoning?: boolean | null;
+  audio?: boolean | null;
+  tool_call?: boolean | null;
 }
 
 export interface ApiKeyView {

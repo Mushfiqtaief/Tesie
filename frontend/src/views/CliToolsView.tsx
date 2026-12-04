@@ -728,7 +728,7 @@ default_subagent_model = "${sub}"`;
       </div>
 
       {/* 3. Gateway Configuration Toolbar */}
-      <div className="grid grid-cols-1 gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 md:grid-cols-12">
+      <div className="tr-surface-card grid grid-cols-1 gap-3 rounded-2xl px-4 py-3 md:grid-cols-12">
         <div className="md:col-span-6">
           <label className="mb-1 block text-[11px] font-medium text-[var(--text-muted)]">
             Gateway Endpoint URL (Base V1)
@@ -790,13 +790,13 @@ default_subagent_model = "${sub}"`;
       </div>
 
       {/* 4. Active Tool Workspace */}
-      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-6 shadow-xs">
+      <div className="tr-surface-card rounded-2xl p-5 sm:p-6">
         {/* ========================================================================= */}
         {/* TAB 1: OPENCODE CLI */}
         {/* ========================================================================= */}
         {activeTab === "opencode" && (
           <div className="space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
               <div className="flex items-center gap-3">
                 <ProviderIcon src="/providers/opencode.png" name="OpenCode" color="#E56A4A" size={32} />
                 <div>
@@ -808,7 +808,7 @@ default_subagent_model = "${sub}"`;
               </div>
 
               {/* Terminal Snippet Box */}
-              <div className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs">
+              <div className="flex items-center gap-2 rounded-lg bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs">
                 <span className="text-[var(--text-muted)]">$</span>
                 <span className="font-semibold text-[var(--text-primary)]">opencode</span>
                 <button
@@ -904,7 +904,7 @@ default_subagent_model = "${sub}"`;
               </div>
 
               {/* Tag Cloud */}
-              <div className="flex max-h-48 flex-wrap gap-1.5 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3">
+              <div className="flex max-h-48 flex-wrap gap-1.5 overflow-y-auto rounded-xl bg-[var(--bg-elevated)]/60 p-3">
                 {filteredOcCatalog.map((m) => {
                   const checked = ocModels.includes(m);
                   const isCombo = comboNames.includes(m);
@@ -913,10 +913,10 @@ default_subagent_model = "${sub}"`;
                       key={m}
                       type="button"
                       onClick={() => toggleOcModel(m)}
-                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-xs transition-colors ${
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono text-xs transition-colors ${
                         checked
-                          ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                          ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                          : "bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       }`}
                     >
                       {checked ? <Check className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
@@ -928,7 +928,7 @@ default_subagent_model = "${sub}"`;
             </div>
 
             {/* Action Bar & Preview */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
               <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
                 <FileCode2 className="h-4 w-4" />
                 <span>Writes clean schema-compliant configuration directly to disk.</span>
@@ -1001,7 +1001,7 @@ default_subagent_model = "${sub}"`;
         {/* ========================================================================= */}
         {activeTab === "claude" && (
           <div className="space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
               <div className="flex items-center gap-3">
                 <ProviderIcon src="/providers/claude.png" name="Claude Code" color="#D97757" size={32} />
                 <div>
@@ -1013,7 +1013,7 @@ default_subagent_model = "${sub}"`;
               </div>
 
               {/* Terminal Snippet Box */}
-              <div className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs">
+              <div className="flex items-center gap-2 rounded-lg bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs">
                 <span className="text-[var(--text-muted)]">$</span>
                 <span className="font-semibold text-[var(--text-primary)]">claude</span>
                 <button
@@ -1067,7 +1067,7 @@ default_subagent_model = "${sub}"`;
                   set: setClHaiku,
                 },
               ].map((slot) => (
-                <div key={slot.label} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
+                <div key={slot.label} className="rounded-xl bg-[var(--bg-elevated)]/45 p-3.5">
                   <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
                     {slot.label}
                   </label>
@@ -1086,7 +1086,7 @@ default_subagent_model = "${sub}"`;
             </div>
 
             {/* Action Bar & Preview */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
               <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
                 <FileCode2 className="h-4 w-4" />
                 <span>Injects ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN transparently into settings.json.</span>
@@ -1161,7 +1161,7 @@ default_subagent_model = "${sub}"`;
         {/* ========================================================================= */}
         {activeTab === "codex" && (
           <div className="space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
               <div className="flex items-center gap-3">
                 <ProviderIcon src="/providers/codex.png" name="Codex CLI" color="#10A37F" size={32} />
                 <div>
@@ -1173,7 +1173,7 @@ default_subagent_model = "${sub}"`;
               </div>
 
               {/* Terminal Snippet Box */}
-              <div className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs">
+              <div className="flex items-center gap-2 rounded-lg bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs">
                 <span className="text-[var(--text-muted)]">$</span>
                 <span className="font-semibold text-[var(--text-primary)]">codex</span>
                 <button
@@ -1231,7 +1231,7 @@ default_subagent_model = "${sub}"`;
             </div>
 
             {/* Action Bar & Preview */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
               <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
                 <FileCode2 className="h-4 w-4" />
                 <span>Writes clean TOML configuration directly to ~/.codex/config.toml.</span>
@@ -1303,7 +1303,7 @@ default_subagent_model = "${sub}"`;
         {/* ========================================================================= */}
         {activeTab === "ides" && (
           <div className="space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
               <div className="flex items-center gap-3">
                 <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
                   <Code2 className="h-5 w-5" />
@@ -1319,7 +1319,7 @@ default_subagent_model = "${sub}"`;
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               {/* Cursor Card */}
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-4 space-y-3">
+              <div className="rounded-xl bg-[var(--bg-elevated)]/45 p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-[var(--text-primary)]">Cursor AI Editor</span>
                   <span className="rounded bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10px] text-[var(--accent)]">
@@ -1329,7 +1329,7 @@ default_subagent_model = "${sub}"`;
                 <p className="text-xs text-[var(--text-secondary)]">
                   Go to <strong>Cursor Settings &gt; Models &gt; OpenAI API Key</strong>:
                 </p>
-                <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-xs font-mono">
+                <div className="space-y-2 rounded-lg bg-[var(--bg-surface)] p-3 text-xs font-mono">
                   <div className="flex items-center justify-between">
                     <span className="text-[var(--text-muted)]">Base URL:</span>
                     <button
@@ -1360,7 +1360,7 @@ default_subagent_model = "${sub}"`;
               </div>
 
               {/* Cline & Roo Code Card */}
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-4 space-y-3">
+              <div className="rounded-xl bg-[var(--bg-elevated)]/45 p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-[var(--text-primary)]">Cline &amp; Roo Code</span>
                   <span className="rounded bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10px] text-[var(--accent)]">
@@ -1370,7 +1370,7 @@ default_subagent_model = "${sub}"`;
                 <p className="text-xs text-[var(--text-secondary)]">
                   Set API Provider to <strong>OpenAI-Compatible</strong> in extension settings:
                 </p>
-                <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-xs font-mono">
+                <div className="space-y-2 rounded-lg bg-[var(--bg-surface)] p-3 text-xs font-mono">
                   <div className="flex items-center justify-between">
                     <span className="text-[var(--text-muted)]">Base URL:</span>
                     <button
@@ -1408,7 +1408,7 @@ default_subagent_model = "${sub}"`;
         {/* ========================================================================= */}
         {activeTab === "mitm" && (
           <div className="space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
               <div className="flex items-center gap-3">
                 <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-500/15 text-blue-400 border border-blue-500/25">
                   <Network className="h-5 w-5" />
@@ -1474,7 +1474,7 @@ default_subagent_model = "${sub}"`;
             )}
 
             {/* Mode Selector Pill Buttons */}
-            <div className="flex flex-wrap gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-2 shadow-sm">
+            <div className="flex flex-wrap gap-2 rounded-2xl bg-[var(--bg-elevated)]/55 p-2">
               <button
                 type="button"
                 onClick={() => setMitmMode("cloudcode")}
@@ -1610,8 +1610,8 @@ default_subagent_model = "${sub}"`;
             {mitmMode === "cloudcode" && (
               <div className="space-y-4">
                 {/* Setup Box */}
-                <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/[0.03] p-5 space-y-4 shadow-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/20 pb-3">
+                <div className="rounded-2xl bg-emerald-500/[0.06] p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
                     <div className="flex items-center gap-2">
                       <Zap className="h-4 w-4 text-emerald-400" />
                       <span className="text-xs font-bold text-[var(--text-primary)]">
@@ -1629,7 +1629,7 @@ default_subagent_model = "${sub}"`;
 
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     {/* PowerShell Terminal Session */}
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                    <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
                       <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                         <span className="font-semibold text-[var(--text-primary)]">Windows PowerShell (Launch IDE from Terminal):</span>
                         <button
@@ -1641,7 +1641,7 @@ default_subagent_model = "${sub}"`;
                           <Copy className="h-3 w-3" />
                         </button>
                       </div>
-                      <pre className="rounded-lg border border-[var(--border-subtle)] bg-black/40 p-2.5 font-mono text-xs text-emerald-400 overflow-x-auto leading-relaxed">
+                      <pre className="rounded-lg bg-black/40 p-2.5 font-mono text-xs text-emerald-400 overflow-x-auto leading-relaxed">
 {`$env:CLOUD_CODE_URL="${origin}"
 & "$env:LOCALAPPDATA\\Programs\\antigravity\\Antigravity.exe" .`}
                       </pre>
@@ -1651,7 +1651,7 @@ default_subagent_model = "${sub}"`;
                     </div>
 
                     {/* Permanent Windows User Env */}
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                    <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
                       <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                         <span className="font-semibold text-[var(--text-primary)]">Windows (System-Wide User Variable — Recommended):</span>
                         <button
@@ -1663,7 +1663,7 @@ default_subagent_model = "${sub}"`;
                           <Copy className="h-3 w-3" />
                         </button>
                       </div>
-                      <pre className="rounded-lg border border-[var(--border-subtle)] bg-black/40 p-2.5 font-mono text-xs text-cyan-300 overflow-x-auto leading-relaxed">
+                      <pre className="rounded-lg bg-black/40 p-2.5 font-mono text-xs text-cyan-300 overflow-x-auto leading-relaxed">
 {`[Environment]::SetEnvironmentVariable("CLOUD_CODE_URL", "${origin}", "User")`}
                       </pre>
                       <p className="text-[10px] text-[var(--text-muted)]">
@@ -1673,7 +1673,7 @@ default_subagent_model = "${sub}"`;
                   </div>
 
                   {/* macOS / Linux */}
-                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                  <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
                     <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                       <span className="font-semibold text-[var(--text-primary)]">macOS &amp; Linux (Bash / Zsh):</span>
                       <button
@@ -1685,7 +1685,7 @@ default_subagent_model = "${sub}"`;
                         <Copy className="h-3 w-3" />
                       </button>
                     </div>
-                    <pre className="rounded-lg border border-[var(--border-subtle)] bg-black/40 p-2.5 font-mono text-xs text-[var(--text-primary)] overflow-x-auto leading-relaxed">
+                    <pre className="rounded-lg bg-black/40 p-2.5 font-mono text-xs text-[var(--text-primary)] overflow-x-auto leading-relaxed">
 {`export CLOUD_CODE_URL="${origin}"
 antigravity .`}
                     </pre>
@@ -1693,8 +1693,8 @@ antigravity .`}
                 </div>
 
                 {/* Rollback & Revert Card for CLOUD_CODE_URL */}
-                <div className="rounded-2xl border border-amber-500/30 bg-amber-500/[0.03] p-5 space-y-4 shadow-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 pb-3">
+                <div className="rounded-2xl bg-amber-500/[0.06] p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
                     <div className="flex items-center gap-2">
                       <RotateCcw className="h-4 w-4 text-amber-400" />
                       <span className="text-xs font-bold text-[var(--text-primary)]">
@@ -1712,7 +1712,7 @@ antigravity .`}
 
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     {/* Windows PowerShell Revert */}
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                    <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
                       <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                         <span className="font-semibold text-amber-300">Windows PowerShell (Clear Both Session &amp; User):</span>
                         <button
@@ -1724,14 +1724,14 @@ antigravity .`}
                           <Copy className="h-3 w-3" />
                         </button>
                       </div>
-                      <pre className="rounded-lg border border-[var(--border-subtle)] bg-black/40 p-2.5 font-mono text-xs text-amber-300 overflow-x-auto leading-relaxed">
+                      <pre className="rounded-lg bg-black/40 p-2.5 font-mono text-xs text-amber-300 overflow-x-auto leading-relaxed">
 {`Remove-Item env:CLOUD_CODE_URL -ErrorAction SilentlyContinue
 [Environment]::SetEnvironmentVariable("CLOUD_CODE_URL", $null, "User")`}
                       </pre>
                     </div>
 
                     {/* macOS / Linux Revert */}
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                    <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
                       <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                         <span className="font-semibold text-amber-300">macOS &amp; Linux (Bash / Zsh):</span>
                         <button
@@ -1743,7 +1743,7 @@ antigravity .`}
                           <Copy className="h-3 w-3" />
                         </button>
                       </div>
-                      <pre className="rounded-lg border border-[var(--border-subtle)] bg-black/40 p-2.5 font-mono text-xs text-amber-300 overflow-x-auto leading-relaxed">
+                      <pre className="rounded-lg bg-black/40 p-2.5 font-mono text-xs text-amber-300 overflow-x-auto leading-relaxed">
 {`unset CLOUD_CODE_URL`}
                       </pre>
                       <p className="text-[10px] text-[var(--text-muted)]">
@@ -1759,8 +1759,8 @@ antigravity .`}
             {mitmMode === "hosts" && (
               <div className="space-y-4">
                 {/* 9Router Architecture Analysis Box */}
-                <div className="rounded-2xl border border-sky-500/30 bg-sky-500/[0.03] p-5 space-y-4 shadow-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-500/20 pb-3">
+                <div className="rounded-2xl bg-sky-500/[0.06] p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
                     <div className="flex items-center gap-2">
                       <Network className="h-4 w-4 text-sky-400" />
                       <span className="text-xs font-bold text-[var(--text-primary)]">
@@ -1805,7 +1805,7 @@ antigravity .`}
 
                   {/* Manual Hosts Setup Snippet if user wants to use 9Router style */}
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2">
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                    <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
                       <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                         <span className="font-semibold text-[var(--text-primary)]">Check Windows Hosts File:</span>
                         <button
@@ -1817,7 +1817,7 @@ antigravity .`}
                           <Copy className="h-3 w-3" />
                         </button>
                       </div>
-                      <pre className="rounded-lg border border-[var(--border-subtle)] bg-black/40 p-2.5 font-mono text-xs text-sky-300 overflow-x-auto leading-relaxed">
+                      <pre className="rounded-lg bg-black/40 p-2.5 font-mono text-xs text-sky-300 overflow-x-auto leading-relaxed">
 {`Get-Content "$env:windir\\System32\\drivers\\etc\\hosts" | Select-String 'cloudcode-pa'`}
                       </pre>
                       <p className="text-[10px] text-[var(--text-muted)]">
@@ -1825,7 +1825,7 @@ antigravity .`}
                       </p>
                     </div>
 
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                    <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
                       <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                         <span className="font-semibold text-emerald-400">Remove Hosts Loopback (Instant Fix):</span>
                         <button
@@ -1837,7 +1837,7 @@ antigravity .`}
                           <Copy className="h-3 w-3" />
                         </button>
                       </div>
-                      <pre className="rounded-lg border border-[var(--border-subtle)] bg-black/40 p-2.5 font-mono text-xs text-emerald-400 overflow-x-auto leading-relaxed">
+                      <pre className="rounded-lg bg-black/40 p-2.5 font-mono text-xs text-emerald-400 overflow-x-auto leading-relaxed">
 {`$h = "$env:windir\\System32\\drivers\\etc\\hosts"
 (Get-Content $h) | Where-Object { $_ -notmatch 'cloudcode-pa' } | Set-Content -Path $h -Force
 ipconfig /flushdns`}
@@ -1855,8 +1855,8 @@ ipconfig /flushdns`}
             {mitmMode === "proxy" && (
               <div className="space-y-4">
                 {/* Setup Box */}
-                <div className="rounded-2xl border border-blue-500/30 bg-blue-500/[0.03] p-5 space-y-4 shadow-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-blue-500/20 pb-3">
+                <div className="rounded-2xl bg-blue-500/[0.06] p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
                     <div className="flex items-center gap-2">
                       <Globe className="h-4 w-4 text-blue-400" />
                       <span className="text-xs font-bold text-[var(--text-primary)]">
@@ -1874,7 +1874,7 @@ ipconfig /flushdns`}
 
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     {/* Windows PowerShell */}
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                    <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
                       <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                         <span className="font-semibold text-[var(--text-primary)]">Windows PowerShell:</span>
                         <button
@@ -1886,14 +1886,14 @@ ipconfig /flushdns`}
                           <Copy className="h-3 w-3" />
                         </button>
                       </div>
-                      <pre className="rounded-lg border border-[var(--border-subtle)] bg-black/40 p-2.5 font-mono text-xs text-blue-400 overflow-x-auto leading-relaxed">
+                      <pre className="rounded-lg bg-black/40 p-2.5 font-mono text-xs text-blue-400 overflow-x-auto leading-relaxed">
 {`$env:HTTP_PROXY="${origin}"
 $env:HTTPS_PROXY="${origin}"`}
                       </pre>
                     </div>
 
                     {/* macOS / Linux */}
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                    <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
                       <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                         <span className="font-semibold text-[var(--text-primary)]">macOS &amp; Linux (Bash / Zsh):</span>
                         <button
@@ -1905,7 +1905,7 @@ $env:HTTPS_PROXY="${origin}"`}
                           <Copy className="h-3 w-3" />
                         </button>
                       </div>
-                      <pre className="rounded-lg border border-[var(--border-subtle)] bg-black/40 p-2.5 font-mono text-xs text-blue-400 overflow-x-auto leading-relaxed">
+                      <pre className="rounded-lg bg-black/40 p-2.5 font-mono text-xs text-blue-400 overflow-x-auto leading-relaxed">
 {`export HTTP_PROXY="${origin}"
 export HTTPS_PROXY="${origin}"`}
                       </pre>
@@ -1914,8 +1914,8 @@ export HTTPS_PROXY="${origin}"`}
                 </div>
 
                 {/* Rollback Box */}
-                <div className="rounded-2xl border border-amber-500/30 bg-amber-500/[0.03] p-5 space-y-4 shadow-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 pb-3">
+                <div className="rounded-2xl bg-amber-500/[0.06] p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
                     <div className="flex items-center gap-2">
                       <RotateCcw className="h-4 w-4 text-amber-400" />
                       <span className="text-xs font-bold text-[var(--text-primary)]">
@@ -1933,7 +1933,7 @@ export HTTPS_PROXY="${origin}"`}
 
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     {/* Windows Revert */}
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                    <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
                       <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                         <span className="font-semibold text-amber-300">Windows PowerShell (Clear Session &amp; User):</span>
                         <button
@@ -1945,7 +1945,7 @@ export HTTPS_PROXY="${origin}"`}
                           <Copy className="h-3 w-3" />
                         </button>
                       </div>
-                      <pre className="rounded-lg border border-[var(--border-subtle)] bg-black/40 p-2.5 font-mono text-xs text-amber-300 overflow-x-auto leading-relaxed">
+                      <pre className="rounded-lg bg-black/40 p-2.5 font-mono text-xs text-amber-300 overflow-x-auto leading-relaxed">
 {`Remove-Item env:HTTP_PROXY -ErrorAction SilentlyContinue
 Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
 [Environment]::SetEnvironmentVariable("HTTP_PROXY", $null, "User")
@@ -1954,7 +1954,7 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
                     </div>
 
                     {/* macOS / Linux Revert */}
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2">
+                    <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
                       <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
                         <span className="font-semibold text-amber-300">macOS &amp; Linux (Bash / Zsh):</span>
                         <button
@@ -1966,7 +1966,7 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
                           <Copy className="h-3 w-3" />
                         </button>
                       </div>
-                      <pre className="rounded-lg border border-[var(--border-subtle)] bg-black/40 p-2.5 font-mono text-xs text-amber-300 overflow-x-auto leading-relaxed">
+                      <pre className="rounded-lg bg-black/40 p-2.5 font-mono text-xs text-amber-300 overflow-x-auto leading-relaxed">
 {`unset HTTP_PROXY HTTPS_PROXY`}
                       </pre>
                     </div>
@@ -1979,8 +1979,8 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
             {mitmMode === "vscode" && (
               <div className="space-y-4">
                 {/* Setup Box */}
-                <div className="rounded-2xl border border-purple-500/30 bg-purple-500/[0.03] p-5 space-y-4 shadow-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-purple-500/20 pb-3">
+                <div className="rounded-2xl bg-purple-500/[0.06] p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
                     <div className="flex items-center gap-2">
                       <FileCode2 className="h-4 w-4 text-purple-400" />
                       <span className="text-xs font-bold text-[var(--text-primary)]">
@@ -1997,7 +1997,7 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
                   </p>
 
                   <div className="relative">
-                    <pre className="rounded-xl border border-[var(--border-subtle)] bg-black/40 p-3.5 font-mono text-xs text-purple-300 overflow-x-auto leading-relaxed">
+                    <pre className="rounded-xl bg-black/40 p-3.5 font-mono text-xs text-purple-300 overflow-x-auto leading-relaxed">
 {`{
   "http.proxy": "${origin}",
   "http.proxySupport": "on",
@@ -2016,8 +2016,8 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
                 </div>
 
                 {/* Rollback Box */}
-                <div className="rounded-2xl border border-amber-500/30 bg-amber-500/[0.03] p-5 space-y-4 shadow-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 pb-3">
+                <div className="rounded-2xl bg-amber-500/[0.06] p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
                     <div className="flex items-center gap-2">
                       <RotateCcw className="h-4 w-4 text-amber-400" />
                       <span className="text-xs font-bold text-[var(--text-primary)]">
@@ -2034,7 +2034,7 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
                   </p>
 
                   <div className="relative">
-                    <pre className="rounded-xl border border-[var(--border-subtle)] bg-black/40 p-3.5 font-mono text-xs text-amber-300 overflow-x-auto leading-relaxed">
+                    <pre className="rounded-xl bg-black/40 p-3.5 font-mono text-xs text-amber-300 overflow-x-auto leading-relaxed">
 {`{
   "http.proxy": "",
   "http.proxySupport": "override",
@@ -2059,8 +2059,8 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
 
             {/* MODE 4: DIRECT ENDPOINTS */}
             {mitmMode === "endpoints" && (
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4 shadow-sm">
-                <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+              <div className="tr-surface-card rounded-2xl p-5 space-y-4">
+                <div className="flex items-center justify-between pb-1">
                   <div className="flex items-center gap-2">
                     <Code2 className="h-4 w-4 text-cyan-400" />
                     <span className="text-xs font-bold text-[var(--text-primary)]">
@@ -2076,7 +2076,7 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
                 </p>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 space-y-1">
+                  <div className="rounded-xl bg-[var(--bg-elevated)] p-3 space-y-1">
                     <span className="text-[10px] uppercase font-bold text-[var(--text-muted)]">SSE Streaming Generation</span>
                     <button
                       type="button"
@@ -2088,7 +2088,7 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
                     </button>
                   </div>
 
-                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 space-y-1">
+                  <div className="rounded-xl bg-[var(--bg-elevated)] p-3 space-y-1">
                     <span className="text-[10px] uppercase font-bold text-[var(--text-muted)]">Model Catalog Discovery</span>
                     <button
                       type="button"
@@ -2118,7 +2118,7 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
                       <Copy className="h-3 w-3" />
                     </button>
                   </div>
-                  <pre className="rounded-xl border border-[var(--border-subtle)] bg-black/40 p-3 font-mono text-xs text-[var(--text-primary)] overflow-x-auto leading-relaxed">
+                  <pre className="rounded-xl bg-black/40 p-3 font-mono text-xs text-[var(--text-primary)] overflow-x-auto leading-relaxed">
 {`curl -X POST "${origin}/v1internal:fetchAvailableModels" \\
   -H "Content-Type: application/json" \\
   -d '{}'`}
@@ -2131,8 +2131,8 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
             {mitmMode === "rollback" && (
               <div className="space-y-4">
                 {/* Critical Diagnosis Card */}
-                <div className="rounded-2xl border border-rose-500/40 bg-rose-500/[0.05] p-5 space-y-3.5 shadow-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/20 pb-3">
+                <div className="rounded-2xl bg-rose-500/[0.08] p-5 space-y-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
                     <div className="flex items-center gap-2">
                       <ShieldAlert className="h-5 w-5 text-rose-400" />
                       <span className="text-sm font-bold text-rose-200">
@@ -2158,7 +2158,7 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
                 </div>
 
                 {/* 1-Click Automated PowerShell Master Script */}
-                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3.5 shadow-sm">
+                <div className="tr-surface-card rounded-2xl p-5 space-y-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <Terminal className="h-4 w-4 text-emerald-400" />
@@ -2183,7 +2183,7 @@ Remove-Item env:HTTPS_PROXY -ErrorAction SilentlyContinue
                   <p className="text-xs text-[var(--text-secondary)]">
                     Open PowerShell as <strong>Administrator</strong> and paste this script. It automatically cleans your hosts file, unsets all proxy environment variables, flushes Windows DNS, and verifies direct connection to Google:
                   </p>
-                  <pre className="rounded-xl border border-[var(--border-subtle)] bg-black/40 p-3.5 font-mono text-xs text-emerald-400 overflow-x-auto leading-relaxed">
+                  <pre className="rounded-xl bg-black/40 p-3.5 font-mono text-xs text-emerald-400 overflow-x-auto leading-relaxed">
 {`# 1. Clean hosts file loopbacks
 $hosts = "$env:windir\\System32\\drivers\\etc\\hosts"
 if (Test-Path $hosts) {
@@ -2213,7 +2213,7 @@ Test-NetConnection -ComputerName daily-cloudcode-pa.googleapis.com -Port 443`}
                 </div>
 
                 {/* macOS & Linux Master Rollback Script */}
-                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3.5 shadow-sm">
+                <div className="tr-surface-card rounded-2xl p-5 space-y-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <Terminal className="h-4 w-4 text-cyan-400" />
@@ -2235,7 +2235,7 @@ Test-NetConnection -ComputerName daily-cloudcode-pa.googleapis.com -Port 443`}
                       <Copy className="h-3 w-3" />
                     </button>
                   </div>
-                  <pre className="rounded-xl border border-[var(--border-subtle)] bg-black/40 p-3.5 font-mono text-xs text-cyan-300 overflow-x-auto leading-relaxed">
+                  <pre className="rounded-xl bg-black/40 p-3.5 font-mono text-xs text-cyan-300 overflow-x-auto leading-relaxed">
 {`# 1. Clean /etc/hosts
 sudo sed -i.bak '/cloudcode-pa\\.googleapis\\.com/d' /etc/hosts
 echo "[✓] Cleaned /etc/hosts"
@@ -2259,7 +2259,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
 
                 {/* Restoration Checklist */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-1.5">
+                  <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-1.5">
                     <div className="flex items-center gap-2 text-xs font-bold text-emerald-400">
                       <CheckCircle2 className="h-4 w-4" />
                       <span>1. Hosts File Clean</span>
@@ -2269,7 +2269,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                     </p>
                   </div>
 
-                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-1.5">
+                  <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-1.5">
                     <div className="flex items-center gap-2 text-xs font-bold text-emerald-400">
                       <CheckCircle2 className="h-4 w-4" />
                       <span>2. Env Vars Cleared</span>
@@ -2279,7 +2279,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                     </p>
                   </div>
 
-                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-1.5">
+                  <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-1.5">
                     <div className="flex items-center gap-2 text-xs font-bold text-emerald-400">
                       <CheckCircle2 className="h-4 w-4" />
                       <span>3. Settings Restored</span>
@@ -2289,7 +2289,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                     </p>
                   </div>
 
-                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-1.5">
+                  <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-1.5">
                     <div className="flex items-center gap-2 text-xs font-bold text-emerald-400">
                       <CheckCircle2 className="h-4 w-4" />
                       <span>4. IDE Restarted</span>
@@ -2303,9 +2303,9 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
             )}
 
             {/* Model Selection & Interception Routing Studio */}
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-5 shadow-sm">
+            <div className="tr-surface-card rounded-2xl p-5 space-y-5">
               {/* Header */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-1">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">
                     <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-purple-500/15 text-purple-400 border border-purple-500/25">
@@ -2362,7 +2362,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
               )}
 
               {/* Global Default Fallback Target Model */}
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-4 space-y-2.5">
+              <div className="rounded-xl bg-[var(--bg-elevated)]/45 p-4 space-y-2.5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <span className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
@@ -2458,10 +2458,10 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                     return (
                       <div
                         key={m.id}
-                        className={`rounded-xl border p-3 flex flex-col justify-between gap-2.5 transition-all ${
+                        className={`rounded-xl p-3 flex flex-col justify-between gap-2.5 transition-all ${
                           isOverridden
-                            ? "border-purple-500/40 bg-purple-500/[0.04] shadow-sm"
-                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/30 hover:border-[var(--border-strong)]"
+                            ? "border border-purple-500/40 bg-purple-500/[0.05]"
+                            : "bg-[var(--bg-elevated)]/45 hover:bg-[var(--bg-elevated)]/75"
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
@@ -2560,7 +2560,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
               </div>
 
               {/* Custom Intercepted Model Aliases */}
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/20 p-4 space-y-3">
+              <div className="rounded-xl bg-[var(--bg-elevated)]/30 p-4 space-y-3">
                 <div>
                   <span className="text-xs font-bold text-[var(--text-primary)]">Custom Model Aliases</span>
                   <p className="text-[11px] text-[var(--text-muted)]">
@@ -2641,7 +2641,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
 
             {/* Antigravity MITM Core Features */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-1.5">
+              <div className="rounded-xl bg-[var(--bg-elevated)]/55 p-3.5 space-y-1.5">
                 <div className="flex items-center gap-2 text-xs font-bold text-[var(--text-primary)]">
                   <Code2 className="h-4 w-4 text-blue-400" />
                   <span>Tool Uncloaking</span>
@@ -2651,7 +2651,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                 </p>
               </div>
 
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-1.5">
+              <div className="rounded-xl bg-[var(--bg-elevated)]/55 p-3.5 space-y-1.5">
                 <div className="flex items-center gap-2 text-xs font-bold text-[var(--text-primary)]">
                   <Sparkles className="h-4 w-4 text-amber-400" />
                   <span>IDE Version Normalization</span>
@@ -2661,7 +2661,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                 </p>
               </div>
 
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-1.5">
+              <div className="rounded-xl bg-[var(--bg-elevated)]/55 p-3.5 space-y-1.5">
                 <div className="flex items-center gap-2 text-xs font-bold text-[var(--text-primary)]">
                   <Globe className="h-4 w-4 text-emerald-400" />
                   <span>Proxy Isolation</span>
@@ -2671,7 +2671,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                 </p>
               </div>
 
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 space-y-1.5">
+              <div className="rounded-xl bg-[var(--bg-elevated)]/55 p-3.5 space-y-1.5">
                 <div className="flex items-center gap-2 text-xs font-bold text-[var(--text-primary)]">
                   <Layers className="h-4 w-4 text-purple-400" />
                   <span>Account Rotation</span>
@@ -2711,7 +2711,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                 {copiedId === "modal-preview" ? "Copied" : "Copy config"}
               </Button>
             </div>
-            <pre className="max-h-96 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 font-mono text-xs leading-relaxed text-[var(--text-secondary)]">
+            <pre className="max-h-96 overflow-auto rounded-xl bg-[var(--bg-elevated)] p-3.5 font-mono text-xs leading-relaxed text-[var(--text-secondary)]">
               {previewModal.content}
             </pre>
             <div className="flex justify-end">

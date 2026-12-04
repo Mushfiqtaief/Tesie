@@ -732,7 +732,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   return (
     <div className="space-y-4">
       {/* Unified Quota Command Bar (Provider + Status + Probe Controls + Search/Layout) */}
-      <section className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      <section className="tr-surface-card overflow-hidden rounded-2xl">
         {/* Row 1: Provider Switcher / Status + Probe & Recovery Actions */}
         <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
           <div className="flex flex-wrap items-center gap-3.5">
@@ -740,7 +740,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
               <div
                 role="tablist"
                 aria-label="Quota provider"
-                className="inline-flex items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1"
+                className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-elevated)] p-1"
               >
                 {providerTabs.map((pt) => {
                   const selected = pt.id === activeProvider.id;
@@ -754,10 +754,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                         setSelectedProviderId(pt.id);
                         setSearch("");
                       }}
-                      className={`inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-[13px] font-medium whitespace-nowrap transition-colors ${
+                      className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-[13px] font-medium whitespace-nowrap transition-colors ${
                         selected
-                          ? "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
-                          : "border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       }`}
                     >
                       <ProviderIcon src={getProviderLogo(pt.id)} name={pt.name} size={18} />
@@ -824,7 +824,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
 
           <div className="flex flex-wrap items-center gap-2">
             {isOvh ? (
-              <div className="hidden sm:inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs text-[var(--text-secondary)]">
+              <div className="hidden sm:inline-flex items-center gap-2 rounded-xl bg-[var(--bg-elevated)] px-3 py-1.5 text-xs text-[var(--text-secondary)]">
                 <span className="h-2 w-2 rounded-full bg-blue-500 shadow-xs" />
                 <span className="font-medium">2 req / 60s per IP</span>
                 <span className="text-[var(--text-muted)]">·</span>
@@ -938,7 +938,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
         </div>
 
         {/* Row 2: Search, Status Filter & 4/line Table vs 2/line List Layout Switch */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-5 py-2.5">
+        <div className="mx-4 mb-3 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-elevated)]/60 px-3.5 py-2.5">
           <div className="relative w-64 sm:w-80">
             <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-[var(--text-muted)]" />
             <input
@@ -960,7 +960,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
 
           <div className="flex flex-wrap items-center gap-2.5">
             {isCodex ? (
-              <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+              <div className="inline-flex rounded-full bg-[var(--bg-surface)] p-0.5">
                 {(
                   [
                     { id: "all", label: `All (${codexAccts.length})` },
@@ -975,10 +975,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                     key={f.id}
                     type="button"
                     onClick={() => setCodexFilter(f.id)}
-                    className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
+                    className={`rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
                       codexFilter === f.id
-                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
                     {f.label}
@@ -986,7 +986,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                 ))}
               </div>
             ) : isAntigravity ? (
-              <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+              <div className="inline-flex rounded-full bg-[var(--bg-surface)] p-0.5">
                 {(
                   [
                     { id: "all", label: `All (${agAccounts.length})` },
@@ -1001,10 +1001,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                     key={f.id}
                     type="button"
                     onClick={() => setAgFilter(f.id)}
-                    className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
+                    className={`rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
                       agFilter === f.id
-                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
                     {f.label}
@@ -1012,7 +1012,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                 ))}
               </div>
             ) : (
-              <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+              <div className="inline-flex rounded-full bg-[var(--bg-surface)] p-0.5">
                 {(
                   [
                     { id: "all", label: `All (${currentProviderIpQuotas.length})` },
@@ -1024,10 +1024,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                     key={f.id}
                     type="button"
                     onClick={() => setIpFilter(f.id)}
-                    className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
+                    className={`rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
                       ipFilter === f.id
-                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
                     {f.label}
@@ -1038,7 +1038,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
 
             {/* View Toggle: Table (4/line) | List (2/line) */}
             <div
-              className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5"
+              className="inline-flex rounded-full bg-[var(--bg-surface)] p-0.5"
               role="group"
               aria-label="Quota view layout"
             >
@@ -1046,10 +1046,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                 type="button"
                 onClick={() => handleChangeViewMode("table")}
                 title={isAntigravity || isCodex ? "Grid cards view" : "Table view (4 items per line)"}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
                   viewMode === "table"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 <LayoutGrid className="h-4 w-4" />
@@ -1059,10 +1059,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                 type="button"
                 onClick={() => handleChangeViewMode("list")}
                 title={isAntigravity || isCodex ? "Expanded row cards" : "List view (2 items per line)"}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
                   viewMode === "list"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 <List className="h-4 w-4" />
@@ -1098,13 +1098,12 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                   : acct.quota.primary_window.reset_at
                 : acct.cooldown_until;
 
-              const cardSurface =
-                "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]";
+              const cardSurface = "tr-surface-card";
 
               return (
                 <article
                   key={acct.id}
-                  className={`group relative overflow-hidden flex flex-col justify-between gap-3.5 rounded-2xl border p-4 sm:p-5 transition-colors duration-150 ${cardSurface} ${
+                  className={`group relative overflow-hidden flex flex-col justify-between gap-3.5 rounded-2xl p-4 sm:p-5 transition-colors duration-150 ${cardSurface} ${
                     !acct.enabled ? "opacity-75" : ""
                   }`}
                 >
@@ -1325,12 +1324,12 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                 : sortedModels.filter((m, i) => i < 4 || (cooldownMap.get(m.model)?.cooldown_until ?? 0) > nowMs);
               const hasHiddenModels = !isExpanded && sortedModels.length > visibleModels.length;
 
-              const cardSurface = "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]";
+              const cardSurface = "tr-surface-card";
 
               return (
                 <article
                   key={acct.id}
-                  className={`group relative overflow-hidden flex flex-col justify-between gap-3.5 rounded-2xl border p-4 sm:p-5 transition-colors duration-150 ${cardSurface} ${
+                  className={`group relative overflow-hidden flex flex-col justify-between gap-3.5 rounded-2xl p-4 sm:p-5 transition-colors duration-150 ${cardSurface} ${
                     !acct.enabled ? "opacity-75" : ""
                   }`}
                 >
@@ -1627,13 +1626,13 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                 : activeProbeEnabled
                   ? `Queued · ${activeProbeIntervalSec}s check`
                   : "Queued";
-            const cardSurface = "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]/35";
+            const cardSurface = "tr-surface-card hover:bg-[var(--bg-elevated)]/70";
 
             if (viewMode === "list") {
               return (
                 <article
                   key={q.ip_key}
-                  className={`cv-card group relative overflow-hidden flex flex-col justify-center gap-2 rounded-xl border px-4 py-3.5 text-[13px] transition-[border-color,background-color] duration-150 ${cardSurface}`}
+                  className={`cv-card group relative overflow-hidden flex flex-col justify-center gap-2 rounded-2xl px-4 py-3.5 text-[13px] transition-colors duration-150 ${cardSurface}`}
                 >
                   {/* Status Corner Ribbon */}
                   {cooling && (
@@ -1745,7 +1744,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
             return (
               <article
                 key={q.ip_key}
-                className={`cv-card group relative overflow-hidden flex flex-col justify-between gap-2.5 rounded-xl border px-4 py-3.5 text-[13px] transition-[border-color,background-color] duration-150 ${cardSurface}`}
+                className={`cv-card group relative overflow-hidden flex flex-col justify-between gap-2.5 rounded-2xl px-4 py-3.5 text-[13px] transition-colors duration-150 ${cardSurface}`}
               >
                 {/* Status Corner Ribbon */}
                 {cooling && (
@@ -1890,7 +1889,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
       >
         {editingIp && (
           <form onSubmit={handleLimitsSave} className="space-y-4">
-            <div className="space-y-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 text-xs text-[var(--text-muted)]">
+            <div className="space-y-1 rounded-xl bg-[var(--bg-elevated)] p-3 text-xs text-[var(--text-muted)]">
               <div>
                 <span className="font-medium text-[var(--text-secondary)]">Routes: </span>
                 <span className="font-mono">{editingIp.proxies.join(", ") || "None"}</span>
@@ -1908,7 +1907,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
             </div>
 
             {editingIp.last_error && (
-              <div className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+              <div className="space-y-1.5 rounded-xl bg-[var(--bg-elevated)] p-3">
                 <div className="text-xs font-medium text-[var(--warning)]">
                   {formatCooldownReason(editingIp.last_error)}
                 </div>
@@ -1986,16 +1985,16 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
         maxWidth="max-w-2xl"
       >
         <div className="space-y-4">
-          <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+          <div className="inline-flex rounded-full bg-[var(--bg-elevated)] p-0.5">
             {(Object.keys(exportScopes) as ExportScope[]).map((scope) => (
               <button
                 key={scope}
                 type="button"
                 onClick={() => setExportScope(scope)}
-                className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
+                className={`rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
                   exportScope === scope
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 {exportScopes[scope].label}

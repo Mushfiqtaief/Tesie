@@ -5,6 +5,7 @@ import {
   formatCompactNumber,
   formatCooldownReason,
   formatMs,
+  formatNumber,
   formatTps,
   providerDisplayName,
   statusColorStyle,
@@ -130,19 +131,32 @@ export function LogDiagnosticContent({
   const meta = extractLegMeta(legs);
   const reportJson = JSON.stringify(buildDiagnosticReport(log), null, 2);
   const summaryLine = buildSingleLineSummary(log);
+
   const grossContextTokens = log.prompt_tokens + log.cached_tokens;
+  const allTokens = grossContextTokens + log.completion_tokens;
+  const cacheHitPct =
+    grossContextTokens > 0 ? Math.round((log.cached_tokens / grossContextTokens) * 100) : 0;
+
+  const uncachedPct = allTokens > 0 ? (log.prompt_tokens / allTokens) * 100 : 0;
+  const cachedPct = allTokens > 0 ? (log.cached_tokens / allTokens) * 100 : 0;
+  const outputPct = allTokens > 0 ? (log.completion_tokens / allTokens) * 100 : 0;
+
+  const totalLatency = Math.max(0, log.latency_ms || 0);
+  const ttftMs = Math.max(0, Math.min(totalLatency, log.ttft_ms || 0));
+  const streamMs = Math.max(0, totalLatency - ttftMs);
+  const ttftPct = totalLatency > 0 ? Math.round((ttftMs / totalLatency) * 100) : 0;
+  const streamPct = totalLatency > 0 ? Math.max(0, 100 - ttftPct) : 0;
 
   return (
-    <div className="space-y-4 text-xs">
-      {/* Status + Copy Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-        <div className="flex flex-wrap items-center gap-2">
+    <div className="space-y-3 text-xs">
+      {/* Status & Quick Copy Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/65 p-3">
+        <div className="flex flex-wrap items-center gap-1.5">
           <span
-            className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono font-semibold"
+            className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums"
             style={{
               backgroundColor: st.bg,
               color: st.fg,
-              borderColor: st.border,
             }}
           >
             HTTP {log.status_code}
@@ -172,7 +186,7 @@ export function LogDiagnosticContent({
             ) : (
               <Copy className="h-3.5 w-3.5" />
             )}
-            Copy Summary
+            Summary
           </Button>
           <Button
             variant="primary"
@@ -186,114 +200,196 @@ export function LogDiagnosticContent({
             ) : (
               <FileJson className="h-3.5 w-3.5" />
             )}
-            Copy JSON
+            JSON
           </Button>
         </div>
       </div>
 
-      {/* Primary Metrics Grid */}
-      <div className="grid grid-cols-2 gap-3">
-        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-          <div className="text-[11px] text-[var(--text-muted)]">Model &amp; Provider</div>
-          <div className="mt-1 font-mono font-semibold text-[var(--text-primary)]">
-            {log.model}
-          </div>
-          <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-            {providerDisplayName(log.provider_id)}
-            {meta.wireModel && meta.wireModel !== log.model && (
-              <span className="ml-1 font-mono text-[var(--text-secondary)]">
-                &rarr; {meta.wireModel}
-              </span>
-            )}
-          </div>
-        </div>
-        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-          <div className="text-[11px] text-[var(--text-muted)]">
-            {meta.accountEmail ? "Account & Outbound Route" : "Outbound & Exit IP"}
-          </div>
-          {meta.accountEmail && (
-            <div className="mt-1 truncate font-medium text-[var(--accent)]" title={meta.accountEmail}>
-              {meta.accountEmail}
-            </div>
-          )}
-          <div
-            className={`${meta.accountEmail ? "mt-0.5" : "mt-1"} font-mono font-medium text-[var(--text-primary)]`}
-          >
-            {log.proxy_name}
-          </div>
-          <div className="mt-0.5 font-mono text-[11px] text-[var(--token-cache)]">
-            {log.egress_ip || "No IP recorded"}
-          </div>
-        </div>
-        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-          <div className="text-[11px] text-[var(--text-muted)]">Generation Speed</div>
-          <div className="mt-1 font-mono text-base font-semibold text-[var(--speed)]">
+      {/* Timing Breakdown (TTFT vs Stream Duration + Speed) */}
+      <div className="rounded-xl bg-[var(--bg-elevated)]/65 p-3.5 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-medium text-[var(--text-secondary)]">Timing breakdown</span>
+          <span className="font-mono font-semibold text-[var(--speed)] tabular-nums">
             {formatTps(log.tokens_per_sec)}
-          </div>
+          </span>
         </div>
-        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-          <div className="text-[11px] text-[var(--text-muted)]">TTFT / Total Duration</div>
-          <div className="mt-1 font-mono font-medium text-[var(--text-primary)]">
-            {formatMs(log.ttft_ms)} / {formatMs(log.latency_ms)}
+
+        <div
+          className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]"
+          aria-hidden="true"
+        >
+          {totalLatency > 0 && (
+            <>
+              {ttftPct > 0 && (
+                <div
+                  className="h-full bg-[var(--accent)]"
+                  style={{ width: `${ttftPct}%` }}
+                />
+              )}
+              {streamPct > 0 && (
+                <div
+                  className="h-full bg-[var(--speed)]"
+                  style={{ width: `${streamPct}%` }}
+                />
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="grid grid-cols-3 gap-2 font-mono tabular-nums">
+          <div>
+            <div className="text-[11px] text-[var(--text-muted)]">TTFT</div>
+            <div className="font-semibold text-[var(--accent)]">
+              {log.ttft_ms ? formatMs(log.ttft_ms) : "—"}
+            </div>
+          </div>
+          <div>
+            <div className="text-[11px] text-[var(--text-muted)]">Generation</div>
+            <div className="font-semibold text-[var(--speed)]">
+              {totalLatency > 0 && log.ttft_ms ? formatMs(streamMs) : "—"}
+            </div>
+          </div>
+          <div className="text-right">
+            <div className="text-[11px] text-[var(--text-muted)]">Total latency</div>
+            <div className="font-semibold text-[var(--text-primary)]">
+              {formatMs(log.latency_ms)}
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Token Breakdown: Uncached Input vs Cached Read vs Output vs Net/Processed Totals */}
-      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-          <span>Token Breakdown</span>
-          <span className="font-mono text-[10px]">
-            Gross context {formatCompactNumber(grossContextTokens)} &middot; All tokens{" "}
-            {formatCompactNumber(grossContextTokens + log.completion_tokens)}
+      {/* Token Composition */}
+      <div className="rounded-xl bg-[var(--bg-elevated)]/65 p-3.5 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-medium text-[var(--text-secondary)]">Token composition</span>
+          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+            {grossContextTokens > 0 ? `${cacheHitPct}% cache hit` : "No context"}{" "}
+            &middot; {formatCompactNumber(grossContextTokens)} gross ctx
           </span>
         </div>
-        <div className="mt-2 grid grid-cols-4 gap-2 font-mono tabular-nums">
+
+        <div
+          className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]"
+          aria-hidden="true"
+        >
+          {allTokens > 0 && (
+            <>
+              {uncachedPct > 0 && (
+                <div
+                  className="h-full bg-[var(--token-in)]"
+                  style={{ width: `${uncachedPct}%` }}
+                />
+              )}
+              {cachedPct > 0 && (
+                <div
+                  className="h-full bg-[var(--token-cache)]"
+                  style={{ width: `${cachedPct}%` }}
+                />
+              )}
+              {outputPct > 0 && (
+                <div
+                  className="h-full bg-[var(--token-out)]"
+                  style={{ width: `${outputPct}%` }}
+                />
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="grid grid-cols-4 gap-2 font-mono tabular-nums">
           <div>
-            <div className="text-[11px] text-[var(--text-muted)]">Uncached In</div>
-            <div className="font-semibold text-[var(--token-in)]">{log.prompt_tokens}</div>
+            <div className="text-[11px] text-[var(--text-muted)]">Uncached in</div>
+            <div className="font-semibold text-[var(--token-in)]">
+              {formatNumber(log.prompt_tokens)}
+            </div>
           </div>
           <div>
-            <div className="text-[11px] text-[var(--text-muted)]">Cached Read</div>
-            <div className="font-semibold text-[var(--token-cache)]">{log.cached_tokens}</div>
+            <div className="text-[11px] text-[var(--text-muted)]">Cached read</div>
+            <div className="font-semibold text-[var(--token-cache)]">
+              {formatNumber(log.cached_tokens)}
+            </div>
           </div>
           <div>
             <div className="text-[11px] text-[var(--text-muted)]">Output</div>
-            <div className="font-semibold text-[var(--token-out)]">{log.completion_tokens}</div>
-          </div>
-          <div>
-            <div className="text-[11px] text-[var(--text-muted)]" title="Uncached In + Output">
-              Net (In+Out)
+            <div className="font-semibold text-[var(--token-out)]">
+              {formatNumber(log.completion_tokens)}
             </div>
-            <div className="font-semibold text-[var(--text-primary)]">{log.total_tokens}</div>
+          </div>
+          <div className="text-right">
+            <div className="text-[11px] text-[var(--text-muted)]" title="Uncached In + Output">
+              Net In+Out
+            </div>
+            <div className="font-semibold text-[var(--text-primary)]">
+              {formatNumber(log.total_tokens)}
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Upstream Route, Session & Request Identity */}
-      <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
+      {/* Model, Route & Identity Key-Value List */}
+      <div className="rounded-xl bg-[var(--bg-elevated)]/65 p-3.5 space-y-2.5">
+        <div className="flex items-start justify-between gap-3">
+          <span className="shrink-0 text-[var(--text-muted)]">Model</span>
+          <div className="min-w-0 text-right font-mono">
+            <div className="truncate font-semibold text-[var(--text-primary)]" title={log.model}>
+              {log.model}
+            </div>
+            {meta.wireModel && meta.wireModel !== log.model && (
+              <div className="truncate text-[11px] text-[var(--text-muted)]">
+                wire: {meta.wireModel}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-3">
+          <span className="shrink-0 text-[var(--text-muted)]">Provider &amp; route</span>
+          <div className="min-w-0 truncate text-right">
+            <span className="font-medium text-[var(--text-primary)]">
+              {providerDisplayName(log.provider_id)}
+            </span>
+            <span className="mx-1.5 text-[var(--text-muted)]">&middot;</span>
+            <span className="font-mono text-[var(--text-secondary)]">{log.proxy_name}</span>
+            {log.egress_ip && (
+              <>
+                <span className="mx-1.5 text-[var(--text-muted)]">&middot;</span>
+                <span className="font-mono text-[var(--token-cache)]">{log.egress_ip}</span>
+              </>
+            )}
+          </div>
+        </div>
+
+        {meta.accountEmail && (
+          <div className="flex items-center justify-between gap-3">
+            <span className="shrink-0 text-[var(--text-muted)]">Account</span>
+            <span className="min-w-0 truncate font-medium text-[var(--accent)]" title={meta.accountEmail}>
+              {meta.accountEmail}
+            </span>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between gap-3">
+          <span className="inline-flex shrink-0 items-center gap-1 text-[var(--text-muted)]">
             <Hash className="h-3 w-3" />
             Request ID
           </span>
           <button
             type="button"
             onClick={() => copyWithFeedback("req-id", log.request_id, "Copied request ID")}
-            className="inline-flex items-center gap-1 font-mono text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            className="inline-flex min-w-0 items-center gap-1 font-mono text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
-            <span className="max-w-[260px] truncate">{log.request_id}</span>
+            <span className="max-w-[230px] truncate">{log.request_id}</span>
             {copiedKey === "req-id" ? (
-              <Check className="h-3 w-3 text-[var(--success)]" />
+              <Check className="h-3 w-3 shrink-0 text-[var(--success)]" />
             ) : (
-              <Copy className="h-3 w-3" />
+              <Copy className="h-3 w-3 shrink-0" />
             )}
           </button>
         </div>
 
         {log.session_id && (
-          <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
-            <span className="text-[11px] text-[var(--text-muted)]">
+          <div className="flex items-center justify-between gap-3">
+            <span className="shrink-0 text-[var(--text-muted)]">
               {sessionLabelForProvider(log.provider_id)}
             </span>
             <button
@@ -301,24 +397,24 @@ export function LogDiagnosticContent({
               onClick={() =>
                 copyWithFeedback("ses-id", log.session_id || "", "Copied session ID")
               }
-              className="inline-flex items-center gap-1 font-mono text-[11px] text-[var(--token-cache)] hover:underline"
+              className="inline-flex min-w-0 items-center gap-1 font-mono text-[11px] text-[var(--token-cache)] hover:underline"
             >
-              <span>{log.session_id}</span>
+              <span className="max-w-[230px] truncate">{log.session_id}</span>
               {copiedKey === "ses-id" ? (
-                <Check className="h-3 w-3 text-[var(--success)]" />
+                <Check className="h-3 w-3 shrink-0 text-[var(--success)]" />
               ) : (
-                <Copy className="h-3 w-3" />
+                <Copy className="h-3 w-3 shrink-0" />
               )}
             </button>
           </div>
         )}
 
         {log.upstream_url && (
-          <div className="border-t border-[var(--border-subtle)] pt-2">
+          <div className="space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
+              <span className="inline-flex items-center gap-1 text-[var(--text-muted)]">
                 <Globe className="h-3 w-3" />
-                Upstream Endpoint
+                Upstream endpoint
               </span>
               <button
                 type="button"
@@ -335,38 +431,39 @@ export function LogDiagnosticContent({
                 Copy URL
               </button>
             </div>
-            <div className="mt-1 break-all font-mono text-[11px] text-[var(--text-secondary)]">
+            <div className="break-all rounded-lg bg-[var(--bg-surface)]/80 px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
               {log.upstream_url}
             </div>
           </div>
         )}
 
-        <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
-          <span className="text-[11px] text-[var(--text-muted)]">Timestamp</span>
-          <span className="font-mono text-[11px] text-[var(--text-secondary)]">
-            {new Date(log.created_at).toISOString()}
+        <div className="flex items-center justify-between gap-3">
+          <span className="shrink-0 text-[var(--text-muted)]">Timestamp</span>
+          <span className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+            {new Date(log.created_at).toLocaleString()} &middot;{" "}
+            {new Date(log.created_at).toISOString().slice(11, 23)}Z
           </span>
         </div>
       </div>
 
       {/* Attempt Chain / Failover Timeline */}
       {legs.length > 0 && (
-        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+        <div className="rounded-xl bg-[var(--bg-elevated)]/65 p-3.5">
           <div className="mb-2 flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
               <Repeat className="h-3.5 w-3.5 text-[var(--accent)]" />
-              Upstream Attempt &amp; Cooldown Chain ({legs.length}{" "}
+              Attempt &amp; failover chain ({legs.length}{" "}
               {legs.length === 1 ? "leg" : "legs"})
             </span>
           </div>
-          <div className="space-y-2">
+          <div className="space-y-1.5">
             {legs.map((leg, idx) => {
               const legStyle = statusColorStyle(leg.status);
               const isBannedLeg = leg.cooldown_applied?.toLowerCase().includes("auto-disabled");
               return (
                 <div
                   key={`${leg.attempt}-${leg.proxy}-${idx}`}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-[11px]"
+                  className="rounded-lg bg-[var(--bg-surface)] px-3 py-2 font-mono text-[11px]"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -383,13 +480,12 @@ export function LogDiagnosticContent({
                         <span className="text-[var(--token-cache)]">({leg.egress_ip})</span>
                       )}
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 tabular-nums">
                       <span
-                        className="rounded border px-1.5 py-0.2 text-[10px] font-semibold"
+                        className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
                         style={{
                           backgroundColor: legStyle.bg,
                           color: legStyle.fg,
-                          borderColor: legStyle.border,
                         }}
                       >
                         {leg.status}
@@ -411,7 +507,7 @@ export function LogDiagnosticContent({
                   </div>
                   {leg.cooldown_applied && (
                     <div
-                      className={`mt-1.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      className={`mt-1.5 inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-medium ${
                         isBannedLeg
                           ? "bg-[var(--danger-soft)] text-[var(--danger)]"
                           : "bg-[var(--warning-soft)] text-[var(--warning)]"
@@ -435,7 +531,7 @@ export function LogDiagnosticContent({
 
       {/* Error Detail Payload + Copy Error */}
       {log.error_detail && (
-        <div className="rounded-lg border border-[color-mix(in_srgb,var(--danger)_30%,transparent)] bg-[var(--danger-soft)] p-3">
+        <div className="rounded-xl bg-[var(--danger-soft)] p-3.5">
           <div className="mb-2 flex items-center justify-between gap-2">
             <div>
               <div className="font-semibold text-[var(--danger)]">
@@ -459,10 +555,10 @@ export function LogDiagnosticContent({
               ) : (
                 <Copy className="h-3.5 w-3.5" />
               )}
-              Copy Error
+              Copy error
             </Button>
           </div>
-          <pre className="smooth-scroll max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[var(--bg-surface)]/80 p-2.5 font-mono text-[11px] text-[var(--text-primary)]">
+          <pre className="smooth-scroll max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[var(--bg-surface)]/85 p-2.5 font-mono text-[11px] text-[var(--text-primary)]">
             {log.error_detail}
           </pre>
         </div>

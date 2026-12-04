@@ -30,6 +30,7 @@ import {
   RotateCw,
   Save,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Table,
   Trash2,
@@ -38,6 +39,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { ProviderIcon } from "../components/ProviderIcon";
+import { ModelOverrideModal } from "../components/ModelOverrideModal";
 import { ProbeSettingsBar } from "../components/ProbeSettingsBar";
 import {
   ModelCapabilityBadges,
@@ -65,12 +67,14 @@ import {
   Modal,
   SegmentedControl,
   StatusPill,
+  ToggleSwitch,
 } from "../components/UiPrimitives";
 import type {
   AntigravityAccountView,
   CodexAccountView,
   CreateCustomProviderPayload,
   IpQuotaWithProxies,
+  ModelOverride,
   OAuthSessionPollStatus,
   OpenAiModelEntry,
   ProviderCatalogItem,
@@ -200,6 +204,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   onDeleteCustomProvider,
   onRefreshCustomFavicon,
   onFetchCustomModels,
+  onModelsChanged,
   onStartCodexOAuth,
   onPollCodexOAuth,
   onCompleteCodexOAuth,
@@ -273,6 +278,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   onDeleteCustomProvider?: (id: string, name: string) => Promise<void>;
   onRefreshCustomFavicon?: (id: string) => Promise<void>;
   onFetchCustomModels?: (id: string) => Promise<void>;
+  onModelsChanged?: () => Promise<void>;
 }) {
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(
     initialProviderId ?? null,
@@ -294,6 +300,18 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   const [syncingQuotas, setSyncingQuotas] = useState(false);
   const [testResults, setTestResults] = useState<Record<string, ProviderTestResult>>({});
   const [expandedAccountIds, setExpandedAccountIds] = useState<Set<string>>(new Set());
+  const [togglingProviderId, setTogglingProviderId] = useState<string | null>(null);
+  const [providerOverrides, setProviderOverrides] = useState<ModelOverride[]>([]);
+  const [editingModelSpec, setEditingModelSpec] = useState<string | null>(null);
+
+  async function handleToggleProviderEnabled(prov: ProviderCatalogItem, next: boolean) {
+    setTogglingProviderId(prov.id);
+    try {
+      await onUpdateProviderConfig(prov.id, { enabled: next });
+    } finally {
+      setTogglingProviderId(null);
+    }
+  }
 
   function toggleAccountExpanded(id: string) {
     setExpandedAccountIds((prev) => {
@@ -833,6 +851,37 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
     return map;
   }, [models]);
 
+  useEffect(() => {
+    if (!activeProvider) {
+      setProviderOverrides([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getProviderModelOverrides(activeProvider.id)
+      .then((list) => {
+        if (!cancelled) setProviderOverrides(list);
+      })
+      .catch(() => {
+        if (!cancelled) setProviderOverrides([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProvider?.id]);
+
+  const overrideByModelMap = useMemo(() => {
+    const map = new Map<string, ModelOverride>();
+    for (const ov of providerOverrides) {
+      map.set(ov.model_id.toLowerCase(), ov);
+      const slash = ov.model_id.indexOf("/");
+      if (slash >= 0) {
+        map.set(ov.model_id.slice(slash + 1).toLowerCase(), ov);
+      }
+    }
+    return map;
+  }, [providerOverrides]);
+
   const providerModels = useMemo(() => {
     if (!activeProvider) return [];
     const prefixSlash = `${activeProvider.prefix}/`;
@@ -1132,7 +1181,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
             Base URL
           </label>
           <div className="flex flex-wrap items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-elevated)]">
               {discoveringFavicon ? (
                 <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
               ) : (
@@ -1216,11 +1265,11 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
           />
         </div>
 
-        <details className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/45 px-3.5 py-2.5">
+        <details className="rounded-xl bg-[var(--bg-elevated)]/55 px-3.5 py-2.5">
           <summary className="cursor-pointer text-xs font-medium text-[var(--text-secondary)] select-none">
             Optional custom headers &amp; badge color
           </summary>
-          <div className="mt-3 space-y-3 border-t border-[var(--border-subtle)] pt-3">
+          <div className="mt-3 space-y-3 pt-1">
             <div>
               <label className="mb-1 block text-xs text-[var(--text-muted)]">
                 Custom Headers (<code className="font-mono">Header-Name: value</code> per line)
@@ -1415,7 +1464,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
 
         {codexConnectTab === "browser" && (
           <div className="space-y-4">
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)] space-y-2">
+            <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)] space-y-2">
               <p>
                 Sign in with your ChatGPT / OpenAI account. Tesie opens OpenAI's authorization
                 screen with PKCE flow and catches the callback on localhost:1455.
@@ -1433,7 +1482,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
             </div>
 
             {codexOauthSession && (
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 text-xs space-y-2">
+              <div className="rounded-xl bg-[var(--bg-elevated)]/65 p-3.5 text-xs space-y-2">
                 <div className="flex items-center gap-2 text-[var(--accent)] font-medium">
                   <Loader2 className="h-4 w-4 animate-spin" />
                   <span>Waiting for OpenAI authentication…</span>
@@ -1456,7 +1505,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
 
         {codexConnectTab === "callback" && (
           <form onSubmit={handleCompleteCodexManualCallback} className="space-y-4">
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)]">
+            <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)]">
               If the local port (1455) was unreachable or you are on a remote server, paste the full callback URL from your browser address bar after signing in:
             </div>
             <div>
@@ -1502,7 +1551,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
 
         {codexConnectTab === "token" && (
           <form onSubmit={handleImportCodexTokenSubmit} className="space-y-4">
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)]">
+            <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)]">
               Import an existing OpenAI Codex / ChatGPT refresh token directly. Tesie will exchange it for access tokens and configure auto-refresh.
             </div>
             <div>
@@ -1578,7 +1627,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
     return (
       <>
         <div className="space-y-4 animate-tab-switch">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
+          <div className="tr-surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3.5">
             <div className="min-w-0">
               <div className="text-sm font-semibold text-[var(--text-primary)]">
                 Configured Providers ({providers.length})
@@ -1608,43 +1657,65 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                 prov.config.routing_strategy ?? prov.routing_strategy ?? prov.selection_strategy,
               );
               return (
-                <button
+                <div
                   key={prov.id}
-                  type="button"
-                  onClick={() => chooseProvider(prov.id)}
-                  className="group flex flex-col justify-between gap-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 text-left transition-[border-color,background-color] duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]/35"
+                  className={`tr-surface-card group flex flex-col justify-between gap-4 rounded-2xl p-5 text-left transition-[background-color,opacity] duration-150 hover:bg-[var(--bg-elevated)]/70 ${
+                    !prov.config.enabled ? "opacity-75" : ""
+                  }`}
                 >
-                  <div className="flex min-w-0 items-center gap-3.5">
-                    <ProviderIcon
-                      src={prov.favicon_url || prov.logo}
-                      name={prov.name}
-                      color={prov.color}
-                      size={44}
+                  <div className="flex items-start justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => chooseProvider(prov.id)}
+                      className="flex min-w-0 flex-1 items-center gap-3.5 text-left focus:outline-none"
+                    >
+                      <ProviderIcon
+                        src={prov.favicon_url || prov.logo}
+                        name={prov.name}
+                        color={prov.color}
+                        size={44}
+                      />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate text-base font-semibold text-[var(--text-primary)] transition-colors group-hover:text-[var(--accent)]">
+                            {prov.name}
+                          </span>
+                          <span className="font-mono text-xs text-[var(--text-muted)]">
+                            {prov.prefix}/*
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
+                          {isAg
+                            ? `Cloud Code OAuth · ${stratLabel}`
+                            : isCodex
+                              ? `ChatGPT OAuth · ${stratLabel}`
+                              : isOa
+                                ? `API Key Pool · ${stratLabel}`
+                                : isCustomProv
+                                  ? `${(prov.protocol || "openai").toUpperCase()} (${prov.api_type || "chat"}) · ${stratLabel}`
+                                  : `Anonymous Free Pool · ${stratLabel}`}
+                        </div>
+                      </div>
+                    </button>
+
+                    <ToggleSwitch
+                      checked={Boolean(prov.config.enabled)}
+                      disabled={togglingProviderId === prov.id}
+                      onChange={(next) => void handleToggleProviderEnabled(prov, next)}
+                      ariaLabel={`${prov.config.enabled ? "Disable" : "Enable"} ${prov.name}`}
+                      title={
+                        prov.config.enabled
+                          ? `Disable ${prov.name} (hides from Live Routing Topology)`
+                          : `Enable ${prov.name}`
+                      }
                     />
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-base font-semibold text-[var(--text-primary)] transition-colors group-hover:text-[var(--accent)]">
-                          {prov.name}
-                        </span>
-                        <span className="font-mono text-xs text-[var(--text-muted)]">
-                          {prov.prefix}/*
-                        </span>
-                      </div>
-                      <div className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
-                        {isAg
-                          ? `Cloud Code OAuth · ${stratLabel}`
-                          : isCodex
-                            ? `ChatGPT OAuth · ${stratLabel}`
-                            : isOa
-                              ? `API Key Pool · ${stratLabel}`
-                              : isCustomProv
-                                ? `${(prov.protocol || "openai").toUpperCase()} (${prov.api_type || "chat"}) · ${stratLabel}`
-                                : `Anonymous Free Pool · ${stratLabel}`}
-                      </div>
-                    </div>
                   </div>
 
-                  <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3.5 text-[13px] tabular-nums">
+                  <button
+                    type="button"
+                    onClick={() => chooseProvider(prov.id)}
+                    className="flex w-full items-center justify-between pt-2 text-left text-[13px] tabular-nums focus:outline-none"
+                  >
                     <div>
                       {!prov.config.enabled ? (
                         <StatusPill tone="neutral">Disabled</StatusPill>
@@ -1699,8 +1770,8 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                       <span>{prov.models.length} models</span>
                       <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
                     </span>
-                  </div>
-                </button>
+                  </button>
+                </div>
               );
             })}
           </div>
@@ -1886,13 +1957,13 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   return (
     <div className="space-y-5 animate-tab-switch">
       {/* Unified Subpage Header Card (Breadcrumb + Identity + Actions + Probe Controls) */}
-      <section className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      <section className="tr-surface-card overflow-hidden rounded-2xl">
         <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
           <div className="flex min-w-0 items-center gap-3.5">
             <button
               type="button"
               onClick={() => chooseProvider(null)}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              className="rounded-lg bg-[var(--bg-elevated)] p-2 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               title="Back to Providers"
               aria-label="Back to Providers"
             >
@@ -1977,7 +2048,16 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="rounded-lg bg-[var(--bg-elevated)]/70 px-2.5 py-1.5">
+              <ToggleSwitch
+                checked={Boolean(activeProvider.config.enabled)}
+                disabled={togglingProviderId === activeProvider.id}
+                onChange={(next) => void handleToggleProviderEnabled(activeProvider, next)}
+                ariaLabel={`${activeProvider.config.enabled ? "Disable" : "Enable"} ${activeProvider.name}`}
+                label={activeProvider.config.enabled ? "Enabled" : "Disabled"}
+              />
+            </div>
             {isAntigravity && (
               <Button variant="primary" size="sm" onClick={openConnectModal}>
                 <Plus className="h-3.5 w-3.5" />
@@ -2108,7 +2188,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
 
         {currentTestResult && (
           <div
-            className={`border-t border-[var(--border-subtle)] px-5 py-2 text-xs ${
+            className={`mx-5 mb-2.5 rounded-xl px-4 py-2 text-xs ${
               currentTestResult.ok
                 ? "bg-[var(--success-soft)]/50 text-[var(--success)]"
                 : "bg-[var(--danger-soft)]/50 text-[var(--danger)]"
@@ -2119,7 +2199,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
         )}
 
         {/* Quiet Inline Strategy Summary + Probe Controls */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-5 py-2.5">
+        <div className="mx-5 mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-elevated)]/55 px-4 py-2.5">
           <div className="text-xs text-[var(--text-muted)] tabular-nums">
             {isCodex ? (
               <span>
@@ -2230,7 +2310,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
       {/* Antigravity Connected Accounts & Smart Proxy Distribution */}
       {isAntigravity && (
         <section className="space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
+          <div className="tr-surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3.5">
             <div className="min-w-0">
               <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
                 Antigravity Accounts ({accounts.length})
@@ -2261,7 +2341,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
           </div>
 
           {accounts.length === 0 ? (
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+            <div className="tr-surface-card rounded-2xl p-6">
               <EmptyState
                 icon={<UserCheck className="h-6 w-6" />}
                 title="No Antigravity accounts connected yet"
@@ -2319,12 +2399,12 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                   : sortedModels.filter((m, i) => i < 4 || (cooldownMap.get(m.model)?.cooldown_until ?? 0) > nowMs);
                 const hasHiddenModels = !isExpanded && sortedModels.length > visibleModels.length;
 
-                const cardSurface = "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]";
+                const cardSurface = "tr-surface-card";
 
                 return (
                   <article
                     key={acct.id}
-                    className={`group relative overflow-hidden flex flex-col justify-between gap-3.5 rounded-2xl border p-4 sm:p-5 transition-colors duration-150 ${cardSurface} ${
+                    className={`group relative overflow-hidden flex flex-col justify-between gap-3.5 rounded-2xl p-4 sm:p-5 transition-colors duration-150 ${cardSurface} ${
                       !acct.enabled ? "opacity-75" : ""
                     }`}
                   >
@@ -2602,7 +2682,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
       {/* OpenAI Codex Connected ChatGPT Accounts & Failover Pool */}
       {isCodex && (
         <section className="space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
+          <div className="tr-surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3.5">
             <div className="min-w-0">
               <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
                 Connected OpenAI Codex Accounts ({codexAccounts.length})
@@ -2644,7 +2724,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
           </div>
 
           {codexAccounts.length === 0 ? (
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+            <div className="tr-surface-card rounded-2xl p-6">
               <EmptyState
                 icon={<Bot className="h-6 w-6" />}
                 title="No OpenAI Codex accounts connected yet"
@@ -2669,7 +2749,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                 return (
                   <div
                     key={acct.id}
-                    className="relative flex flex-col justify-between gap-4 overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 transition-[border-color,background-color] hover:border-[var(--border-strong)]"
+                    className="tr-surface-card relative flex flex-col justify-between gap-4 overflow-hidden rounded-2xl p-5 transition-colors"
                   >
                     {cooling ? (
                       <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-amber-400 shadow-sm">
@@ -2731,7 +2811,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                       onRedeemCredit={onRedeemCodexCredit}
                     />
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                       <span className="text-[11px] text-[var(--text-muted)]">
                         Added {formatTimeAgo(acct.created_at, nowMs)}
                       </span>
@@ -2783,7 +2863,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
       )}
       {isOpenAi && (
         <section className="space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
+          <div className="tr-surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3.5">
             <div className="min-w-0">
               <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
                 OpenAI API Keys ({activeProvider.connections?.length ?? 0})
@@ -2808,7 +2888,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
           </div>
 
           {(activeProvider.connections?.length ?? 0) === 0 ? (
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+            <div className="tr-surface-card rounded-2xl p-6">
               <EmptyState
                 icon={<KeyRound className="h-6 w-6" />}
                 title="No OpenAI API keys added yet"
@@ -2839,7 +2919,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                 return (
                   <div
                     key={conn.id}
-                    className="relative flex flex-col justify-between gap-4 overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 transition-[border-color,background-color] hover:border-[var(--border-strong)]"
+                    className="tr-surface-card relative flex flex-col justify-between gap-4 overflow-hidden rounded-2xl p-5 transition-colors"
                   >
                     {cooling ? (
                       <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-amber-400 shadow-sm">
@@ -2885,7 +2965,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3 text-xs">
+                    <div className="flex items-center justify-between pt-1 text-xs">
                       <div className="text-[var(--text-muted)]">
                         Added {formatTimeAgo(conn.created_at, nowMs)}
                       </div>
@@ -2998,7 +3078,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
           </div>
         ) : (
         <form onSubmit={handleSaveConfig} className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/45 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-elevated)]/55 p-3.5">
             <div className="min-w-0">
               <div className="text-xs font-semibold text-[var(--text-primary)]">
                 {isAntigravity
@@ -3046,7 +3126,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
           />
 
           {!isAntigravity && !isCustom && !isOpenAi && !isCodex && (
-            <details className="group rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3.5 py-2.5">
+            <details className="group rounded-xl bg-[var(--bg-elevated)]/45 px-3.5 py-2.5">
               <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-[var(--text-secondary)] select-none hover:text-[var(--text-primary)]">
                 <span className="inline-flex items-center gap-1.5">
                   <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
@@ -3058,7 +3138,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                 </span>
               </summary>
 
-              <div className="mt-3 grid grid-cols-1 gap-3 border-t border-[var(--border-subtle)] pt-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="mt-3 grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2 lg:grid-cols-4">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                     Per-IP window (min)
@@ -3141,7 +3221,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
             </div>
 
             <div
-              className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5"
+              className="inline-flex rounded-full bg-[var(--bg-elevated)] p-0.5"
               role="group"
               aria-label="Models layout view"
             >
@@ -3149,10 +3229,10 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                 type="button"
                 onClick={() => handleChangeModelsView("table")}
                 title="Table view (Compact single-line rows)"
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
                   modelsViewMode === "table"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 <Table className="h-4 w-4" />
@@ -3162,10 +3242,10 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                 type="button"
                 onClick={() => handleChangeModelsView("card")}
                 title="Card view (Grid cards)"
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
                   modelsViewMode === "card"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 <LayoutGrid className="h-4 w-4" />
@@ -3180,19 +3260,19 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
             No models match &ldquo;{search}&rdquo;
           </div>
         ) : modelsViewMode === "table" ? (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto px-4 pb-4">
             <table className="w-full text-left text-xs border-collapse">
               <thead>
-                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">
-                  <th className="py-2 px-3.5">Model</th>
+                <tr className="rounded-lg bg-[var(--bg-elevated)]/90 text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">
+                  <th className="py-2 px-3 first:rounded-l-lg">Model</th>
                   <th className="py-2 px-3">Capabilities</th>
                   <th className="py-2 px-3">Context & Limits</th>
                   {isAntigravity && <th className="py-2 px-3">Quota</th>}
-                  <th className="py-2 px-3.5 text-right">Actions</th>
+                  <th className="py-2 px-3 text-right last:rounded-r-lg">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border-subtle)]/40 font-mono">
-                {filteredModels.map((fullSpec) => {
+              <tbody className="font-mono">
+                {filteredModels.map((fullSpec, idx) => {
                   const slashIdx = fullSpec.indexOf("/");
                   const prefix = slashIdx >= 0 ? fullSpec.slice(0, slashIdx + 1) : "";
                   const modelSlug = slashIdx >= 0 ? fullSpec.slice(slashIdx + 1) : fullSpec;
@@ -3209,17 +3289,22 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                   return (
                     <tr
                       key={fullSpec}
-                      className={`cv-row group hover:bg-[var(--bg-elevated)]/40 transition-colors ${
-                        isLockedForUser ? "opacity-45 grayscale" : ""
-                      }`}
+                      className={`cv-row group hover:bg-[var(--bg-hover)]/70 transition-colors ${
+                        idx % 2 === 1 ? "bg-[var(--bg-elevated)]/45" : ""
+                      } ${isLockedForUser ? "opacity-45 grayscale" : ""}`}
                     >
                       {/* Model Spec */}
-                      <td className="py-1.5 px-3.5 whitespace-nowrap">
+                      <td className="py-2 px-3 whitespace-nowrap first:rounded-l-lg">
                         <div className="flex items-center gap-1.5 min-w-0">
                           {prefix && (
                             <span className="text-[11px] text-[var(--text-muted)] shrink-0">{prefix}</span>
                           )}
                           <span className="font-semibold text-[var(--text-primary)] truncate">{modelSlug}</span>
+                          {(modelEntry?.is_overridden || overrideByModelMap.has(fullSpec.toLowerCase()) || overrideByModelMap.has(modelSlug.toLowerCase())) && (
+                            <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-sans text-[10px] font-medium text-[var(--accent)]">
+                              Custom
+                            </span>
+                          )}
                         </div>
                       </td>
 
@@ -3252,8 +3337,17 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                       )}
 
                       {/* Actions */}
-                      <td className="py-1.5 px-3.5 whitespace-nowrap text-right font-sans">
+                      <td className="py-2 px-3 whitespace-nowrap text-right font-sans last:rounded-r-lg">
                         <div className="inline-flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setEditingModelSpec(fullSpec)}
+                            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent)] transition-colors"
+                            title={`Edit ${fullSpec} attributes (context window, capabilities)`}
+                            aria-label={`Edit ${fullSpec} attributes`}
+                          >
+                            <SlidersHorizontal className="h-3.5 w-3.5" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => copyText(fullSpec, fullSpec)}
@@ -3271,7 +3365,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                             type="button"
                             disabled={isLockedForUser}
                             onClick={() => onTestModel(fullSpec)}
-                            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent)] border border-[var(--border-subtle)]/40 hover:border-[var(--border-strong)] transition-colors disabled:opacity-40"
+                            className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-elevated)]/70 px-2 py-0.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] transition-colors disabled:opacity-40"
                             title={`Test ${fullSpec} in Playground`}
                           >
                             <Play className="h-3 w-3" />
@@ -3335,6 +3429,15 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                         <ModelCapabilityIcons caps={caps} />
                         <button
                           type="button"
+                          onClick={() => setEditingModelSpec(fullSpec)}
+                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent)] transition-colors opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                          title={`Edit ${fullSpec} attributes`}
+                          aria-label={`Edit ${fullSpec} attributes`}
+                        >
+                          <SlidersHorizontal className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => copyText(fullSpec, fullSpec)}
                           className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
                           title="Copy model ID"
@@ -3353,6 +3456,11 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                     <div className="flex items-center justify-between gap-1 pt-0.5 min-w-0">
                       <div className="flex items-center gap-1 min-w-0 flex-nowrap overflow-hidden">
                         <ModelLimitBadge limits={limits} compact />
+                        {(modelEntry?.is_overridden || overrideByModelMap.has(fullSpec.toLowerCase()) || overrideByModelMap.has(modelSlug.toLowerCase())) && (
+                          <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1 py-0.5 font-sans text-[9.5px] font-medium text-[var(--accent)]">
+                            Custom
+                          </span>
+                        )}
                         {(isLockedForUser || agState) && (
                           <span className="text-[10px] shrink-0 font-mono">
                             {isLockedForUser ? (
@@ -3433,7 +3541,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
 
           {connectTab === "browser" && (
             <div className="space-y-4">
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)] space-y-2">
+              <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)] space-y-2">
                 <p>
                   Sign in with Google OAuth to authorize Cloud Code / Antigravity. Tesie opens a
                   temporary local callback listener and automatically assigns a dedicated proxy
@@ -3466,7 +3574,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               </div>
 
               {oauthSession && (
-                <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+                <div className="space-y-3 rounded-xl bg-[var(--bg-elevated)]/65 p-3.5">
                   <div className="flex items-center gap-2 text-xs text-[var(--accent)]">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     <span className="font-medium">
@@ -3620,6 +3728,36 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
       {customProviderModal}
       {openAiKeyModal}
       {codexConnectModal}
+      {(() => {
+        const spec = editingModelSpec;
+        const slug = spec && spec.includes("/") ? spec.slice(spec.indexOf("/") + 1) : spec;
+        const entry = spec
+          ? modelsEntryMap.get(spec.toLowerCase()) ||
+            (slug ? modelsEntryMap.get(slug.toLowerCase()) : undefined)
+          : undefined;
+        const existingOv = spec
+          ? overrideByModelMap.get(spec.toLowerCase()) ||
+            (slug ? overrideByModelMap.get(slug.toLowerCase()) : undefined)
+          : undefined;
+        return (
+          <ModelOverrideModal
+            open={Boolean(spec)}
+            providerId={activeProvider.id}
+            providerName={activeProvider.name}
+            modelSpec={spec}
+            modelEntry={entry}
+            existingOverride={existingOv}
+            onClose={() => setEditingModelSpec(null)}
+            onSaved={async () => {
+              const list = await api.getProviderModelOverrides(activeProvider.id);
+              setProviderOverrides(list);
+              if (onModelsChanged) {
+                await onModelsChanged();
+              }
+            }}
+          />
+        );
+      })()}
     </div>
   );
 });

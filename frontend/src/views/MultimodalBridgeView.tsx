@@ -245,7 +245,7 @@ export const MultimodalBridgeView = memo(function MultimodalBridgeView({
   return (
     <div className="space-y-6">
       {/* Header Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">
+      <div className="flex flex-wrap items-center justify-between gap-4 pb-2">
         <div className="flex items-center gap-3">
           <h1 className="text-xl font-bold tracking-tight text-[var(--text-primary)]">
             Multimodal Bridge
@@ -300,7 +300,7 @@ export const MultimodalBridgeView = memo(function MultimodalBridgeView({
       {/* Real Live Stats Dashboard (Noise-Free) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
         {/* Stat 1: Total Transcriptions */}
-        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 flex flex-col justify-between">
+        <div className="tr-surface-card flex flex-col justify-between rounded-2xl p-4">
           <div className="flex items-center justify-between text-xs text-[var(--text-muted)] font-medium">
             <span>Total Transcriptions</span>
             <Activity className="h-3.5 w-3.5 text-sky-400" />
@@ -314,7 +314,7 @@ export const MultimodalBridgeView = memo(function MultimodalBridgeView({
         </div>
 
         {/* Stat 2: Images Transcribed */}
-        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 flex flex-col justify-between">
+        <div className="tr-surface-card flex flex-col justify-between rounded-2xl p-4">
           <div className="flex items-center justify-between text-xs text-[var(--text-muted)] font-medium">
             <span>Images Transcribed</span>
             <Eye className="h-3.5 w-3.5 text-sky-400" />
@@ -328,7 +328,7 @@ export const MultimodalBridgeView = memo(function MultimodalBridgeView({
         </div>
 
         {/* Stat 3: Audio Transcribed */}
-        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 flex flex-col justify-between">
+        <div className="tr-surface-card flex flex-col justify-between rounded-2xl p-4">
           <div className="flex items-center justify-between text-xs text-[var(--text-muted)] font-medium">
             <span>Audio Transcribed</span>
             <Volume2 className="h-3.5 w-3.5 text-purple-400" />
@@ -342,7 +342,7 @@ export const MultimodalBridgeView = memo(function MultimodalBridgeView({
         </div>
 
         {/* Stat 4: Active Routing Pair */}
-        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 flex flex-col justify-between">
+        <div className="tr-surface-card flex flex-col justify-between rounded-2xl p-4">
           <div className="flex items-center justify-between text-xs text-[var(--text-muted)] font-medium">
             <span>Last Bridge Route</span>
             <span
@@ -588,7 +588,7 @@ export const MultimodalBridgeView = memo(function MultimodalBridgeView({
 
           {/* Simulation Output */}
           {simResult && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-[var(--border-subtle)]">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
               <div>
                 <span className="mb-1 block font-mono text-[11px] font-semibold text-sky-400">
                   Transcribed Description

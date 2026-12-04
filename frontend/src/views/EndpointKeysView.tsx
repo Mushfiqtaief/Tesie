@@ -198,11 +198,13 @@ const { text } = await generateText({
             </button>
           }
         >
-          <div className="divide-y divide-[var(--border-subtle)]">
-            {endpointRows.map((ep) => (
+          <div className="space-y-1 px-4 pb-4">
+            {endpointRows.map((ep, idx) => (
               <div
                 key={ep.id}
-                className="group flex items-center justify-between gap-3 px-5 py-3 transition-colors hover:bg-[var(--bg-hover)]/45"
+                className={`group flex items-center justify-between gap-3 rounded-xl px-3.5 py-3 transition-colors hover:bg-[var(--bg-hover)]/55 ${
+                  idx % 2 === 1 ? "bg-[var(--bg-elevated)]/45" : ""
+                }`}
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
@@ -252,7 +254,7 @@ const { text } = await generateText({
           }
         >
           {createdKey && (
-            <div className="border-b border-[var(--border-subtle)] bg-[var(--success-soft)]/50 p-4">
+            <div className="mx-4 mb-3 rounded-xl bg-[var(--success-soft)]/55 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[var(--text-primary)]">
                   Created key: {createdKey.name}
@@ -296,15 +298,20 @@ const { text } = await generateText({
               />
             </div>
           ) : (
-            <div className="divide-y divide-[var(--border-subtle)]">
-              {keys.map((k) => {
+            <div className="space-y-1.5 px-4 pb-4">
+              {keys.map((k, idx) => {
                 const hasCap =
                   (k.quota_requests_limit && k.quota_requests_limit > 0) ||
                   (k.quota_tokens_limit && k.quota_tokens_limit > 0);
                 const revealed = !!revealedIds[k.id];
 
                 return (
-                  <div key={k.id} className="px-5 py-3.5">
+                  <div
+                    key={k.id}
+                    className={`rounded-xl px-4 py-3.5 ${
+                      idx % 2 === 1 ? "bg-[var(--bg-elevated)]/45" : ""
+                    }`}
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">

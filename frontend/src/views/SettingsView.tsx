@@ -496,7 +496,7 @@ export const SettingsView = memo(function SettingsView({
         {[1, 2, 3].map((i) => (
           <div
             key={i}
-            className="h-44 animate-pulse rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+            className="tr-surface-card h-44 animate-pulse rounded-2xl"
           />
         ))}
       </div>
@@ -508,8 +508,8 @@ export const SettingsView = memo(function SettingsView({
       {/* ──────────────────────────────────────────────────────────── */}
       {/* Section 1: Upstream & Software Updates                       */}
       {/* ──────────────────────────────────────────────────────────── */}
-      <section className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-xs">
-        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/30 px-6 py-4">
+      <section className="tr-surface-card overflow-hidden rounded-2xl">
+        <div className="px-6 pt-5 pb-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
@@ -597,11 +597,11 @@ export const SettingsView = memo(function SettingsView({
           </div>
         )}
 
-        <div className="divide-y divide-[var(--border-subtle)]/60">
+        <div className="pb-2">
           {/* Row 1: Upstream GitHub Repo */}
           <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-4">
             <div className="flex items-center gap-3.5 min-w-0">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-elevated)] text-[var(--text-primary)]">
                 <Github className="h-5 w-5" />
               </div>
               <div className="min-w-0">
@@ -622,7 +622,7 @@ export const SettingsView = memo(function SettingsView({
               href={upstreamUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] transition-colors"
+              className="inline-flex items-center gap-2 rounded-xl bg-[var(--bg-elevated)] px-4 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
             >
               <Github className="h-4 w-4" />
               View Upstream Repo
@@ -674,8 +674,8 @@ export const SettingsView = memo(function SettingsView({
       {/* ──────────────────────────────────────────────────────────── */}
       {/* Section 2: Routing, Failover & Latency Policy                */}
       {/* ──────────────────────────────────────────────────────────── */}
-      <section className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-xs">
-        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/30 px-6 py-4">
+      <section className="tr-surface-card overflow-hidden rounded-2xl">
+        <div className="px-6 pt-5 pb-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
@@ -691,7 +691,7 @@ export const SettingsView = memo(function SettingsView({
           </div>
         </div>
 
-        <div className="divide-y divide-[var(--border-subtle)]/60">
+        <div className="pb-2">
           {/* Row 1: Failover Mode Toggle */}
           <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-4">
             <div className="max-w-md">
@@ -704,14 +704,14 @@ export const SettingsView = memo(function SettingsView({
                   : "Returns upstream quota and rate limit errors immediately on the first attempt without trying backup nodes."}
               </p>
             </div>
-            <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1">
+            <div className="inline-flex rounded-full bg-[var(--bg-elevated)] p-1">
               <button
                 type="button"
                 disabled={togglingFailover}
                 onClick={() => void handleToggleFailover(true)}
-                className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${
                   data?.settings.exhaustive_failover
-                    ? "bg-[var(--accent)] text-white shadow-xs"
+                    ? "bg-[var(--accent)] text-white shadow-2xs"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 }`}
               >
@@ -722,9 +722,9 @@ export const SettingsView = memo(function SettingsView({
                 type="button"
                 disabled={togglingFailover}
                 onClick={() => void handleToggleFailover(false)}
-                className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${
                   !data?.settings.exhaustive_failover
-                    ? "bg-[var(--warning)] text-black font-semibold shadow-xs"
+                    ? "bg-[var(--warning)] text-black font-semibold shadow-2xs"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 }`}
               >
@@ -827,7 +827,7 @@ export const SettingsView = memo(function SettingsView({
 
             {/* Cache Metrics Bar */}
             {data?.settings.response_cache_enabled && cacheStats && (
-              <div className="mt-3.5 grid grid-cols-2 sm:grid-cols-4 gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3 text-xs">
+              <div className="mt-3.5 grid grid-cols-2 sm:grid-cols-4 gap-2.5 rounded-xl bg-[var(--bg-elevated)]/55 p-3 text-xs">
                 <div>
                   <div className="text-[11px] text-[var(--text-muted)]">Cached Entries</div>
                   <div className="text-sm font-semibold font-mono text-[var(--text-primary)]">
@@ -871,8 +871,8 @@ export const SettingsView = memo(function SettingsView({
       {/* ──────────────────────────────────────────────────────────── */}
       {/* Section 3: System, Startup & Security                        */}
       {/* ──────────────────────────────────────────────────────────── */}
-      <section className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-xs">
-        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/30 px-6 py-4">
+      <section className="tr-surface-card overflow-hidden rounded-2xl">
+        <div className="px-6 pt-5 pb-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
@@ -888,7 +888,7 @@ export const SettingsView = memo(function SettingsView({
           </div>
         </div>
 
-        <div className="divide-y divide-[var(--border-subtle)]/60">
+        <div className="pb-2">
           {/* Row 1: Start on Windows Boot */}
           <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-4">
             <div>
@@ -962,7 +962,7 @@ export const SettingsView = memo(function SettingsView({
             </div>
 
             {data?.security.env_admin_token_active ? (
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 text-xs text-[var(--text-secondary)]">
+              <div className="rounded-xl bg-[var(--bg-elevated)] p-3 text-xs text-[var(--text-secondary)]">
                 Locked via <code className="font-mono font-semibold">ADMIN_TOKEN</code> environment variable. Unset it to manage passwords from this UI.
               </div>
             ) : (
@@ -1007,8 +1007,8 @@ export const SettingsView = memo(function SettingsView({
       {/* ──────────────────────────────────────────────────────────── */}
       {/* Section 4: Configuration Backup & Maintenance                */}
       {/* ──────────────────────────────────────────────────────────── */}
-      <section className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-xs">
-        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/30 px-6 py-4">
+      <section className="tr-surface-card overflow-hidden rounded-2xl">
+        <div className="px-6 pt-5 pb-2">
           <h2 className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
             Backup &amp; Maintenance
           </h2>
@@ -1017,7 +1017,7 @@ export const SettingsView = memo(function SettingsView({
           </p>
         </div>
 
-        <div className="divide-y divide-[var(--border-subtle)]/60">
+        <div className="pb-2">
           {/* Row 1: Export Snapshot */}
           <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-4">
             <div>

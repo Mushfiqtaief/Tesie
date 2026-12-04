@@ -756,7 +756,7 @@ export const CombosView = memo(function CombosView({
                   </div>
 
                   {/* Ordered Model Chain */}
-                  <div className="mt-3.5 flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] pt-3.5">
+                  <div className="mt-3 flex flex-wrap items-center gap-2 pt-2">
                     {combo.models.map((m, idx) => {
                       const parsed = parseComboModelSpec(m);
                       const meta = catalogEntries.map.get(parsed.baseModel);
@@ -823,7 +823,7 @@ export const CombosView = memo(function CombosView({
       >
         <form onSubmit={handleSave} className="space-y-4">
           {/* Section 1: Identification & Strategy */}
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3.5 space-y-3">
+          <div className="rounded-xl bg-[var(--bg-elevated)]/60 p-3.5 space-y-3">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
@@ -896,7 +896,7 @@ export const CombosView = memo(function CombosView({
               );
               if (!chainLimits) return null;
               return (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-elevated)]/60 px-3 py-2 text-xs">
                   <div className="flex items-center gap-2">
                     <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
                     <span className="text-[var(--text-secondary)] font-medium">Pipeline Limits:</span>
@@ -1041,7 +1041,7 @@ export const CombosView = memo(function CombosView({
           </div>
 
           {/* Section 3: Add From Catalog */}
-          <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
+          <div className="space-y-2.5 rounded-xl bg-[var(--bg-elevated)]/45 p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-[var(--text-secondary)] uppercase tracking-wider">
                 Add Models From Catalog
@@ -1137,7 +1137,7 @@ export const CombosView = memo(function CombosView({
                       key={meta.prefixedId}
                       type="button"
                       onClick={() => addModelToChain(meta.prefixedId)}
-                      className="group flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-left transition-[border-color,background-color] hover:border-[var(--accent)] hover:bg-[var(--bg-hover)]/60 cursor-pointer shadow-2xs"
+                      className="group flex items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)] p-2.5 text-left transition-colors hover:bg-[var(--bg-hover)]/75 cursor-pointer"
                       title={`Click to add ${meta.prefixedId}`}
                     >
                       <div className="flex min-w-0 items-center gap-2">
@@ -1166,7 +1166,7 @@ export const CombosView = memo(function CombosView({
             </div>
 
             {/* Custom Model Input */}
-            <div className="flex gap-2 pt-1 border-t border-[var(--border-subtle)]/50">
+            <div className="flex gap-2 pt-2">
               <input
                 type="text"
                 placeholder="Or enter custom model ID (e.g. ocz/claude-sonnet-4)..."
@@ -1195,7 +1195,7 @@ export const CombosView = memo(function CombosView({
             </div>
           </div>
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">
+          <div className="flex justify-end gap-2 pt-2">
             <Button variant="secondary" size="md" onClick={() => setModalOpen(false)}>
               Cancel
             </Button>

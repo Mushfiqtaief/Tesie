@@ -15,32 +15,36 @@ export function getModelCapabilities(
   const modelSlug = (slashIdx >= 0 ? fullSpec.slice(slashIdx + 1) : fullSpec).toLowerCase();
   const entryMods = entry?.modalities ?? [];
 
-  // Vision detection: explicit attachment flag, "image" modality, or family regex
-  const hasVision = Boolean(
-    entry?.attachment === true ||
-    entryMods.includes("image") ||
-    /gemini|claude|sonnet|opus|haiku|gpt-4o|gpt-4-turbo|gpt-4\.5|gpt-5|o1|o3|o4|-vl|_vl|vision|-vlm|_vlm|internvl|llava|pixtral|molmo|cogvlm|florence|qwen.*vl|qwen.*vision|deepseek-v4|deepseek-vl|glm-4v|glm-5v|glm-5\.3|mimo-v2\.[56]|mimo-v2-omni|longcat-2\.5|hy4-flash|inkling-2|super-vl|kimi-k2|minimax-m3|step-5|crouton|exo-free|pulse-alpha|muse-spark/i.test(
-      modelSlug,
-    )
-  );
+  // Vision detection: explicit override/attachment flag takes precedence over regex
+  const hasVision =
+    entry?.attachment !== undefined
+      ? entry.attachment
+      : Boolean(
+          entryMods.includes("image") ||
+            /gemini|claude|sonnet|opus|haiku|gpt-4o|gpt-4-turbo|gpt-4\.5|gpt-5|o1|o3|o4|-vl|_vl|vision|-vlm|_vlm|internvl|llava|pixtral|molmo|cogvlm|florence|qwen.*vl|qwen.*vision|deepseek-v4|deepseek-vl|glm-4v|glm-5v|glm-5\.3|mimo-v2\.[56]|mimo-v2-omni|longcat-2\.5|hy4-flash|inkling-2|super-vl|kimi-k2|minimax-m3|step-5|crouton|exo-free|pulse-alpha|muse-spark/i.test(
+              modelSlug,
+            ),
+        );
 
-  // Thinking / Reasoning detection: explicit reasoning flag, thinking levels, or family regex
-  const hasThinking = Boolean(
-    entry?.reasoning === true ||
-    (entry?.supported_levels && entry.supported_levels.length > 0) ||
-    /thinking|reasoning|reasoner|r1|qwq|o1|o3|o4|beam-free|big-pickle|skywork|deepseek|flash-free|glm-5|gemini-4|gemini-3|gemini-2\.5|claude-opus|opus-4|opus-5|sonnet-4|sonnet-5|claude-sonnet-4|claude-sonnet-5|claude-3\.7|claude-3-7|gemma-4|gpt-oss-120b|qwen3\.8|qwen3\.6|qwen3\.5/i.test(
-      modelSlug,
-    )
-  );
+  // Thinking / Reasoning detection: explicit override/reasoning flag takes precedence over regex
+  const hasThinking =
+    entry?.reasoning !== undefined
+      ? entry.reasoning
+      : Boolean(
+          (entry?.supported_levels && entry.supported_levels.length > 0) ||
+            /thinking|reasoning|reasoner|r1|qwq|o1|o3|o4|beam-free|big-pickle|skywork|deepseek|flash-free|glm-5|gemini-4|gemini-3|gemini-2\.5|claude-opus|opus-4|opus-5|sonnet-4|sonnet-5|claude-sonnet-4|claude-sonnet-5|claude-3\.7|claude-3-7|gemma-4|gpt-oss-120b|qwen3\.8|qwen3\.6|qwen3\.5/i.test(
+              modelSlug,
+            ),
+        );
 
-  // Audio detection: explicit "audio" modality or family regex
-  const hasAudio = Boolean(
-    entryMods.includes("audio") ||
-    /gemini|gpt-4o-audio|whisper|muse|mimo/i.test(modelSlug)
-  );
+  // Audio detection: explicit modalities list takes precedence over regex
+  const hasAudio =
+    entry?.modalities !== undefined
+      ? entryMods.includes("audio")
+      : /gemini|gpt-4o-audio|whisper|muse|mimo/i.test(modelSlug);
 
   // Tools detection
-  const hasTools = entry?.tool_call !== false;
+  const hasTools = entry?.tool_call !== undefined ? entry.tool_call : true;
 
   return { hasVision, hasThinking, hasAudio, hasTools };
 }

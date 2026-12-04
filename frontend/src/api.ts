@@ -27,6 +27,7 @@ import type {
   IpQuotaWithProxies,
   LogQueryParams,
   MihomoProxyState,
+  ModelOverride,
   MultimodalBridgeConfig,
   OAuthSessionPollStatus,
   OpenAiModelEntry,
@@ -58,6 +59,7 @@ import type {
   UpdateIpQuotaLimitsPayload,
   UpdateMitmConfigPayload,
   UpdateProviderConfigPayload,
+  UpsertModelOverridePayload,
   UpdateProxyPayload,
   UpdateSettingsExtendedPayload,
   UsageLogRecord,
@@ -652,6 +654,38 @@ export const api = {
     return requestJson<ProviderTestResult>(
       `/api/admin/providers/${encodeURIComponent(id)}/test`,
       { method: "POST" },
+    );
+  },
+
+  getProviderModelOverrides: async (providerId: string): Promise<ModelOverride[]> => {
+    const res = await requestJson<{ overrides: ModelOverride[] }>(
+      `/api/admin/providers/${encodeURIComponent(providerId)}/model-overrides`,
+    );
+    return res.overrides || [];
+  },
+
+  upsertProviderModelOverride: async (
+    providerId: string,
+    payload: UpsertModelOverridePayload,
+  ): Promise<ModelOverride> => {
+    const res = await requestJson<{ override: ModelOverride }>(
+      `/api/admin/providers/${encodeURIComponent(providerId)}/model-overrides`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    );
+    return res.override;
+  },
+
+  deleteProviderModelOverride: async (
+    providerId: string,
+    modelId?: string,
+  ): Promise<void> => {
+    const qs = modelId ? `?model_id=${encodeURIComponent(modelId)}` : "";
+    await requestJson(
+      `/api/admin/providers/${encodeURIComponent(providerId)}/model-overrides${qs}`,
+      { method: "DELETE" },
     );
   },
 

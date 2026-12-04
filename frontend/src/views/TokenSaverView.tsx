@@ -200,7 +200,7 @@ export const TokenSaverView = memo(function TokenSaverView({
     <div className="space-y-5">
       {/* 4-Card KPI Strip */}
       <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-4">
+        <div className="tr-surface-card rounded-2xl px-5 py-4">
           <div className="flex items-center justify-between text-xs font-medium text-[var(--text-muted)]">
             <span>Input tokens saved</span>
             <Scissors className="h-4 w-4 text-[var(--success)]" />
@@ -213,7 +213,7 @@ export const TokenSaverView = memo(function TokenSaverView({
           </div>
         </div>
 
-        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-4">
+        <div className="tr-surface-card rounded-2xl px-5 py-4">
           <div className="flex items-center justify-between text-xs font-medium text-[var(--text-muted)]">
             <span>Avg compression ratio</span>
             <Sparkles className="h-4 w-4 text-[var(--accent)]" />
@@ -226,7 +226,7 @@ export const TokenSaverView = memo(function TokenSaverView({
           </div>
         </div>
 
-        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-4">
+        <div className="tr-surface-card rounded-2xl px-5 py-4">
           <div className="flex items-center justify-between text-xs font-medium text-[var(--text-muted)]">
             <span>Optimized requests</span>
             {(stats.compressed_requests > 0 || stats.style_applied_requests > 0) && (
@@ -249,7 +249,7 @@ export const TokenSaverView = memo(function TokenSaverView({
           </div>
         </div>
 
-        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-4">
+        <div className="tr-surface-card rounded-2xl px-5 py-4">
           <div className="flex items-center justify-between text-xs font-medium text-[var(--text-muted)]">
             <span>Per-request bypass</span>
             <ShieldCheck className="h-4 w-4 text-[var(--token-cache)]" />
@@ -305,7 +305,7 @@ export const TokenSaverView = memo(function TokenSaverView({
       >
         <div className="space-y-5">
           {/* Top Tuning Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl bg-[var(--bg-elevated)]/55 p-4">
             <div className="flex flex-wrap items-center gap-3">
               <span className="text-[13px] font-medium text-[var(--text-secondary)]">
                 Intensity
@@ -413,7 +413,7 @@ export const TokenSaverView = memo(function TokenSaverView({
             })}
           </div>
 
-          <div className="flex items-start gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-3 text-xs text-[var(--text-secondary)]">
+          <div className="flex items-start gap-2.5 rounded-xl bg-[var(--bg-elevated)]/50 px-4 py-3 text-xs text-[var(--text-secondary)]">
             <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--success)]" />
             <span>
               <strong>Safety guards always active:</strong> File reads/edits/writes/greps (
@@ -490,7 +490,7 @@ export const TokenSaverView = memo(function TokenSaverView({
           </div>
 
           {config.style_mode === "custom" && (
-            <div className="flex flex-col gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-4 sm:flex-row sm:items-end">
+            <div className="flex flex-col gap-2 rounded-xl bg-[var(--bg-elevated)]/55 p-4 sm:flex-row sm:items-end">
               <div className="flex-1">
                 <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
                   Custom Token Saver directive
@@ -594,7 +594,7 @@ export const TokenSaverView = memo(function TokenSaverView({
           />
 
           {testResult && (
-            <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-4">
+            <div className="space-y-3 rounded-xl bg-[var(--bg-elevated)]/60 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2 text-sm tabular-nums">
                 <div className="flex flex-wrap items-center gap-2">
                   <StatusPill tone={testResult.result.saved_tokens > 0 ? "success" : "neutral"} dot>
@@ -618,7 +618,7 @@ export const TokenSaverView = memo(function TokenSaverView({
               </div>
 
               {testResult.style_prompt_preview && (
-                <details className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs">
+                <details className="rounded-lg bg-[var(--bg-surface)] px-3 py-2 text-xs">
                   <summary className="inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--text-secondary)]">
                     <ChevronRight className="h-3.5 w-3.5" />
                     Active style directive preview
@@ -629,7 +629,7 @@ export const TokenSaverView = memo(function TokenSaverView({
                 </details>
               )}
 
-              <pre className="max-h-56 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 font-mono text-xs text-[var(--text-secondary)]">
+              <pre className="max-h-56 overflow-auto rounded-lg bg-[var(--bg-surface)] p-3 font-mono text-xs text-[var(--text-secondary)]">
                 {testResult.result.text}
               </pre>
             </div>
@@ -640,22 +640,27 @@ export const TokenSaverView = memo(function TokenSaverView({
       {/* Recent Compression Activity */}
       {stats.recent.length > 0 && (
         <Card noPadding title="Recent savings log">
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto px-4 pb-4">
             <table className="w-full text-left text-[13px]">
               <thead>
-                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 text-xs font-medium text-[var(--text-muted)]">
-                  <th className="py-2.5 pl-5 pr-3">Model</th>
+                <tr className="rounded-lg bg-[var(--bg-elevated)]/90 text-xs font-medium text-[var(--text-muted)]">
+                  <th className="py-2.5 pl-3 pr-3 first:rounded-l-lg">Model</th>
                   <th className="py-2.5 px-3">Category</th>
                   <th className="py-2.5 px-3">Style</th>
                   <th className="py-2.5 px-3 text-right">Original &rarr; Compressed</th>
-                  <th className="py-2.5 pl-3 pr-5 text-right">Saved</th>
-                  <th className="py-2.5 pr-5 text-right">When</th>
+                  <th className="py-2.5 pl-3 pr-3 text-right">Saved</th>
+                  <th className="py-2.5 pl-3 pr-3 text-right last:rounded-r-lg">When</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border-subtle)] tabular-nums">
-                {stats.recent.map((ev) => (
-                  <tr key={ev.id} className="hover:bg-[var(--bg-hover)]/45">
-                    <td className="py-2.5 pl-5 pr-3 font-mono text-xs text-[var(--text-primary)]">
+              <tbody className="tabular-nums">
+                {stats.recent.map((ev, idx) => (
+                  <tr
+                    key={ev.id}
+                    className={`tr-row-interactive hover:bg-[var(--bg-hover)]/70 ${
+                      idx % 2 === 1 ? "bg-[var(--bg-elevated)]/45" : ""
+                    }`}
+                  >
+                    <td className="py-2.5 pl-3 pr-3 font-mono text-xs text-[var(--text-primary)] first:rounded-l-lg">
                       {ev.model}
                     </td>
                     <td className="py-2.5 px-3 font-mono text-xs text-[var(--text-secondary)]">
@@ -667,10 +672,10 @@ export const TokenSaverView = memo(function TokenSaverView({
                     <td className="py-2.5 px-3 text-right font-mono text-xs text-[var(--text-secondary)]">
                       {formatNumber(ev.original_tokens)} &rarr; {formatNumber(ev.compressed_tokens)}
                     </td>
-                    <td className="py-2.5 pl-3 pr-5 text-right font-mono text-xs font-semibold text-[var(--success)]">
+                    <td className="py-2.5 pl-3 pr-3 text-right font-mono text-xs font-semibold text-[var(--success)]">
                       +{formatNumber(ev.saved_tokens)}
                     </td>
-                    <td className="py-2.5 pr-5 text-right text-xs text-[var(--text-muted)]">
+                    <td className="py-2.5 pl-3 pr-3 text-right text-xs text-[var(--text-muted)] last:rounded-r-lg">
                       {formatTimeAgo(ev.created_at, nowMs)}
                     </td>
                   </tr>

@@ -1,4 +1,4 @@
-import { memo, useId, useMemo, useState } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { UsageTimeBucket } from "../types";
 import { formatCompactNumber, formatTps } from "../utils/format";
 import { Card, SegmentedControl } from "./UiPrimitives";
@@ -120,10 +120,15 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
   const [showInput, setShowInput] = useState(true);
   const [showCached, setShowCached] = useState(true);
   const [showOutput, setShowOutput] = useState(true);
+  const svgHostRef = useRef<HTMLDivElement | null>(null);
+  const [plotSize, setPlotSize] = useState<{ width: number; height: number }>({
+    width: 640,
+    height: 232,
+  });
 
-  const w = 920;
-  const h = 232;
-  const padL = 56;
+  const w = Math.max(320, Math.round(plotSize.width));
+  const h = Math.max(200, Math.round(plotSize.height));
+  const padL = w < 480 ? 44 : 56;
   const padR = 16;
   const padT = 14;
   const padB = 30;
@@ -248,7 +253,7 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
       spdArea: buildMonotoneAreaPath(spdPts, padT, baselineY),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, mode, maxVal, n]);
+  }, [data, mode, maxVal, n, w, h, padL]);
 
   const yTicks = [0, 0.25, 0.5, 0.75, 1].map((frac) => maxVal * frac);
   const labelStride = n <= 8 ? 1 : n <= 16 ? 2 : 4;
@@ -260,6 +265,25 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
         ? d.requests > 0 || d.rate_limited_requests > 0
         : d.avg_tokens_per_sec > 0,
   );
+
+  useEffect(() => {
+    const el = svgHostRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const nextW = Math.round(rect.width);
+      const nextH = Math.round(rect.height);
+      if (nextW > 0 && nextH > 0) {
+        setPlotSize((prev) =>
+          prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH },
+        );
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(() => measure());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [anyNonZero, data.length]);
 
   const clipId = `tr-chart-clip-${uid}`;
   const gradInId = `tr-grad-in-${uid}`;
@@ -287,6 +311,7 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
     <Card
       title="Traffic & token throughput over time"
       subtitle="Uncached input, cached read, output volume, requests, and generation speed"
+      bodyClassName="flex min-h-0 flex-1 flex-col"
       actions={
         <SegmentedControl
           size="sm"
@@ -301,11 +326,11 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
       }
     >
       {data.length === 0 || !anyNonZero ? (
-        <div className="flex h-52 items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-xs text-[var(--text-muted)]">
+        <div className="flex min-h-[200px] flex-1 items-center justify-center rounded-xl bg-[var(--bg-elevated)]/55 text-xs text-[var(--text-muted)]">
           No telemetry recorded in the selected window yet.
         </div>
       ) : (
-        <div className="space-y-3">
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
           {/* Interactive Series Filter & Aggregate Totals Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
             {mode === "tokens" ? (
@@ -315,10 +340,10 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
                   onClick={() => toggleSeries("in")}
                   aria-pressed={showInput}
                   title="Click to toggle Uncached input series"
-                  className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1 transition-[border-color,background-color,opacity,transform] duration-150 active:scale-[0.98] ${
+                  className={`inline-flex items-center gap-2 rounded-lg px-2.5 py-1 transition-[background-color,opacity,transform] duration-150 active:scale-[0.98] ${
                     showInput
-                      ? "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
-                      : "border-transparent bg-transparent text-[var(--text-muted)] opacity-55 hover:opacity-80"
+                      ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                      : "bg-[var(--bg-elevated)]/40 text-[var(--text-muted)] opacity-55 hover:opacity-80"
                   }`}
                 >
                   <span className="h-2 w-2 rounded-full bg-[var(--token-in)]" />
@@ -333,10 +358,10 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
                   onClick={() => toggleSeries("cache")}
                   aria-pressed={showCached}
                   title="Click to toggle Cached read series"
-                  className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1 transition-[border-color,background-color,opacity,transform] duration-150 active:scale-[0.98] ${
+                  className={`inline-flex items-center gap-2 rounded-lg px-2.5 py-1 transition-[background-color,opacity,transform] duration-150 active:scale-[0.98] ${
                     showCached
-                      ? "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
-                      : "border-transparent bg-transparent text-[var(--text-muted)] opacity-55 hover:opacity-80"
+                      ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                      : "bg-[var(--bg-elevated)]/40 text-[var(--text-muted)] opacity-55 hover:opacity-80"
                   }`}
                 >
                   <span
@@ -354,10 +379,10 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
                   onClick={() => toggleSeries("out")}
                   aria-pressed={showOutput}
                   title="Click to toggle Output tokens series"
-                  className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1 transition-[border-color,background-color,opacity,transform] duration-150 active:scale-[0.98] ${
+                  className={`inline-flex items-center gap-2 rounded-lg px-2.5 py-1 transition-[background-color,opacity,transform] duration-150 active:scale-[0.98] ${
                     showOutput
-                      ? "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
-                      : "border-transparent bg-transparent text-[var(--text-muted)] opacity-55 hover:opacity-80"
+                      ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                      : "bg-[var(--bg-elevated)]/40 text-[var(--text-muted)] opacity-55 hover:opacity-80"
                   }`}
                 >
                   <span className="h-2 w-2 rounded-full bg-[var(--token-out)]" />
@@ -369,14 +394,14 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
               </div>
             ) : mode === "requests" ? (
               <div className="flex flex-wrap items-center gap-3 text-[var(--text-secondary)]">
-                <span className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1">
+                <span className="inline-flex items-center gap-2 rounded-lg bg-[var(--bg-elevated)] px-2.5 py-1">
                   <span className="h-2 w-2 rounded-full bg-[var(--accent)]" />
                   <span>Total requests</span>
                   <span className="font-mono font-semibold text-[var(--text-primary)]">
                     {formatCompactNumber(totals.requests)}
                   </span>
                 </span>
-                <span className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1">
+                <span className="inline-flex items-center gap-2 rounded-lg bg-[var(--bg-elevated)] px-2.5 py-1">
                   <span
                     className="h-0.5 w-3 border-t-2 border-dashed border-[var(--warning)]"
                     aria-hidden="true"
@@ -389,14 +414,14 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
               </div>
             ) : (
               <div className="flex flex-wrap items-center gap-3 text-[var(--text-secondary)]">
-                <span className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1">
+                <span className="inline-flex items-center gap-2 rounded-lg bg-[var(--bg-elevated)] px-2.5 py-1">
                   <span className="h-2 w-2 rounded-full bg-[var(--speed)]" />
                   <span>Average speed</span>
                   <span className="font-mono font-semibold text-[var(--speed)]">
                     {formatTps(totals.avgSpeed)}
                   </span>
                 </span>
-                <span className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1">
+                <span className="inline-flex items-center gap-2 rounded-lg bg-[var(--bg-elevated)] px-2.5 py-1">
                   <span className="text-[var(--text-muted)]">Bucket peak</span>
                   <span className="font-mono font-semibold text-[var(--text-primary)]">
                     {formatTps(totals.peakSpeed)}
@@ -405,7 +430,7 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
               </div>
             )}
 
-            <span className="hidden font-mono text-[11px] text-[var(--text-muted)] sm:inline">
+            <span className="hidden font-mono text-[11px] text-[var(--text-muted)] @[680px]:inline">
               Hover or use arrow keys to inspect buckets
             </span>
           </div>
@@ -417,9 +442,10 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
             aria-label={`Time-series ${mode} throughput chart`}
             onKeyDown={handleKeyDown}
             onMouseLeave={() => setHoverIdx(null)}
-            className="relative rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 p-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            className="relative flex min-h-[216px] flex-1 flex-col rounded-xl bg-[var(--bg-canvas)]/55 p-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           >
-            <svg viewBox={`0 0 ${w} ${h}`} className="block h-auto w-full select-none overflow-hidden">
+            <div ref={svgHostRef} className="relative min-h-[200px] w-full flex-1">
+              <svg viewBox={`0 0 ${w} ${h}`} className="absolute inset-0 block h-full w-full select-none overflow-hidden">
               <defs>
                 <clipPath id={clipId}>
                   <rect x={padL} y={padT} width={plotW} height={plotH} rx="2" />
@@ -641,7 +667,7 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
               {/* X-axis labels */}
               {(() => {
                 const lastX = xFor(n - 1);
-                const minGapPx = 64;
+                const minGapPx = w < 480 ? 52 : 64;
                 const indices: number[] = [];
                 let prevX = -Infinity;
                 for (let i = 0; i < n; i++) {
@@ -700,6 +726,7 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
                 );
               })}
             </svg>
+            </div>
 
             {/* Floating Zero-CLS Bucket Telemetry HUD */}
             {hovered && hoverIdx !== null && (
@@ -707,12 +734,12 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
                 style={{
                   left: hoverFlipLeft
                     ? undefined
-                    : `clamp(64px, ${((xFor(hoverIdx) / w) * 100 + 2).toFixed(1)}%, calc(100% - 220px))`,
+                    : `clamp(${padL}px, ${((xFor(hoverIdx) / w) * 100 + 2).toFixed(1)}%, calc(100% - 196px))`,
                   right: hoverFlipLeft
-                    ? `clamp(16px, ${(100 - (xFor(hoverIdx) / w) * 100 + 2).toFixed(1)}%, calc(100% - 220px))`
+                    ? `clamp(16px, ${(100 - (xFor(hoverIdx) / w) * 100 + 2).toFixed(1)}%, calc(100% - 196px))`
                     : undefined,
                 }}
-                className="pointer-events-none absolute top-3 z-10 w-48 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)]/98 px-3 py-2 text-[11px] shadow-md tabular-nums"
+                className="pointer-events-none absolute top-3 z-10 w-44 max-w-[calc(100%-24px)] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)]/98 px-3 py-2 text-[11px] shadow-md tabular-nums"
               >
                 <div className="mb-1.5 flex items-center justify-between border-b border-[var(--border-subtle)] pb-1">
                   <span className="font-mono font-semibold text-[var(--text-primary)]">

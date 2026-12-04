@@ -272,6 +272,12 @@ export function providerDisplayName(id: string): string {
     case "antigravity":
     case "ag":
       return "Antigravity";
+    case "ovh":
+      return "OVHcloud";
+    case "openai":
+      return "OpenAI";
+    case "codex":
+      return "OpenAI Codex";
     case "combo":
       return "Combo Chain";
     default:
@@ -289,6 +295,12 @@ export function getProviderLogo(idOrModel: string): string {
   }
   if (lower === "ovh" || lower.startsWith("ovh/")) {
     return "/providers/ovh.png";
+  }
+  if (lower === "codex" || lower.startsWith("codex/")) {
+    return "/providers/codex.png";
+  }
+  if (lower === "openai" || lower.startsWith("openai/")) {
+    return "/providers/openai.png";
   }
   if (
     lower === "cp-lf" ||

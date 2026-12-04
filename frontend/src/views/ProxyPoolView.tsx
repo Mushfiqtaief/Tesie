@@ -619,7 +619,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
         </div>
 
         {/* Sub-Toolbar: Search, Filter & Details Toggle */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-2">
+        <div className="mx-4 mb-2.5 flex flex-wrap items-center justify-between gap-2.5 rounded-xl bg-[var(--bg-elevated)]/65 px-3 py-2">
           <div className="relative w-64 sm:w-80">
             <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
             <input
@@ -635,7 +635,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+            <div className="inline-flex rounded-full bg-[var(--bg-surface)] p-0.5">
               {(
                 [
                   { id: "all", label: `All (${summary?.total ?? 0})` },
@@ -650,10 +650,10 @@ export const ProxyPoolView = memo(function ProxyPoolView({
                     setFilter(f.id);
                     setPage(0);
                   }}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
                     filter === f.id
-                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   {f.label}
@@ -684,7 +684,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
 
         {/* Contextual Batch Selection Action Strip */}
         {selectedIds.size > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--accent-soft)]/35 px-4 py-2">
+          <div className="mx-4 mb-2.5 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--accent-soft)]/35 px-4 py-2">
             <div className="flex flex-wrap items-center gap-2.5 text-xs">
               <StatusPill tone="accent" dot>
                 {selectedIds.size} selected
@@ -722,7 +722,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
         )}
 
         {visible.length === 0 ? (
-          <div className="border-t border-[var(--border-subtle)] p-6">
+          <div className="p-6">
             <EmptyState
               title="No matching proxies"
               description="Add a proxy node or batch-import URLs — Tesie names them NODE - 1, NODE - 2… automatically."
@@ -737,12 +737,12 @@ export const ProxyPoolView = memo(function ProxyPoolView({
         ) : (
           <div
             key={filter}
-            className="animate-tab-switch overflow-x-auto border-t border-[var(--border-subtle)]"
+            className="animate-tab-switch overflow-x-auto px-4 pb-4"
           >
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 text-[11px] font-medium text-[var(--text-muted)]">
-                  <th className="w-9 py-2.5 pl-4 pr-1">
+                <tr className="rounded-lg bg-[var(--bg-elevated)]/90 text-[11px] font-medium text-[var(--text-muted)]">
+                  <th className="w-9 py-2.5 pl-3 pr-1 first:rounded-l-lg">
                     <input
                       type="checkbox"
                       checked={allVisibleSelected}
@@ -755,11 +755,11 @@ export const ProxyPoolView = memo(function ProxyPoolView({
                   <th className="py-2.5 px-3">Type</th>
                   <th className="py-2.5 px-3">Endpoint / Egress IP</th>
                   <th className="py-2.5 px-3 text-right">Latency</th>
-                  <th className="py-2.5 pl-3 pr-4 text-right">Actions</th>
+                  <th className="py-2.5 pl-3 pr-3 text-right last:rounded-r-lg">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border-subtle)] tabular-nums">
-                {visible.map((p) => {
+              <tbody className="tabular-nums">
+                {visible.map((p, idx) => {
                   const typeLabel = formatProxyTypeLabel(p.proxy_type);
                   const isTesting = testingId === p.id;
                   const checked = selectedIds.has(p.id);
@@ -773,10 +773,10 @@ export const ProxyPoolView = memo(function ProxyPoolView({
                       className={`cv-row group tr-row-interactive ${
                         checked
                           ? "bg-[var(--accent-soft)]/30"
-                          : "hover:bg-[var(--bg-hover)]/60"
+                          : `hover:bg-[var(--bg-hover)]/70 ${idx % 2 === 1 ? "bg-[var(--bg-elevated)]/45" : ""}`
                       }`}
                     >
-                      <td className="py-2.5 pl-4 pr-1">
+                      <td className="py-2.5 pl-3 pr-1 first:rounded-l-lg">
                         <input
                           type="checkbox"
                           checked={checked}
@@ -842,7 +842,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
                         )}
                       </td>
 
-                      <td className="py-2.5 pl-3 pr-4 text-right whitespace-nowrap">
+                      <td className="py-2.5 pl-3 pr-3 text-right whitespace-nowrap last:rounded-r-lg">
                         <div className="inline-flex items-center gap-0.5">
                           <button
                             type="button"
@@ -883,7 +883,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
             </table>
 
             {pageCount > 1 && (
-              <div className="flex items-center justify-between gap-3 border-t border-[var(--border-subtle)] p-3 text-center">
+              <div className="mt-3 flex items-center justify-between gap-3 pt-2 text-center">
                 <span className="text-[11px] text-[var(--text-muted)]">
                   {currentPage * PAGE_SIZE + 1}–
                   {Math.min((currentPage + 1) * PAGE_SIZE, totalFiltered)} of{" "}
