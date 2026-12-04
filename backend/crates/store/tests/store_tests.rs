@@ -622,3 +622,77 @@ async fn status_counts_match_the_materialized_quota_list() {
         "cooling count must match the materialized list"
     );
 }
+
+#[tokio::test]
+async fn model_overrides_crud_and_provider_isolation() {
+    let store = Store::connect_in_memory().await.unwrap();
+
+    let saved = store
+        .model_overrides()
+        .upsert(
+            "opencode",
+            tesie_store::UpsertModelOverrideInput {
+                model_id: "oc/deepseek-v4.1-flash-free".into(),
+                display_name: Some("DeepSeek Custom".into()),
+                context_length: Some(500_000),
+                max_input_tokens: Some(450_000),
+                max_output_tokens: Some(64_000),
+                vision: Some(true),
+                reasoning: Some(false),
+                audio: Some(false),
+                tool_call: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(saved.provider_id, "opencode");
+    assert_eq!(saved.context_length, Some(500_000));
+    assert_eq!(saved.reasoning, Some(false));
+
+    // Another provider's overrides remain isolated
+    store
+        .model_overrides()
+        .upsert(
+            "ovh",
+            tesie_store::UpsertModelOverrideInput {
+                model_id: "ovh/llama-3.3-70b".into(),
+                context_length: Some(262_144),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let oc_list = store
+        .model_overrides()
+        .list_for_provider("opencode")
+        .await
+        .unwrap();
+    assert_eq!(oc_list.len(), 1);
+    assert_eq!(oc_list[0].display_name.as_deref(), Some("DeepSeek Custom"));
+
+    let deleted = store
+        .model_overrides()
+        .delete("opencode", "oc/deepseek-v4.1-flash-free")
+        .await
+        .unwrap();
+    assert!(deleted);
+    assert!(
+        store
+            .model_overrides()
+            .list_for_provider("opencode")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .model_overrides()
+            .list_for_provider("ovh")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}

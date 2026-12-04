@@ -27,6 +27,7 @@ use tesie_store::combos::{CreateComboInput, UpdateComboInput};
 use tesie_store::connections::{CreateConnectionInput, UpdateConnectionInput};
 use tesie_store::custom_providers::{CreateCustomProviderInput, UpdateCustomProviderInput};
 use tesie_store::keys::{CreateApiKeyInput, UpdateApiKeyInput};
+use tesie_store::model_overrides::UpsertModelOverrideInput;
 use tesie_store::provider_configs::UpdateProviderConfigInput;
 use tesie_store::proxies::{CreateProxyInput, UpdateProxyInput};
 use tesie_store::quotas::UpdateIpQuotaLimitsInput;
@@ -66,6 +67,12 @@ pub fn admin_router(state: AdminState) -> Router {
         )
         .route("/providers/{id}/test", post(test_provider))
         .route("/providers/{id}/fetch-models", post(fetch_provider_models_handler))
+        .route(
+            "/providers/{id}/model-overrides",
+            get(list_provider_model_overrides)
+                .put(upsert_provider_model_override)
+                .delete(delete_provider_model_override),
+        )
         .route(
             "/custom-providers",
             get(list_custom_providers).post(create_custom_provider),
@@ -1889,8 +1896,12 @@ async fn get_topology(
         oc_cfg_res,
         ag_cfg_res,
         ovh_cfg_res,
+        openai_cfg_res,
+        codex_cfg_res,
         usage_res,
         ag_accounts_res,
+        openai_conns_res,
+        codex_accounts_res,
         combos_res,
         custom_providers_res,
     ) = tokio::join!(
@@ -1900,8 +1911,12 @@ async fn get_topology(
         async { state.store.provider_configs().get_or_default("opencode").await },
         async { state.store.provider_configs().get_or_default("antigravity").await },
         async { state.store.provider_configs().get_or_default("ovh").await },
+        async { state.store.provider_configs().get_or_default("openai").await },
+        async { state.store.provider_configs().get_or_default("codex").await },
         async { state.store.usage().summarize_usage_for_period("24h", 15).await },
         state.engine.antigravity().list_accounts_with_partitions(),
+        async { state.store.connections().list_for_provider("openai").await },
+        state.engine.codex().list_accounts(),
         async { state.store.combos().list_combos().await },
         async { state.store.custom_providers().list().await },
     );
@@ -1927,8 +1942,12 @@ async fn get_topology(
         routing_strategy: "round-robin".into(),
         updated_at: now_ts,
     });
+    let openai_cfg = openai_cfg_res.map_err(err_resp)?;
+    let codex_cfg = codex_cfg_res.map_err(err_resp)?;
     let usage = usage_res.map_err(err_resp)?;
     let ag_accounts = ag_accounts_res.unwrap_or_default();
+    let openai_conns = openai_conns_res.unwrap_or_default();
+    let codex_accounts = codex_accounts_res.unwrap_or_default();
     let combos = combos_res.unwrap_or_default();
     let custom_providers = custom_providers_res.unwrap_or_default();
 
@@ -2026,7 +2045,7 @@ async fn get_topology(
             "name": "Antigravity",
             "color": "#38BDF8",
             "logo": "/providers/antigravity.png",
-            "enabled": ag_cfg.enabled && !ag_accounts.is_empty(),
+            "enabled": ag_cfg.enabled,
             "quota_strategy": "account",
             "selection_strategy": normalize_routing_strategy(&ag_cfg.routing_strategy, default_routing_strategy_for("antigravity")),
             "proxy_mode": ag_cfg.proxy_mode,
@@ -2057,6 +2076,62 @@ async fn get_topology(
         "total_requests": ovh_usage.map(|x| x.total_requests).unwrap_or(0),
         "total_tokens": ovh_usage.map(|x| x.total_tokens).unwrap_or(0),
         "avg_tokens_per_sec": ovh_usage.map(|x| x.avg_tokens_per_sec).unwrap_or(0.0)
+    }));
+
+    let openai_usage = usage.by_provider.iter().find(|p| p.provider_id == "openai");
+    let openai_active = openai_conns
+        .iter()
+        .filter(|c| {
+            c.enabled
+                && c.api_key.as_deref().map_or(false, |k| !k.trim().is_empty())
+                && c.cooldown_until.map_or(true, |cd| cd <= now_ts)
+        })
+        .count();
+    let openai_cooling = openai_conns
+        .iter()
+        .filter(|c| c.enabled && c.cooldown_until.map_or(false, |cd| cd > now_ts))
+        .count();
+
+    providers.push(json!({
+        "id": "openai",
+        "name": "OpenAI",
+        "color": "#10A37F",
+        "logo": "/providers/openai.png",
+        "enabled": openai_cfg.enabled,
+        "quota_strategy": "api_key",
+        "selection_strategy": normalize_routing_strategy(&openai_cfg.routing_strategy, default_routing_strategy_for("openai")),
+        "proxy_mode": openai_cfg.proxy_mode,
+        "active_units": openai_active,
+        "cooling_units": openai_cooling,
+        "total_requests": openai_usage.map(|x| x.total_requests).unwrap_or(0),
+        "total_tokens": openai_usage.map(|x| x.total_tokens).unwrap_or(0),
+        "avg_tokens_per_sec": openai_usage.map(|x| x.avg_tokens_per_sec).unwrap_or(0.0)
+    }));
+
+    let codex_usage = usage.by_provider.iter().find(|p| p.provider_id == "codex");
+    let codex_active = codex_accounts
+        .iter()
+        .filter(|a| a.enabled && a.status == "ready")
+        .count();
+    let codex_cooling = codex_accounts
+        .iter()
+        .filter(|a| a.enabled && a.status == "cooling")
+        .count();
+
+    providers.push(json!({
+        "id": "codex",
+        "name": "OpenAI Codex",
+        "color": "#10A37F",
+        "logo": "/providers/codex.png",
+        "enabled": codex_cfg.enabled,
+        "quota_strategy": "account",
+        "selection_strategy": normalize_routing_strategy(&codex_cfg.routing_strategy, default_routing_strategy_for("codex")),
+        "proxy_mode": codex_cfg.proxy_mode,
+        "active_units": codex_active,
+        "cooling_units": codex_cooling,
+        "total_requests": codex_usage.map(|x| x.total_requests).unwrap_or(0),
+        "total_tokens": codex_usage.map(|x| x.total_tokens).unwrap_or(0),
+        "avg_tokens_per_sec": codex_usage.map(|x| x.avg_tokens_per_sec).unwrap_or(0.0)
     }));
 
     for cp in custom_providers {
@@ -2847,6 +2922,87 @@ async fn update_provider_config(
 
     state.engine.notify_probe_config_changed();
     Ok(Json(json!({ "config": updated })))
+}
+
+async fn ensure_provider_exists(state: &AdminState, id: &str) -> std::result::Result<(), Response> {
+    if matches!(
+        id,
+        "opencode" | "antigravity" | "ovh" | "openai" | "codex"
+    ) {
+        return Ok(());
+    }
+    let custom_match = state
+        .store
+        .custom_providers()
+        .get(id)
+        .await
+        .map_err(err_resp)?;
+    if custom_match.is_none() {
+        return Err(err_resp(TesRouteError::NotFound(format!(
+            "provider '{id}' not found"
+        ))));
+    }
+    Ok(())
+}
+
+async fn list_provider_model_overrides(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, Response> {
+    ensure_provider_exists(&state, &id).await?;
+    let overrides = state
+        .store
+        .model_overrides()
+        .list_for_provider(&id)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "overrides": overrides })))
+}
+
+async fn upsert_provider_model_override(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(input): Json<UpsertModelOverrideInput>,
+) -> std::result::Result<Json<Value>, Response> {
+    ensure_provider_exists(&state, &id).await?;
+    let saved = state
+        .store
+        .model_overrides()
+        .upsert(&id, input)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "override": saved })))
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteModelOverrideQuery {
+    #[serde(default)]
+    model_id: Option<String>,
+}
+
+async fn delete_provider_model_override(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Query(query): Query<DeleteModelOverrideQuery>,
+) -> std::result::Result<Json<Value>, Response> {
+    ensure_provider_exists(&state, &id).await?;
+    if let Some(model_id) = query.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let deleted = state
+            .store
+            .model_overrides()
+            .delete(&id, model_id)
+            .await
+            .map_err(err_resp)?;
+        Ok(Json(json!({ "deleted": deleted })))
+    } else {
+        let deleted_count = state
+            .store
+            .model_overrides()
+            .delete_for_provider(&id)
+            .await
+            .map_err(err_resp)?;
+        Ok(Json(json!({ "deleted_count": deleted_count })))
+    }
 }
 
 async fn test_provider(

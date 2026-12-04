@@ -6,6 +6,7 @@ pub mod connections;
 pub mod custom_providers;
 pub mod keys;
 pub mod mitm;
+pub mod model_overrides;
 pub mod provider_configs;
 pub mod proxies;
 pub mod quotas;
@@ -24,6 +25,7 @@ use sqlx::{Row, SqlitePool};
 use tesie_core::{Result, TesRouteError};
 
 pub use connections::{CreateConnectionInput, UpdateConnectionInput};
+pub use model_overrides::UpsertModelOverrideInput;
 
 use backup::BackupRepo;
 use bridge::BridgeRepo;
@@ -33,6 +35,7 @@ use connections::ConnectionsRepo;
 use custom_providers::CustomProvidersRepo;
 use keys::KeysRepo;
 use mitm::MitmRepo;
+use model_overrides::ModelOverridesRepo;
 use provider_configs::ProviderConfigsRepo;
 use proxies::ProxiesRepo;
 use quotas::QuotasRepo;
@@ -124,6 +127,7 @@ impl Store {
         self.relax_antigravity_probe_interval_once().await?;
         self.ensure_token_saver_table().await?;
         self.ensure_custom_providers_table().await?;
+        self.ensure_model_overrides_table().await?;
         self.ensure_response_cache_table().await?;
         self.sanitize_outlier_tps_records().await?;
         Ok(())
@@ -194,6 +198,29 @@ impl Store {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn ensure_model_overrides_table(&self) -> Result<()> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS model_overrides (
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                display_name TEXT,
+                context_length INTEGER,
+                max_input_tokens INTEGER,
+                max_output_tokens INTEGER,
+                vision INTEGER,
+                reasoning INTEGER,
+                audio INTEGER,
+                tool_call INTEGER,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (provider_id, model_id)
             )",
         )
         .execute(&self.pool)
@@ -767,6 +794,10 @@ impl Store {
 
     pub fn response_cache(&self) -> ResponseCacheRepo {
         ResponseCacheRepo::new(self.pool.clone())
+    }
+
+    pub fn model_overrides(&self) -> ModelOverridesRepo {
+        ModelOverridesRepo::new(self.pool.clone())
     }
 }
 

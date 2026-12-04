@@ -51,6 +51,8 @@ pub struct OpenAiModelEntry {
     pub context_length: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_overridden: bool,
 }
 
 fn infer_model_limits(
@@ -406,6 +408,7 @@ impl ModelCatalogCache {
                         limit,
                         context_length,
                         max_output_tokens,
+                        is_overridden: false,
                     });
                 }
             }
@@ -459,6 +462,7 @@ impl ModelCatalogCache {
                             limit,
                             context_length,
                             max_output_tokens,
+                            is_overridden: false,
                         });
                     }
                 }
@@ -537,6 +541,7 @@ impl ModelCatalogCache {
                                 limit,
                                 context_length,
                                 max_output_tokens,
+                                is_overridden: false,
                             });
                         }
                     }
@@ -568,6 +573,7 @@ impl ModelCatalogCache {
                                 limit,
                                 context_length,
                                 max_output_tokens,
+                                is_overridden: false,
                             });
                         }
                     }
@@ -625,6 +631,7 @@ impl ModelCatalogCache {
                             limit,
                             context_length,
                             max_output_tokens,
+                            is_overridden: false,
                         });
                     }
                 }
@@ -667,6 +674,7 @@ impl ModelCatalogCache {
                         limit,
                         context_length,
                         max_output_tokens,
+                        is_overridden: false,
                     });
                 }
             }
@@ -708,6 +716,7 @@ impl ModelCatalogCache {
                         limit,
                         context_length,
                         max_output_tokens,
+                        is_overridden: false,
                     });
                 }
             }
@@ -758,8 +767,111 @@ impl ModelCatalogCache {
                             limit,
                             context_length,
                             max_output_tokens,
+                            is_overridden: false,
                         });
                     }
+                }
+            }
+        }
+
+        if let Ok(overrides) = store.model_overrides().list_all().await
+            && !overrides.is_empty()
+        {
+            for entry in &mut out {
+                let slug = entry
+                    .id
+                    .split_once('/')
+                    .map(|(_, s)| s)
+                    .unwrap_or(&entry.id);
+                let matched = overrides.iter().find(|ov| {
+                    entry.owned_by.eq_ignore_ascii_case(&ov.provider_id)
+                        && (entry.id.eq_ignore_ascii_case(&ov.model_id)
+                            || slug.eq_ignore_ascii_case(&ov.model_id)
+                            || ov
+                                .model_id
+                                .split_once('/')
+                                .is_some_and(|(_, ov_slug)| ov_slug.eq_ignore_ascii_case(slug)))
+                });
+                let Some(ov) = matched else {
+                    continue;
+                };
+                entry.is_overridden = true;
+                if let Some(ref dn) = ov.display_name {
+                    let trimmed = dn.trim();
+                    if !trimmed.is_empty() {
+                        entry.display_name = trimmed.to_string();
+                    }
+                }
+                if ov.context_length.is_some()
+                    || ov.max_input_tokens.is_some()
+                    || ov.max_output_tokens.is_some()
+                {
+                    let prev_ctx = entry
+                        .limit
+                        .as_ref()
+                        .and_then(|l| l.context)
+                        .or(entry.context_length);
+                    let prev_in = entry.limit.as_ref().and_then(|l| l.input);
+                    let prev_out = entry
+                        .limit
+                        .as_ref()
+                        .and_then(|l| l.output)
+                        .or(entry.max_output_tokens);
+                    let next_ctx = ov.context_length.or(prev_ctx);
+                    let next_in = ov.max_input_tokens.or(prev_in);
+                    let next_out = ov.max_output_tokens.or(prev_out);
+                    if ov.context_length.is_some() {
+                        entry.context_length = next_ctx;
+                    }
+                    if ov.max_output_tokens.is_some() {
+                        entry.max_output_tokens = next_out;
+                    }
+                    entry.limit = Some(ModelLimitInfo {
+                        context: next_ctx,
+                        input: next_in,
+                        output: next_out,
+                    });
+                }
+                if let Some(v) = ov.vision {
+                    entry.attachment = Some(v);
+                    let mods = entry
+                        .modalities
+                        .get_or_insert_with(|| vec!["text".to_string()]);
+                    if !mods.iter().any(|m| m == "text") {
+                        mods.insert(0, "text".to_string());
+                    }
+                    if v {
+                        if !mods.iter().any(|m| m == "image") {
+                            mods.push("image".to_string());
+                        }
+                    } else {
+                        mods.retain(|m| m != "image");
+                    }
+                }
+                if let Some(a) = ov.audio {
+                    let mods = entry
+                        .modalities
+                        .get_or_insert_with(|| vec!["text".to_string()]);
+                    if !mods.iter().any(|m| m == "text") {
+                        mods.insert(0, "text".to_string());
+                    }
+                    if a {
+                        if !mods.iter().any(|m| m == "audio") {
+                            mods.push("audio".to_string());
+                        }
+                    } else {
+                        mods.retain(|m| m != "audio");
+                    }
+                }
+                if let Some(r) = ov.reasoning {
+                    entry.reasoning = Some(r);
+                    if !r {
+                        entry.supported_levels.clear();
+                        entry.default_level = None;
+                    }
+                }
+                if let Some(t) = ov.tool_call {
+                    entry.tool_call = Some(t);
                 }
             }
         }
@@ -900,6 +1012,7 @@ impl ModelCatalogCache {
                         limit,
                         context_length,
                         max_output_tokens,
+                        is_overridden: false,
                     });
                 }
             }
@@ -1024,6 +1137,7 @@ impl ModelCatalogCache {
                     limit,
                     context_length: ctx,
                     max_output_tokens: out,
+                    is_overridden: false,
                 });
             }
         }
