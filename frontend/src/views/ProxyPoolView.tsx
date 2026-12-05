@@ -1,13 +1,17 @@
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useLiveClock } from "../hooks/useLiveClock";
 import {
   Activity,
   AlertTriangle,
+  Check,
   CheckSquare,
   Clock,
   Eye,
   EyeOff,
   Hash,
+  LayoutGrid,
+  List,
+  MoreVertical,
   Pencil,
   Plus,
   RefreshCw,
@@ -16,6 +20,7 @@ import {
   Trash2,
   Upload,
   X,
+  Zap,
 } from "lucide-react";
 import { TableSkeleton } from "../components/Skeleton";
 import {
@@ -47,6 +52,26 @@ function parseNodeIndex(name: string): number | null {
 function formatProxyTypeLabel(rawType: string): string {
   const clean = (rawType || "socks5").trim().toLowerCase();
   return clean === "shadowsocks" ? "SS" : clean.toUpperCase();
+}
+
+function formatProxyCardType(rawType: string, isDirect?: boolean): string {
+  if (isDirect) return "Direct";
+  const clean = (rawType || "socks5").trim().toLowerCase();
+  switch (clean) {
+    case "socks5":
+      return "Socks5";
+    case "socks4":
+      return "Socks4";
+    case "http":
+      return "Http";
+    case "https":
+      return "Https";
+    case "ss":
+    case "shadowsocks":
+      return "SS";
+    default:
+      return clean.charAt(0).toUpperCase() + clean.slice(1);
+  }
 }
 
 function LatencyCell({
@@ -141,6 +166,17 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search);
   const [filter, setFilter] = useState<ProxyFilter>("all");
+  const [viewMode, setViewMode] = useState<"list" | "card">(() => {
+    try {
+      const saved = localStorage.getItem("tesie_proxies_view");
+      if (saved === "card") return "card";
+    } catch {
+      // ignore
+    }
+    return "list";
+  });
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const PAGE_SIZE = 100;
   const [page, setPage] = useState(0);
 
@@ -205,6 +241,33 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   useEffect(() => {
     setIntervalInput(String(testIntervalSec || 15));
   }, [testIntervalSec]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoreMenuOpen(false);
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [moreMenuOpen]);
+
+  function handleChangeViewMode(next: "list" | "card") {
+    setViewMode(next);
+    try {
+      localStorage.setItem("tesie_proxies_view", next);
+    } catch {
+      // ignore
+    }
+  }
 
   // Selection is page-scoped: only the rows the user can actually see are kept.
   useEffect(() => {
@@ -500,126 +563,218 @@ export const ProxyPoolView = memo(function ProxyPoolView({
         </div>
       )}
 
-      {/* Unified Pool Header, Auto-Test Controls, Search & Table Surface */}
-      <Card noPadding className="overflow-hidden">
-        {/* Top Row: Calm Inline Pool Telemetry & Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)] tabular-nums">
-            <span className="text-sm font-semibold text-[var(--text-primary)]">
-              TesieCore Pool
-            </span>
-            <span>&middot;</span>
-            <span>
-              <span className="font-mono font-semibold text-[var(--success)]">
-                {healthyCount}
-              </span>{" "}
-              healthy
-            </span>
-            {timeoutCount > 0 && (
-              <>
-                <span>&middot;</span>
-                <span>
-                  <span className="font-mono font-semibold text-[var(--danger)]">
-                    {timeoutCount}
-                  </span>{" "}
-                  timeout
-                </span>
-              </>
-            )}
-            <span>&middot;</span>
-            <span className="font-mono">{distinctIps} IPs</span>
-            {avgDelay !== null && (
-              <>
-                <span>&middot;</span>
-                <span className="font-mono">{avgDelay}ms avg</span>
-              </>
-            )}
-            <span>&middot;</span>
-            <button
-              type="button"
-              onClick={onOpenProviders}
-              className="font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] hover:underline"
-            >
-              Provider routing
-            </button>
-          </div>
+      {/* Separate Pool Header & Expressive Pill Controls */}
+      <div className="tr-surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)] tabular-nums">
+          <span className="text-sm font-semibold text-[var(--text-primary)]">
+            TesieCore Pool
+          </span>
+          <span>&middot;</span>
+          <span>
+            <span className="font-mono font-semibold text-[var(--success)]">
+              {healthyCount}
+            </span>{" "}
+            healthy
+          </span>
+          {timeoutCount > 0 && (
+            <>
+              <span>&middot;</span>
+              <span>
+                <span className="font-mono font-semibold text-[var(--danger)]">
+                  {timeoutCount}
+                </span>{" "}
+                timeout
+              </span>
+            </>
+          )}
+          <span>&middot;</span>
+          <span className="font-mono">{distinctIps} IPs</span>
+          {avgDelay !== null && (
+            <>
+              <span>&middot;</span>
+              <span className="font-mono">{avgDelay}ms avg</span>
+            </>
+          )}
+          <span>&middot;</span>
+          <button
+            type="button"
+            onClick={onOpenProviders}
+            className="font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] hover:underline"
+          >
+            Provider routing
+          </button>
+        </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs">
-              <Clock className="h-3 w-3 text-[var(--text-muted)]" />
-              <span className="text-[11px] text-[var(--text-muted)]">Auto</span>
-              <input
-                type="number"
-                min={5}
-                max={3600}
-                value={intervalInput}
-                disabled={savingInterval}
-                onChange={(e) => setIntervalInput(e.target.value)}
-                onBlur={() => {
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Auto-test cadence pill */}
+          <div className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--bg-elevated)] px-3 text-xs">
+            <Clock className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <span className="text-[11px] text-[var(--text-muted)]">Auto</span>
+            <input
+              type="number"
+              min={5}
+              max={3600}
+              value={intervalInput}
+              disabled={savingInterval}
+              onChange={(e) => setIntervalInput(e.target.value)}
+              onBlur={() => {
+                const n = Number(intervalInput);
+                if (Number.isFinite(n) && n >= 5) {
+                  void applyInterval(n);
+                } else {
+                  setIntervalInput(String(testIntervalSec));
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
                   const n = Number(intervalInput);
                   if (Number.isFinite(n) && n >= 5) {
                     void applyInterval(n);
-                  } else {
-                    setIntervalInput(String(testIntervalSec));
                   }
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    const n = Number(intervalInput);
-                    if (Number.isFinite(n) && n >= 5) {
-                      void applyInterval(n);
-                    }
-                  }
-                }}
-                className="w-11 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.5 text-center font-mono text-[11px] text-[var(--text-primary)] tabular-nums focus:border-[var(--accent)] focus:outline-none"
-                aria-label="TesieCore auto-test interval in seconds"
+                }
+              }}
+              className="w-11 rounded-full bg-[var(--bg-surface)] px-1.5 py-0.5 text-center font-mono text-[11px] text-[var(--text-primary)] tabular-nums focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+              aria-label="TesieCore auto-test interval in seconds"
+            />
+            <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+              s
+              <AutoTestCountdown
+                lastAutoTestAt={lastAutoTestAt}
+                testIntervalSec={testIntervalSec}
               />
-              <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                s
-                <AutoTestCountdown
-                  lastAutoTestAt={lastAutoTestAt}
-                  testIntervalSec={testIntervalSec}
-                />
-              </span>
-            </div>
+            </span>
+          </div>
 
+          {/* Joined tonal pill group */}
+          <div className="inline-flex h-9 items-center rounded-full bg-[var(--bg-elevated)] p-1">
             {onNormalizeProxyNames && (summary?.total ?? 0) > 0 && (
-              <Button
-                variant="ghost"
-                size="sm"
+              <button
+                type="button"
                 disabled={normalizing}
                 onClick={() => void handleNormalizeNames()}
                 title="Re-sequence external proxy names to NODE - 1, NODE - 2…"
+                className="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.97] disabled:opacity-45"
               >
                 <Hash className="h-3.5 w-3.5" />
-                Re-number
-              </Button>
+                <span>Re-number</span>
+              </button>
             )}
 
-            <Button
-              variant="secondary"
-              size="sm"
+            <button
+              type="button"
               disabled={testingAll || (summary?.total ?? 0) === 0}
               onClick={() => void onTestAll()}
+              title="Run latency test across all proxies"
+              className="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.97] disabled:opacity-45"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${testingAll ? "animate-spin" : ""}`} />
-              {testingAll ? "Testing…" : "Test all"}
-            </Button>
+              {testingAll ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+              ) : (
+                <Zap className="h-3.5 w-3.5" />
+              )}
+              <span>{testingAll ? "Testing…" : "Test all"}</span>
+            </button>
 
-            <Button variant="secondary" size="sm" onClick={() => setImportOpen(true)}>
+            <button
+              type="button"
+              onClick={() => setImportOpen(true)}
+              title="Batch import proxy URLs"
+              className="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.97]"
+            >
               <Upload className="h-3.5 w-3.5" />
-              Import
-            </Button>
+              <span>Import</span>
+            </button>
+          </div>
 
-            <Button variant="primary" size="sm" onClick={openAddModal}>
-              <Plus className="h-3.5 w-3.5" />
-              Add proxy
-            </Button>
+          {/* Primary pill CTA */}
+          <button
+            type="button"
+            onClick={openAddModal}
+            className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 text-xs font-semibold text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.97]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>Add proxy</span>
+          </button>
+
+          {/* Circular overflow menu button */}
+          <div ref={moreMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setMoreMenuOpen((open) => !open)}
+              aria-expanded={moreMenuOpen}
+              aria-label="More pool actions"
+              title="More pool actions"
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96]"
+            >
+              <MoreVertical className="h-4 w-4" />
+            </button>
+
+            {moreMenuOpen && (
+              <div className="absolute right-0 z-30 mt-2 w-48 rounded-2xl bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)] ring-1 ring-[var(--border-subtle)]/80">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRevealUrls((r) => !r);
+                    setMoreMenuOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {revealUrls ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  <span>{revealUrls ? "Hide URLs" : "Show URLs"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleChangeViewMode(viewMode === "list" ? "card" : "list");
+                    setMoreMenuOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {viewMode === "list" ? (
+                    <LayoutGrid className="h-3.5 w-3.5" />
+                  ) : (
+                    <List className="h-3.5 w-3.5" />
+                  )}
+                  <span>{viewMode === "list" ? "Switch to Card view" : "Switch to List view"}</span>
+                </button>
+                {visible.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleSelectVisible();
+                      setMoreMenuOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <CheckSquare className="h-3.5 w-3.5" />
+                    <span>
+                      {allVisibleSelected
+                        ? "Clear page selection"
+                        : `Select page (${visible.length})`}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    onOpenProviders();
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Activity className="h-3.5 w-3.5" />
+                  <span>Provider routing</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
+      </div>
 
-        {/* Sub-Toolbar: Search, Filter & Details Toggle */}
-        <div className="mx-4 mb-2.5 flex flex-wrap items-center justify-between gap-2.5 rounded-xl bg-[var(--bg-elevated)]/65 px-3 py-2">
+      {/* Main Proxy Pool List / Cards Surface */}
+      <Card noPadding className="overflow-hidden">
+        {/* Sub-Toolbar: Search, Filter, Details & Card/List Toggle */}
+        <div className="mx-4 mt-4 mb-2.5 flex flex-wrap items-center justify-between gap-2.5 rounded-xl bg-[var(--bg-elevated)]/65 px-3 py-2">
           <div className="relative w-64 sm:w-80">
             <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
             <input
@@ -661,11 +816,11 @@ export const ProxyPoolView = memo(function ProxyPoolView({
               ))}
             </div>
 
-            <Button
-              variant="ghost"
-              size="sm"
+            <button
+              type="button"
               onClick={() => setRevealUrls((r) => !r)}
               title={revealUrls ? "Hide credentials & URLs" : "Show endpoint URLs"}
+              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-3 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               {revealUrls ? (
                 <>
@@ -678,7 +833,38 @@ export const ProxyPoolView = memo(function ProxyPoolView({
                   Show URLs
                 </>
               )}
-            </Button>
+            </button>
+
+            <div className="inline-flex rounded-full bg-[var(--bg-surface)] p-0.5">
+              <button
+                type="button"
+                onClick={() => handleChangeViewMode("list")}
+                aria-pressed={viewMode === "list"}
+                title="List view (Compact table rows)"
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                  viewMode === "list"
+                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <List className="h-3.5 w-3.5" />
+                List
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChangeViewMode("card")}
+                aria-pressed={viewMode === "card"}
+                title="Card view (Compact node cards)"
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                  viewMode === "card"
+                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                Cards
+              </button>
+            </div>
           </div>
         </div>
 
@@ -736,151 +922,269 @@ export const ProxyPoolView = memo(function ProxyPoolView({
           </div>
         ) : (
           <div
-            key={filter}
-            className="animate-tab-switch overflow-x-auto px-4 pb-4"
+            key={`${filter}-${viewMode}`}
+            className="animate-tab-switch px-4 pb-4"
           >
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="rounded-lg bg-[var(--bg-elevated)]/90 text-[11px] font-medium text-[var(--text-muted)]">
-                  <th className="w-9 py-2.5 pl-3 pr-1 first:rounded-l-lg">
-                    <input
-                      type="checkbox"
-                      checked={allVisibleSelected}
-                      onChange={toggleSelectVisible}
-                      aria-label="Select visible proxies"
-                      className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
-                    />
-                  </th>
-                  <th className="py-2.5 px-2">Name</th>
-                  <th className="py-2.5 px-3">Type</th>
-                  <th className="py-2.5 px-3">Endpoint / Egress IP</th>
-                  <th className="py-2.5 px-3 text-right">Latency</th>
-                  <th className="py-2.5 pl-3 pr-3 text-right last:rounded-r-lg">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="tabular-nums">
-                {visible.map((p, idx) => {
-                  const typeLabel = formatProxyTypeLabel(p.proxy_type);
+            {viewMode === "list" ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="rounded-lg bg-[var(--bg-elevated)]/90 text-[11px] font-medium text-[var(--text-muted)]">
+                      <th className="w-9 py-2.5 pl-3 pr-1 first:rounded-l-lg">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleSelected}
+                          onChange={toggleSelectVisible}
+                          aria-label="Select visible proxies"
+                          className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
+                        />
+                      </th>
+                      <th className="py-2.5 px-2">Name</th>
+                      <th className="py-2.5 px-3">Type</th>
+                      <th className="py-2.5 px-3">Endpoint / Egress IP</th>
+                      <th className="py-2.5 px-3 text-right">Latency</th>
+                      <th className="py-2.5 pl-3 pr-3 text-right last:rounded-r-lg">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="tabular-nums">
+                    {visible.map((p, idx) => {
+                      const typeLabel = formatProxyTypeLabel(p.proxy_type);
+                      const isTesting = testingId === p.id;
+                      const checked = selectedIds.has(p.id);
+                      const hostPort = p.host
+                        ? `${p.host}${p.port ? `:${p.port}` : ""}`
+                        : p.ip || "—";
+
+                      return (
+                        <tr
+                          key={p.id}
+                          className={`cv-row group tr-row-interactive ${
+                            checked
+                              ? "bg-[var(--accent-soft)]/30"
+                              : `hover:bg-[var(--bg-hover)]/70 ${idx % 2 === 1 ? "bg-[var(--bg-elevated)]/45" : ""}`
+                          }`}
+                        >
+                          <td className="py-2.5 pl-3 pr-1 first:rounded-l-lg">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleRow(p.id)}
+                              aria-label={`Select ${p.name}`}
+                              className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
+                            />
+                          </td>
+
+                          <td className="py-2.5 px-2">
+                            <div className="flex items-center gap-2.5">
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  p.alive ? "bg-[var(--success)]" : "bg-[var(--danger)]"
+                                }`}
+                                title={
+                                  p.alive
+                                    ? "Healthy in TesieCore"
+                                    : "Failed TesieCore check — bypassed until healthy"
+                                }
+                              />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono font-semibold text-[var(--text-primary)]">
+                                    {p.name}
+                                  </span>
+                                  {p.username && (
+                                    <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                                      · auth
+                                    </span>
+                                  )}
+                                </div>
+                                {revealUrls && (
+                                  <div className="mt-0.5 max-w-md truncate font-mono text-[11px] text-[var(--text-muted)]">
+                                    {maskProxyUrl(p.proxy_url)}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+
+                          <td className="py-2.5 px-3 font-mono text-[11px] whitespace-nowrap text-[var(--text-secondary)]">
+                            {typeLabel}
+                          </td>
+
+                          <td className="py-2.5 px-3 font-mono whitespace-nowrap">
+                            <div className="text-[var(--text-primary)]">{hostPort}</div>
+                            {p.egress_ip && p.egress_ip !== p.host && (
+                              <div className="text-[10px] text-[var(--text-muted)]">
+                                Exit {p.egress_ip}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                            <div>
+                              <LatencyCell alive={p.alive} latencyMs={p.latency_ms} />
+                            </div>
+                            {p.last_probed_at && (
+                              <div className="text-[10px] text-[var(--text-muted)]">
+                                {formatTimeAgo(p.last_probed_at, nowMs)}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="py-2.5 pl-3 pr-3 text-right whitespace-nowrap last:rounded-r-lg">
+                            <div className="inline-flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                disabled={isTesting}
+                                onClick={() => void handleTestSingle(p.id)}
+                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                                title="Run TesieCore latency test on this proxy"
+                              >
+                                <Activity
+                                  className={`h-3 w-3 ${isTesting ? "animate-pulse text-[var(--accent)]" : ""}`}
+                                />
+                                Test
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(p)}
+                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                                title="Edit proxy name, IP, port, type & credentials"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void onDeleteProxy(p.id, p.name)}
+                                className="rounded-md p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+                                title="Delete proxy from pool"
+                                aria-label={`Delete ${p.name}`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
+                {visible.map((p) => {
+                  const typeLabel = formatProxyCardType(p.proxy_type, p.is_direct);
                   const isTesting = testingId === p.id;
                   const checked = selectedIds.has(p.id);
                   const hostPort = p.host
                     ? `${p.host}${p.port ? `:${p.port}` : ""}`
                     : p.ip || "—";
 
+                  const latencyText = !p.alive
+                    ? "Failed"
+                    : p.latency_ms !== null && p.latency_ms > 0
+                      ? `${p.latency_ms} ms`
+                      : "Pending";
+                  const latencyColor = !p.alive
+                    ? "text-[var(--danger)]"
+                    : p.latency_ms === null || p.latency_ms <= 0
+                      ? "text-[var(--text-muted)]"
+                      : p.latency_ms >= 450
+                        ? "text-[var(--danger)]"
+                        : p.latency_ms >= 180
+                          ? "text-[var(--warning)]"
+                          : "text-[var(--success)]";
+
                   return (
-                    <tr
+                    <div
                       key={p.id}
-                      className={`cv-row group tr-row-interactive ${
+                      title={`${p.name} · ${hostPort}${p.egress_ip ? ` · Exit ${p.egress_ip}` : ""}`}
+                      className={`cv-row group relative flex flex-col justify-between gap-3 rounded-xl px-3.5 py-3 transition-colors duration-150 ${
                         checked
-                          ? "bg-[var(--accent-soft)]/30"
-                          : `hover:bg-[var(--bg-hover)]/70 ${idx % 2 === 1 ? "bg-[var(--bg-elevated)]/45" : ""}`
+                          ? "bg-[var(--accent-soft)]/30 ring-1 ring-[var(--accent)]/60"
+                          : "bg-[var(--bg-elevated)]/75 hover:bg-[var(--bg-hover)]/85"
                       }`}
                     >
-                      <td className="py-2.5 pl-3 pr-1 first:rounded-l-lg">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleRow(p.id)}
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => toggleRow(p.id)}
                           aria-label={`Select ${p.name}`}
-                          className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
-                        />
-                      </td>
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left focus:outline-none"
+                        >
+                          <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                            {p.name}
+                          </span>
+                        </button>
 
-                      <td className="py-2.5 px-2">
-                        <div className="flex items-center gap-2.5">
-                          <span
-                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                              p.alive ? "bg-[var(--success)]" : "bg-[var(--danger)]"
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <div className="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex">
+                            <button
+                              type="button"
+                              disabled={isTesting}
+                              onClick={() => void handleTestSingle(p.id)}
+                              className="rounded-full p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                              title="Test proxy latency"
+                              aria-label={`Test ${p.name}`}
+                            >
+                              <Zap
+                                className={`h-3 w-3 ${isTesting ? "animate-pulse text-[var(--accent)]" : ""}`}
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(p)}
+                              className="rounded-full p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                              title="Edit proxy"
+                              aria-label={`Edit ${p.name}`}
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void onDeleteProxy(p.id, p.name)}
+                              className="rounded-full p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+                              title="Delete proxy"
+                              aria-label={`Delete ${p.name}`}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => toggleRow(p.id)}
+                            aria-label={`Toggle select ${p.name}`}
+                            className={`flex h-4.5 w-4.5 items-center justify-center rounded-full transition-opacity ${
+                              checked
+                                ? "bg-[var(--text-secondary)] text-[var(--bg-canvas)] opacity-100"
+                                : "opacity-0 group-hover:opacity-70 hover:!opacity-100 bg-[var(--bg-surface)] text-[var(--text-muted)]"
                             }`}
-                            title={
-                              p.alive
-                                ? "Healthy in TesieCore"
-                                : "Failed TesieCore check — bypassed until healthy"
-                            }
-                          />
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-mono font-semibold text-[var(--text-primary)]">
-                                {p.name}
-                              </span>
-                              {p.username && (
-                                <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                                  · auth
-                                </span>
-                              )}
-                            </div>
-                            {revealUrls && (
-                              <div className="mt-0.5 max-w-md truncate font-mono text-[11px] text-[var(--text-muted)]">
-                                {maskProxyUrl(p.proxy_url)}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      </td>
-
-                      <td className="py-2.5 px-3 font-mono text-[11px] whitespace-nowrap text-[var(--text-secondary)]">
-                        {typeLabel}
-                      </td>
-
-                      <td className="py-2.5 px-3 font-mono whitespace-nowrap">
-                        <div className="text-[var(--text-primary)]">{hostPort}</div>
-                        {p.egress_ip && p.egress_ip !== p.host && (
-                          <div className="text-[10px] text-[var(--text-muted)]">
-                            Exit {p.egress_ip}
-                          </div>
-                        )}
-                      </td>
-
-                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                        <div>
-                          <LatencyCell alive={p.alive} latencyMs={p.latency_ms} />
-                        </div>
-                        {p.last_probed_at && (
-                          <div className="text-[10px] text-[var(--text-muted)]">
-                            {formatTimeAgo(p.last_probed_at, nowMs)}
-                          </div>
-                        )}
-                      </td>
-
-                      <td className="py-2.5 pl-3 pr-3 text-right whitespace-nowrap last:rounded-r-lg">
-                        <div className="inline-flex items-center gap-0.5">
-                          <button
-                            type="button"
-                            disabled={isTesting}
-                            onClick={() => void handleTestSingle(p.id)}
-                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] disabled:opacity-50"
-                            title="Run TesieCore latency test on this proxy"
                           >
-                            <Activity
-                              className={`h-3 w-3 ${isTesting ? "animate-pulse text-[var(--accent)]" : ""}`}
-                            />
-                            Test
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(p)}
-                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-                            title="Edit proxy name, IP, port, type & credentials"
-                          >
-                            <Pencil className="h-3 w-3" />
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void onDeleteProxy(p.id, p.name)}
-                            className="rounded-md p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
-                            title="Delete proxy from pool"
-                            aria-label={`Delete ${p.name}`}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            <Check className="h-3 w-3" />
                           </button>
                         </div>
-                      </td>
-                    </tr>
+                      </div>
+
+                      {revealUrls && (
+                        <div className="-mt-1 truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                          {p.proxy_url ? maskProxyUrl(p.proxy_url) : hostPort}
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+                        <span className="truncate text-[11.5px] text-[var(--text-muted)]">
+                          {typeLabel}
+                        </span>
+                        <span className={`font-mono text-[11.5px] font-medium ${latencyColor}`}>
+                          {latencyText}
+                        </span>
+                      </div>
+                    </div>
                   );
                 })}
-              </tbody>
-            </table>
+              </div>
+            )}
 
             {pageCount > 1 && (
               <div className="mt-3 flex items-center justify-between gap-3 pt-2 text-center">

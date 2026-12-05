@@ -199,13 +199,6 @@ function SidebarContent({
   onPrefetch,
   providersCount,
   combosCount,
-  coreOnline,
-  loading,
-  healthyProxiesCount,
-  timeoutProxiesCount,
-  totalExternalProxies,
-  avgProxyLatencyMs,
-  proxyTestIntervalSec,
 }: Omit<SidebarProps, "mobileOpen"> & { isMobile: boolean }) {
   const isCollapsed = !isMobile && collapsed;
   const [tooltip, setTooltip] = useState<FloatingTooltip | null>(null);
@@ -239,14 +232,10 @@ function SidebarContent({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isCollapsed]);
 
-  const poolSummaryTooltip = coreOnline
-    ? `Proxy Pool · Online (${healthyProxiesCount}/${totalExternalProxies} healthy)`
-    : "Proxy Pool · Offline";
-
   return (
     <div
       onScroll={clearTooltip}
-      className="flex h-full flex-col justify-between overflow-x-hidden overflow-y-auto px-2.5 py-3"
+      className="flex h-full flex-col overflow-x-hidden overflow-y-auto px-2.5 py-3"
     >
       <div>
         {/* Top Row: Collapse Toggle / Brand */}
@@ -394,79 +383,6 @@ function SidebarContent({
             </div>
           ))}
         </nav>
-      </div>
-
-      {/* Bottom TesieCore Live Proxy Pool Status */}
-      <div className="mt-3 border-t border-[var(--border-subtle)]/70 pt-3">
-        {isCollapsed ? (
-          <button
-            type="button"
-            onClick={() => {
-              clearTooltip();
-              onNavigate("/proxies");
-            }}
-            onMouseEnter={(e: MouseEvent<HTMLButtonElement>) =>
-              showTooltipFor(poolSummaryTooltip, e.currentTarget)
-            }
-            onMouseLeave={clearTooltip}
-            onFocus={(e: FocusEvent<HTMLButtonElement>) =>
-              showTooltipFor(poolSummaryTooltip, e.currentTarget)
-            }
-            onBlur={clearTooltip}
-            aria-label={poolSummaryTooltip}
-            className="relative flex h-11 w-12 items-center justify-center rounded-[10px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--sidebar-hover)] hover:text-[var(--text-primary)] active:scale-[0.98] motion-reduce:transition-none"
-          >
-            <Globe24Regular className="h-[22px] w-[22px]" aria-hidden="true" />
-            <span
-              aria-hidden="true"
-              className={`absolute right-2.5 top-2.5 h-2 w-2 rounded-full ring-2 ring-[var(--bg-sidebar)] ${
-                coreOnline ? "bg-[var(--success)]" : "bg-[var(--danger)]"
-              }`}
-            />
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => onNavigate("/proxies")}
-            title="View and manage global TesieCore proxy pool"
-            className="w-full space-y-2 rounded-[10px] bg-[var(--sidebar-hover)] px-3 py-2.5 text-left transition-colors hover:bg-[var(--sidebar-active)] active:scale-[0.99] motion-reduce:transition-none"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-                <span
-                  aria-hidden="true"
-                  className={`h-2 w-2 shrink-0 rounded-full ${
-                    coreOnline ? "bg-[var(--success)]" : "bg-[var(--danger)]"
-                  }`}
-                />
-                Proxy Pool
-              </span>
-              <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                {coreOnline ? "Online" : "Offline"}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 font-mono text-[11.5px] tabular-nums">
-              <span className="text-[var(--success)]">
-                {loading && totalExternalProxies === 0 ? "—" : `${healthyProxiesCount} ok`}
-              </span>
-              <span
-                className={
-                  timeoutProxiesCount > 0
-                    ? "text-[var(--danger)]"
-                    : "text-[var(--text-muted)]"
-                }
-              >
-                {loading && totalExternalProxies === 0 ? "—" : `${timeoutProxiesCount} err`}
-              </span>
-              <span className="text-[var(--text-muted)]">
-                {avgProxyLatencyMs !== null
-                  ? `${avgProxyLatencyMs}ms`
-                  : `${proxyTestIntervalSec}s`}
-              </span>
-            </div>
-          </button>
-        )}
       </div>
 
       {/* Unclipped floating tooltip for collapsed rail items */}
