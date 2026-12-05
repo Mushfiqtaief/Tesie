@@ -27,6 +27,7 @@ use tesie_store::combos::{CreateComboInput, UpdateComboInput};
 use tesie_store::connections::{CreateConnectionInput, UpdateConnectionInput};
 use tesie_store::custom_providers::{CreateCustomProviderInput, UpdateCustomProviderInput};
 use tesie_store::keys::{CreateApiKeyInput, UpdateApiKeyInput};
+use tesie_store::model_overrides::UpsertModelOverrideInput;
 use tesie_store::provider_configs::UpdateProviderConfigInput;
 use tesie_store::proxies::{CreateProxyInput, UpdateProxyInput};
 use tesie_store::quotas::UpdateIpQuotaLimitsInput;
@@ -66,6 +67,12 @@ pub fn admin_router(state: AdminState) -> Router {
         )
         .route("/providers/{id}/test", post(test_provider))
         .route("/providers/{id}/fetch-models", post(fetch_provider_models_handler))
+        .route(
+            "/providers/{id}/model-overrides",
+            get(list_provider_model_overrides)
+                .put(upsert_provider_model_override)
+                .delete(delete_provider_model_override),
+        )
         .route(
             "/custom-providers",
             get(list_custom_providers).post(create_custom_provider),
@@ -139,6 +146,20 @@ pub fn admin_router(state: AdminState) -> Router {
         .route(
             "/antigravity/accounts/{id}/refresh-quota",
             post(refresh_single_antigravity_quota),
+        )
+        .route("/codex/accounts", get(list_codex_accounts))
+        .route("/codex/oauth/start", post(start_codex_oauth))
+        .route("/codex/oauth/poll/{state}", get(poll_codex_oauth))
+        .route("/codex/oauth/complete", post(complete_codex_oauth))
+        .route("/codex/accounts/import", post(import_codex_account))
+        .route("/codex/quotas/refresh", post(refresh_codex_quotas))
+        .route(
+            "/codex/accounts/{id}/refresh-quota",
+            post(refresh_single_codex_quota),
+        )
+        .route(
+            "/codex/accounts/{id}/redeem-credit",
+            post(redeem_codex_credit),
         )
         .route("/connections", get(list_connections).post(create_connection))
         .route(
@@ -1483,6 +1504,142 @@ async fn refresh_single_antigravity_quota(
     })))
 }
 
+async fn list_codex_accounts(
+    State(state): State<AdminState>,
+) -> std::result::Result<Json<Value>, Response> {
+    let accounts = state.engine.codex().list_accounts().await.map_err(err_resp)?;
+    Ok(Json(json!({ "accounts": accounts })))
+}
+
+async fn start_codex_oauth(
+    State(state): State<AdminState>,
+) -> std::result::Result<Json<Value>, Response> {
+    let started = state.engine.codex().start_oauth().await.map_err(err_resp)?;
+    Ok(Json(json!(started)))
+}
+
+async fn poll_codex_oauth(
+    State(state): State<AdminState>,
+    Path(oauth_state): Path<String>,
+) -> std::result::Result<Json<Value>, Response> {
+    let Some(status) = state.engine.codex().poll_oauth(&oauth_state) else {
+        return Err(err_resp(TesRouteError::NotFound(
+            "OAuth state not found or expired".into(),
+        )));
+    };
+    Ok(Json(json!(status)))
+}
+
+#[derive(Deserialize)]
+struct CompleteCodexOAuthRequest {
+    callback_url: String,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    code_verifier: Option<String>,
+}
+
+async fn complete_codex_oauth(
+    State(state): State<AdminState>,
+    Json(req): Json<CompleteCodexOAuthRequest>,
+) -> std::result::Result<Json<Value>, Response> {
+    let conn = state
+        .engine
+        .codex()
+        .complete_oauth_manual(
+            &req.callback_url,
+            req.redirect_uri.as_deref(),
+            req.code_verifier.as_deref(),
+        )
+        .await
+        .map_err(err_resp)?;
+    let accounts = state.engine.codex().list_accounts().await.map_err(err_resp)?;
+    Ok(Json(json!({
+        "connection": RedactedConnection::from(conn),
+        "accounts": accounts
+    })))
+}
+
+#[derive(Deserialize)]
+struct ImportCodexAccountRequest {
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    email_hint: Option<String>,
+    refresh_token: String,
+}
+
+async fn import_codex_account(
+    State(state): State<AdminState>,
+    Json(req): Json<ImportCodexAccountRequest>,
+) -> std::result::Result<Json<Value>, Response> {
+    let conn = state
+        .engine
+        .codex()
+        .import_refresh_token(
+            req.label.as_deref(),
+            req.email_hint.as_deref(),
+            &req.refresh_token,
+        )
+        .await
+        .map_err(err_resp)?;
+    let accounts = state.engine.codex().list_accounts().await.map_err(err_resp)?;
+    Ok(Json(json!({
+        "connection": RedactedConnection::from(conn),
+        "accounts": accounts
+    })))
+}
+
+async fn refresh_codex_quotas(
+    State(state): State<AdminState>,
+) -> std::result::Result<Json<Value>, Response> {
+    let refreshed = state
+        .engine
+        .codex()
+        .refresh_all_account_quotas()
+        .await
+        .map_err(err_resp)?;
+    let accounts = state.engine.codex().list_accounts().await.map_err(err_resp)?;
+    Ok(Json(json!({
+        "refreshed": refreshed,
+        "accounts": accounts
+    })))
+}
+
+async fn refresh_single_codex_quota(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, Response> {
+    let quota = state
+        .engine
+        .codex()
+        .refresh_single_account_quota(&id)
+        .await
+        .map_err(err_resp)?;
+    let accounts = state.engine.codex().list_accounts().await.map_err(err_resp)?;
+    Ok(Json(json!({
+        "quota": quota,
+        "accounts": accounts
+    })))
+}
+
+async fn redeem_codex_credit(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, Response> {
+    let quota = state
+        .engine
+        .codex()
+        .redeem_reset_credit(&id)
+        .await
+        .map_err(err_resp)?;
+    let accounts = state.engine.codex().list_accounts().await.map_err(err_resp)?;
+    Ok(Json(json!({
+        "quota": quota,
+        "accounts": accounts
+    })))
+}
+
 async fn list_connections(
     State(state): State<AdminState>,
 ) -> std::result::Result<Json<Value>, Response> {
@@ -1740,8 +1897,12 @@ async fn get_topology(
         oc_cfg_res,
         ag_cfg_res,
         ovh_cfg_res,
+        openai_cfg_res,
+        codex_cfg_res,
         usage_res,
         ag_accounts_res,
+        openai_conns_res,
+        codex_accounts_res,
         combos_res,
         custom_providers_res,
     ) = tokio::join!(
@@ -1751,8 +1912,12 @@ async fn get_topology(
         async { state.store.provider_configs().get_or_default("opencode").await },
         async { state.store.provider_configs().get_or_default("antigravity").await },
         async { state.store.provider_configs().get_or_default("ovh").await },
+        async { state.store.provider_configs().get_or_default("openai").await },
+        async { state.store.provider_configs().get_or_default("codex").await },
         async { state.store.usage().summarize_usage_for_period("24h", 15).await },
         state.engine.antigravity().list_accounts_with_partitions(),
+        async { state.store.connections().list_for_provider("openai").await },
+        state.engine.codex().list_accounts(),
         async { state.store.combos().list_combos().await },
         async { state.store.custom_providers().list().await },
     );
@@ -1778,8 +1943,12 @@ async fn get_topology(
         routing_strategy: "round-robin".into(),
         updated_at: now_ts,
     });
+    let openai_cfg = openai_cfg_res.map_err(err_resp)?;
+    let codex_cfg = codex_cfg_res.map_err(err_resp)?;
     let usage = usage_res.map_err(err_resp)?;
     let ag_accounts = ag_accounts_res.unwrap_or_default();
+    let openai_conns = openai_conns_res.unwrap_or_default();
+    let codex_accounts = codex_accounts_res.unwrap_or_default();
     let combos = combos_res.unwrap_or_default();
     let custom_providers = custom_providers_res.unwrap_or_default();
 
@@ -1877,7 +2046,7 @@ async fn get_topology(
             "name": "Antigravity",
             "color": "#38BDF8",
             "logo": "/providers/antigravity.png",
-            "enabled": ag_cfg.enabled && !ag_accounts.is_empty(),
+            "enabled": ag_cfg.enabled,
             "quota_strategy": "account",
             "selection_strategy": normalize_routing_strategy(&ag_cfg.routing_strategy, default_routing_strategy_for("antigravity")),
             "proxy_mode": ag_cfg.proxy_mode,
@@ -1908,6 +2077,62 @@ async fn get_topology(
         "total_requests": ovh_usage.map(|x| x.total_requests).unwrap_or(0),
         "total_tokens": ovh_usage.map(|x| x.total_tokens).unwrap_or(0),
         "avg_tokens_per_sec": ovh_usage.map(|x| x.avg_tokens_per_sec).unwrap_or(0.0)
+    }));
+
+    let openai_usage = usage.by_provider.iter().find(|p| p.provider_id == "openai");
+    let openai_active = openai_conns
+        .iter()
+        .filter(|c| {
+            c.enabled
+                && c.api_key.as_deref().map_or(false, |k| !k.trim().is_empty())
+                && c.cooldown_until.map_or(true, |cd| cd <= now_ts)
+        })
+        .count();
+    let openai_cooling = openai_conns
+        .iter()
+        .filter(|c| c.enabled && c.cooldown_until.map_or(false, |cd| cd > now_ts))
+        .count();
+
+    providers.push(json!({
+        "id": "openai",
+        "name": "OpenAI",
+        "color": "#10A37F",
+        "logo": "/providers/openai.png",
+        "enabled": openai_cfg.enabled,
+        "quota_strategy": "api_key",
+        "selection_strategy": normalize_routing_strategy(&openai_cfg.routing_strategy, default_routing_strategy_for("openai")),
+        "proxy_mode": openai_cfg.proxy_mode,
+        "active_units": openai_active,
+        "cooling_units": openai_cooling,
+        "total_requests": openai_usage.map(|x| x.total_requests).unwrap_or(0),
+        "total_tokens": openai_usage.map(|x| x.total_tokens).unwrap_or(0),
+        "avg_tokens_per_sec": openai_usage.map(|x| x.avg_tokens_per_sec).unwrap_or(0.0)
+    }));
+
+    let codex_usage = usage.by_provider.iter().find(|p| p.provider_id == "codex");
+    let codex_active = codex_accounts
+        .iter()
+        .filter(|a| a.enabled && a.status == "ready")
+        .count();
+    let codex_cooling = codex_accounts
+        .iter()
+        .filter(|a| a.enabled && a.status == "cooling")
+        .count();
+
+    providers.push(json!({
+        "id": "codex",
+        "name": "OpenAI Codex",
+        "color": "#10A37F",
+        "logo": "/providers/codex.png",
+        "enabled": codex_cfg.enabled,
+        "quota_strategy": "account",
+        "selection_strategy": normalize_routing_strategy(&codex_cfg.routing_strategy, default_routing_strategy_for("codex")),
+        "proxy_mode": codex_cfg.proxy_mode,
+        "active_units": codex_active,
+        "cooling_units": codex_cooling,
+        "total_requests": codex_usage.map(|x| x.total_requests).unwrap_or(0),
+        "total_tokens": codex_usage.map(|x| x.total_tokens).unwrap_or(0),
+        "avg_tokens_per_sec": codex_usage.map(|x| x.avg_tokens_per_sec).unwrap_or(0.0)
     }));
 
     for cp in custom_providers {
@@ -2153,10 +2378,75 @@ async fn get_provider_quotas(
         "refreshed_at": now
     }));
 
+    let codex_accounts = state
+        .engine
+        .codex()
+        .list_accounts()
+        .await
+        .unwrap_or_default();
+
+    if !codex_accounts.is_empty() {
+        let codex_cfg = state
+            .store
+            .provider_configs()
+            .get_or_default("codex")
+            .await
+            .unwrap_or_else(|_| tesie_core::ProviderConfig {
+                provider_id: "codex".into(),
+                enabled: true,
+                proxy_mode: "all".into(),
+                selected_proxy_ids: Vec::new(),
+                window_duration_ms: 60_000,
+                max_requests_per_window: None,
+                max_tokens_per_window: None,
+                session_ttl_ms: 14_400_000,
+                thinking_level: "auto".into(),
+                max_attempts: None,
+                probe_enabled: true,
+                probe_interval_sec: 60,
+                routing_strategy: "round-robin".into(),
+                updated_at: now,
+            });
+        let codex_strategy = normalize_routing_strategy(
+            &codex_cfg.routing_strategy,
+            default_routing_strategy_for("codex"),
+        );
+        let codex_active = codex_accounts
+            .iter()
+            .filter(|a| a.enabled && a.status == "ready")
+            .count();
+        let codex_cooling = codex_accounts
+            .iter()
+            .filter(|a| a.enabled && a.status == "cooling")
+            .count();
+
+        providers.push(json!({
+            "id": "codex",
+            "name": "OpenAI Codex",
+            "description": "Per-account rate limit and quota tracking via ChatGPT backend API (5-hour rolling session limit, weekly quota, and reset credits).",
+            "strategy": "account",
+            "selection_strategy": codex_strategy,
+            "routing_strategy": codex_strategy,
+            "unit_label": "Account",
+            "active_count": codex_active,
+            "cooling_count": codex_cooling,
+            "probed_count": codex_accounts.len(),
+            "quotas_count": codex_accounts.len(),
+            "proxy_mode": codex_cfg.proxy_mode,
+            "window_duration_ms": codex_cfg.window_duration_ms,
+            "probe_enabled": codex_cfg.probe_enabled,
+            "probe_interval_sec": codex_cfg.probe_interval_sec,
+            "probe_status": json!({ "status": "idle" }),
+            "refresh_interval_sec": codex_cfg.probe_interval_sec,
+            "refreshed_at": now
+        }));
+    }
+
     Ok(Json(json!({
         "providers": providers,
         "antigravity_accounts": ag_accounts,
         "antigravity_probe_status": ag_probe,
+        "codex_accounts": codex_accounts,
         "refreshed_at": now,
         "refresh_interval_sec": oc_cfg.probe_interval_sec
     })))
@@ -2171,8 +2461,12 @@ async fn list_providers(
         oc_cfg_res,
         ag_cfg_res,
         ovh_cfg_res,
+        openai_cfg_res,
+        codex_cfg_res,
         mihomo_states_res,
         ag_accounts_res,
+        openai_conns_res,
+        codex_accounts_res,
         all_models,
         custom_providers_res,
     ) = tokio::join!(
@@ -2180,8 +2474,12 @@ async fn list_providers(
         async { state.store.provider_configs().get_or_default("opencode").await },
         async { state.store.provider_configs().get_or_default("antigravity").await },
         async { state.store.provider_configs().get_or_default("ovh").await },
+        async { state.store.provider_configs().get_or_default("openai").await },
+        async { state.store.provider_configs().get_or_default("codex").await },
         state.mihomo.fetch_proxy_states(),
         state.engine.antigravity().list_accounts_with_partitions(),
+        async { state.store.connections().list_for_provider("openai").await },
+        state.engine.codex().list_accounts(),
         state.catalog.list_models(
             &state.store,
             Some(&state.mihomo),
@@ -2195,12 +2493,16 @@ async fn list_providers(
     let oc_cfg = oc_cfg_res.map_err(err_resp)?;
     let ag_cfg = ag_cfg_res.map_err(err_resp)?;
     let ovh_cfg = ovh_cfg_res.map_err(err_resp)?;
+    let openai_cfg = openai_cfg_res.map_err(err_resp)?;
+    let codex_cfg = codex_cfg_res.map_err(err_resp)?;
     let mihomo_states = mihomo_states_res.ok();
     let ag_accounts = ag_accounts_res.unwrap_or_default();
+    let openai_conns = openai_conns_res.unwrap_or_default();
+    let codex_accounts = codex_accounts_res.unwrap_or_default();
     let custom_providers = custom_providers_res.map_err(err_resp)?;
 
     // Load the pool once and derive every provider view from it. Each
-    // list_for_provider_config call scanned all 12k rows, and this ran it three
+    // list_for_provider_config call scanned all 12k rows, and this ran it five
     // times plus once more inside the quota listing.
     let full_pool = state
         .store
@@ -2211,6 +2513,8 @@ async fn list_providers(
     let oc_proxies = proxies_for_cfg(&full_pool, &oc_cfg);
     let ag_proxies = proxies_for_cfg(&full_pool, &ag_cfg);
     let ovh_proxies = proxies_for_cfg(&full_pool, &ovh_cfg);
+    let openai_proxies = proxies_for_cfg(&full_pool, &openai_cfg);
+    let codex_proxies = proxies_for_cfg(&full_pool, &codex_cfg);
     let quotas = state
         .store
         .quotas()
@@ -2380,6 +2684,121 @@ async fn list_providers(
         "models": ovh_models
     }));
 
+    let (openai_healthy, openai_unhealthy) = count_health(&openai_proxies);
+    let openai_strategy = normalize_routing_strategy(
+        &openai_cfg.routing_strategy,
+        default_routing_strategy_for("openai"),
+    );
+    let openai_models: Vec<String> = all_models
+        .iter()
+        .filter(|m| m.owned_by == "openai")
+        .map(|m| {
+            if m.id.contains('/') {
+                m.id.clone()
+            } else {
+                format!("openai/{}", m.id)
+            }
+        })
+        .collect();
+
+    let openai_active = openai_conns
+        .iter()
+        .filter(|c| {
+            c.enabled
+                && c.api_key.as_deref().map_or(false, |k| !k.trim().is_empty())
+                && c.cooldown_until.map_or(true, |cd| cd <= now)
+        })
+        .count();
+    let openai_cooling = openai_conns
+        .iter()
+        .filter(|c| c.enabled && c.cooldown_until.map_or(false, |cd| cd > now))
+        .count();
+
+    let redacted_openai_conns: Vec<RedactedConnection> = openai_conns
+        .into_iter()
+        .map(RedactedConnection::from)
+        .collect();
+
+    providers.push(json!({
+        "id": "openai",
+        "name": "OpenAI",
+        "prefix": "openai",
+        "category": "apikey",
+        "is_custom": false,
+        "auth_type": "apikey",
+        "logo": "/providers/openai.png",
+        "color": "#10A37F",
+        "description": "Official OpenAI API gateway with multi-key round-robin pooling, proxy routing, and direct streaming.",
+        "config": openai_cfg,
+        "selection_strategy": openai_strategy,
+        "routing_strategy": openai_strategy,
+        "quota_tracking": "per_key",
+        "quota_refresh_interval_sec": openai_cfg.probe_interval_sec,
+        "proxy_test_interval_sec": settings.proxy_test_interval_sec,
+        "health_source": "tesie-core",
+        "healthy_proxies": openai_healthy,
+        "unhealthy_proxies": openai_unhealthy,
+        "active_units": openai_active,
+        "cooling_units": openai_cooling,
+        "total_units": redacted_openai_conns.len(),
+        "connections": redacted_openai_conns,
+        "refreshed_at": now,
+        "models": openai_models
+    }));
+
+    let (codex_healthy, codex_unhealthy) = count_health(&codex_proxies);
+    let codex_strategy = normalize_routing_strategy(
+        &codex_cfg.routing_strategy,
+        default_routing_strategy_for("codex"),
+    );
+    let codex_models: Vec<String> = all_models
+        .iter()
+        .filter(|m| m.owned_by == "codex")
+        .map(|m| {
+            if m.id.contains('/') {
+                m.id.clone()
+            } else {
+                format!("codex/{}", m.id)
+            }
+        })
+        .collect();
+
+    let codex_active = codex_accounts
+        .iter()
+        .filter(|a| a.enabled && a.status == "ready")
+        .count();
+    let codex_cooling = codex_accounts
+        .iter()
+        .filter(|a| a.enabled && a.status == "cooling")
+        .count();
+
+    providers.push(json!({
+        "id": "codex",
+        "name": "OpenAI Codex",
+        "prefix": "codex",
+        "category": "oauth",
+        "is_custom": false,
+        "auth_type": "oauth",
+        "logo": "/providers/codex.png",
+        "color": "#10A37F",
+        "description": "ChatGPT OAuth Codex provider with PKCE flow, multi-account rotation, automatic token refresh, and responses streaming.",
+        "config": codex_cfg,
+        "selection_strategy": codex_strategy,
+        "routing_strategy": codex_strategy,
+        "quota_tracking": "per_account",
+        "quota_refresh_interval_sec": 60,
+        "proxy_test_interval_sec": settings.proxy_test_interval_sec,
+        "health_source": "tesie-core",
+        "healthy_proxies": codex_healthy,
+        "unhealthy_proxies": codex_unhealthy,
+        "active_units": codex_active,
+        "cooling_units": codex_cooling,
+        "total_units": codex_accounts.len(),
+        "accounts": codex_accounts,
+        "refreshed_at": now,
+        "models": codex_models
+    }));
+
     for cp in custom_providers {
         let mut cp_cfg = state
             .store
@@ -2461,7 +2880,7 @@ async fn update_provider_config(
     Path(id): Path<String>,
     Json(input): Json<UpdateProviderConfigInput>,
 ) -> std::result::Result<Json<Value>, Response> {
-    let custom_match = if id != "opencode" && id != "antigravity" && id != "ovh" {
+    let custom_match = if id != "opencode" && id != "antigravity" && id != "ovh" && id != "openai" && id != "codex" {
         state
             .store
             .custom_providers()
@@ -2472,7 +2891,7 @@ async fn update_provider_config(
         None
     };
 
-    if id != "opencode" && id != "antigravity" && id != "ovh" && custom_match.is_none() {
+    if id != "opencode" && id != "antigravity" && id != "ovh" && id != "openai" && id != "codex" && custom_match.is_none() {
         return Err(err_resp(TesRouteError::NotFound(format!(
             "provider '{id}' not found"
         ))));
@@ -2506,11 +2925,92 @@ async fn update_provider_config(
     Ok(Json(json!({ "config": updated })))
 }
 
+async fn ensure_provider_exists(state: &AdminState, id: &str) -> std::result::Result<(), Response> {
+    if matches!(
+        id,
+        "opencode" | "antigravity" | "ovh" | "openai" | "codex"
+    ) {
+        return Ok(());
+    }
+    let custom_match = state
+        .store
+        .custom_providers()
+        .get(id)
+        .await
+        .map_err(err_resp)?;
+    if custom_match.is_none() {
+        return Err(err_resp(TesRouteError::NotFound(format!(
+            "provider '{id}' not found"
+        ))));
+    }
+    Ok(())
+}
+
+async fn list_provider_model_overrides(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, Response> {
+    ensure_provider_exists(&state, &id).await?;
+    let overrides = state
+        .store
+        .model_overrides()
+        .list_for_provider(&id)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "overrides": overrides })))
+}
+
+async fn upsert_provider_model_override(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(input): Json<UpsertModelOverrideInput>,
+) -> std::result::Result<Json<Value>, Response> {
+    ensure_provider_exists(&state, &id).await?;
+    let saved = state
+        .store
+        .model_overrides()
+        .upsert(&id, input)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "override": saved })))
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteModelOverrideQuery {
+    #[serde(default)]
+    model_id: Option<String>,
+}
+
+async fn delete_provider_model_override(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Query(query): Query<DeleteModelOverrideQuery>,
+) -> std::result::Result<Json<Value>, Response> {
+    ensure_provider_exists(&state, &id).await?;
+    if let Some(model_id) = query.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let deleted = state
+            .store
+            .model_overrides()
+            .delete(&id, model_id)
+            .await
+            .map_err(err_resp)?;
+        Ok(Json(json!({ "deleted": deleted })))
+    } else {
+        let deleted_count = state
+            .store
+            .model_overrides()
+            .delete_for_provider(&id)
+            .await
+            .map_err(err_resp)?;
+        Ok(Json(json!({ "deleted_count": deleted_count })))
+    }
+}
+
 async fn test_provider(
     State(state): State<AdminState>,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, Response> {
-    let custom_match = if id != "opencode" && id != "antigravity" && id != "ovh" {
+    let custom_match = if id != "opencode" && id != "antigravity" && id != "ovh" && id != "openai" && id != "codex" {
         state
             .store
             .custom_providers()
@@ -2521,7 +3021,7 @@ async fn test_provider(
         None
     };
 
-    if id != "opencode" && id != "antigravity" && id != "ovh" && custom_match.is_none() {
+    if id != "opencode" && id != "antigravity" && id != "ovh" && id != "openai" && id != "codex" && custom_match.is_none() {
         return Err(err_resp(TesRouteError::NotFound(format!(
             "provider '{id}' not found"
         ))));
@@ -2596,6 +3096,136 @@ async fn test_provider(
                 "message": e.to_string()
             }))),
         };
+    }
+
+    if id == "openai" {
+        let conns = state
+            .store
+            .connections()
+            .list_for_provider("openai")
+            .await
+            .map_err(err_resp)?;
+        let active_key = conns
+            .into_iter()
+            .find(|c| c.enabled && c.api_key.as_deref().map_or(false, |k| !k.trim().is_empty()));
+        let Some(conn) = active_key else {
+            return Ok(Json(json!({
+                "ok": false,
+                "provider_id": id,
+                "latency_ms": now_ms() - started,
+                "message": "No active OpenAI API keys configured. Please add an API key first."
+            })));
+        };
+
+        let api_key = conn.api_key.unwrap_or_default();
+        let auth_data: Option<serde_json::Value> = conn
+            .auth_data_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
+        let base_url = auth_data
+            .as_ref()
+            .and_then(|v| v.get("base_url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("https://api.openai.com/v1")
+            .trim_end_matches('/');
+
+        let test_url = format!("{base_url}/models");
+
+        let proxies = state
+            .store
+            .proxies()
+            .list_for_provider_config(&cfg)
+            .await
+            .map_err(err_resp)?;
+        let proxy_name = proxies.first().map(|p| p.name.clone()).unwrap_or_else(|| "DIRECT".to_string());
+
+        let resp = state
+            .mihomo
+            .relay(RelayRequest {
+                target_url: test_url,
+                proxy_name: proxy_name.clone(),
+                method: "GET".to_string(),
+                fingerprint: "standard".to_string(),
+                timeout_ms: 10000,
+                upstream_authorization: Some(format!("Bearer {api_key}")),
+                headers: vec![("Accept".into(), "application/json".into())],
+                body: Bytes::new(),
+            })
+            .await;
+
+        let latency = (now_ms() - started).max(1);
+        return match resp {
+            Ok(r) if r.status().is_success() => {
+                let text = r.text().await.unwrap_or_default();
+                let model_count = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("data").and_then(|d| d.as_array().map(|a| a.len())));
+                let msg = match model_count {
+                    Some(c) => format!("OpenAI API key verified ({c} models available, via {proxy_name} in {latency}ms)"),
+                    None => format!("OpenAI API key verified (via {proxy_name} in {latency}ms)"),
+                };
+                Ok(Json(json!({
+                    "ok": true,
+                    "provider_id": id,
+                    "proxy": proxy_name,
+                    "latency_ms": latency,
+                    "message": msg
+                })))
+            }
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let err_txt = r.text().await.unwrap_or_default();
+                let msg = if status == 401 {
+                    "Invalid OpenAI API key (HTTP 401 Unauthorized)".into()
+                } else if status == 429 {
+                    "OpenAI rate limit (HTTP 429 Too Many Requests)".into()
+                } else {
+                    format!("OpenAI returned HTTP {status}: {}", err_txt.chars().take(120).collect::<String>())
+                };
+                Ok(Json(json!({
+                    "ok": false,
+                    "provider_id": id,
+                    "latency_ms": latency,
+                    "message": msg
+                })))
+            }
+            Err(e) => Ok(Json(json!({
+                "ok": false,
+                "provider_id": id,
+                "latency_ms": latency,
+                "message": format!("Connection test failed: {e}")
+            }))),
+        };
+    }
+
+    if id == "codex" {
+        let accounts = state
+            .engine
+            .codex()
+            .list_accounts()
+            .await
+            .map_err(err_resp)?;
+        let ready_acc = accounts.iter().find(|a| a.enabled && a.status == "ready");
+        let Some(acc) = ready_acc else {
+            let msg = if accounts.is_empty() {
+                "No OpenAI Codex accounts connected. Connect your ChatGPT account via OAuth first."
+            } else {
+                "All connected OpenAI Codex accounts are disabled or currently cooling down."
+            };
+            return Ok(Json(json!({
+                "ok": false,
+                "provider_id": id,
+                "latency_ms": now_ms() - started,
+                "message": msg
+            })));
+        };
+
+        return Ok(Json(json!({
+            "ok": true,
+            "provider_id": id,
+            "latency_ms": (now_ms() - started).max(1),
+            "message": format!("OpenAI Codex active ({} account(s) connected, ready: {})", accounts.len(), acc.name)
+        })));
     }
 
     if let Some(cp) = custom_match {
