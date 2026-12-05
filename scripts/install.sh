@@ -138,20 +138,29 @@ bold "Installing Tesie ($OS_TAG/$ARCH_TAG)..."
 INSTALLED_VIA_ARCHIVE=0
 if [ "$FROM_SOURCE" != "1" ] && [ "$REPO" != "OWNER/Tesie" ]; then
   if [ "$VERSION" = "latest" ]; then
-    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+    CANDIDATE_URLS=(
+      "https://github.com/${REPO}/releases/latest/download"
+      "https://github.com/${REPO}/releases/download/nightly"
+    )
   else
-    BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+    CANDIDATE_URLS=("https://github.com/${REPO}/releases/download/${VERSION}")
   fi
 
-  info "Checking prebuilt release: $BASE_URL/$ARCHIVE_NAME"
-  if fetch_file "$BASE_URL/$ARCHIVE_NAME" "$TMP_DIR/$ARCHIVE_NAME" 2>/dev/null; then
-    if fetch_file "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 2>/dev/null; then
-      verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$TMP_DIR/$ARCHIVE_NAME"
+  for BASE_URL in "${CANDIDATE_URLS[@]}"; do
+    info "Checking prebuilt release: $BASE_URL/$ARCHIVE_NAME"
+    rm -f "$TMP_DIR/$ARCHIVE_NAME" "$TMP_DIR/SHA256SUMS.txt"
+    if fetch_file "$BASE_URL/$ARCHIVE_NAME" "$TMP_DIR/$ARCHIVE_NAME" 2>/dev/null; then
+      if fetch_file "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 2>/dev/null; then
+        verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$TMP_DIR/$ARCHIVE_NAME"
+      fi
+      tar -xzf "$TMP_DIR/$ARCHIVE_NAME" -C "$STAGE_DIR"
+      INSTALLED_VIA_ARCHIVE=1
+      ok "Downloaded prebuilt $ARCHIVE_NAME"
+      break
     fi
-    tar -xzf "$TMP_DIR/$ARCHIVE_NAME" -C "$STAGE_DIR"
-    INSTALLED_VIA_ARCHIVE=1
-    ok "Downloaded prebuilt $ARCHIVE_NAME"
-  else
+  done
+
+  if [ "$INSTALLED_VIA_ARCHIVE" -eq 0 ]; then
     warn "Prebuilt release '$ARCHIVE_NAME' not found yet; falling back to source build."
   fi
 fi

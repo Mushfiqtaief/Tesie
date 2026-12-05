@@ -12,7 +12,7 @@ Token Saver compression, and a live React + Carbon telemetry dashboard.
 
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-0EA5E9?style=flat-square&logo=apple&logoColor=white)](#install-on-macos)
 [![Linux](https://img.shields.io/badge/Linux-x64%20%26%20ARM64-0284C7?style=flat-square&logo=linux&logoColor=white)](#install-on-linux-any-distro)
-[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0369A1?style=flat-square&logo=windows&logoColor=white)](#install-on-windows)
+[![Windows](https://img.shields.io/badge/Windows-x64%20%26%20ARM64-0369A1?style=flat-square&logo=windows&logoColor=white)](#install-on-windows)
 [![Docker](https://img.shields.io/badge/Docker-Multi--arch%20ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](#run-with-docker-or-docker-compose)
 [![Rust](https://img.shields.io/badge/Rust-Axum%20%2B%20SQLite-1E293B?style=flat-square&logo=rust)](#architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)](LICENSE)
@@ -83,6 +83,8 @@ scripts/              Cross-platform 1-line installers (`install.sh` & `install.
 
 ## Quick Install
 
+Prebuilt release binaries with SHA-256 verification are automatically compiled by **GitHub Actions** for **macOS (`arm64`, `x64`)**, **Linux (`x64`, `arm64`)**, and **Windows (`x64`, `arm64`)** on every push to `main` (`nightly` rolling release) and every `v*` release tag — no local Rust, Go, or Node toolchain required.
+
 ### Install on macOS
 
 Supports **Apple Silicon (`arm64` — M1/M2/M3/M4)** and **Intel (`x64`)**.
@@ -133,7 +135,7 @@ tesie start --open
 
 ### Install on Windows
 
-Supports **Windows 10 / 11 (x64)** with native system tray icon and auto-start support.
+Supports **Windows 10 / 11 (`x64` &amp; `ARM64`)** with native system tray icon and auto-start support.
 
 #### Option A — 1-line PowerShell installer
 
@@ -143,7 +145,7 @@ irm "https://raw.githubusercontent.com/Mushfiqtaief/Tesie/main/scripts/install.p
 
 #### Option B — Manual `.zip` install (Windows)
 
-1. Download `tesie-windows-x64.zip` from **GitHub Releases**.
+1. Download `tesie-windows-x64.zip` or `tesie-windows-arm64.zip` from **GitHub Releases**.
 2. Extract it to `%LOCALAPPDATA%\Tesie\`.
 3. Run in PowerShell:
 

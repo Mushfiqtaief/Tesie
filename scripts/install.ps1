@@ -75,40 +75,66 @@ function Build-FromSource([string]$SrcRoot) {
 }
 
 try {
-    Write-Host "Installing Tesie (windows/x64)..." -ForegroundColor White
+    $ArchTag = $null
+    try {
+        $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+        if ($osArch -eq "Arm64") {
+            $ArchTag = "arm64"
+        } elseif ($osArch -eq "X64") {
+            $ArchTag = "x64"
+        }
+    } catch {}
+    if (-not $ArchTag) {
+        $procArch = @($env:PROCESSOR_ARCHITEW6432, $env:PROCESSOR_ARCHITECTURE) | Where-Object { $_ } | Select-Object -First 1
+        $ArchTag = if ($procArch -match "ARM64") { "arm64" } else { "x64" }
+    }
+
+    Write-Host "Installing Tesie (windows/$ArchTag)..." -ForegroundColor White
 
     $Downloaded = $false
     if (-not $UseSource -and $Repo -ne "OWNER/Tesie") {
-        $BaseUrl = if ($Version -eq "latest") {
-            "https://github.com/$Repo/releases/latest/download"
+        $CandidateUrls = if ($Version -eq "latest") {
+            @(
+                "https://github.com/$Repo/releases/latest/download",
+                "https://github.com/$Repo/releases/download/nightly"
+            )
         } else {
-            "https://github.com/$Repo/releases/download/$Version"
+            @("https://github.com/$Repo/releases/download/$Version")
         }
-        $ZipName = "tesie-windows-x64.zip"
+        $ZipName = "tesie-windows-$ArchTag.zip"
         $ZipPath = Join-Path $TempRoot $ZipName
 
-        Write-Step "Downloading $BaseUrl/$ZipName..."
-        try {
-            Invoke-WebRequest -Uri "$BaseUrl/$ZipName" -OutFile $ZipPath -UseBasicParsing
-            $SumsPath = Join-Path $TempRoot "SHA256SUMS.txt"
+        foreach ($BaseUrl in $CandidateUrls) {
+            Write-Step "Checking prebuilt release: $BaseUrl/$ZipName..."
             try {
-                Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
-                $line = Select-String -Path $SumsPath -Pattern ([regex]::Escape($ZipName)) | Select-Object -First 1
-                if ($line) {
-                    $expected = ($line.Line -split '\s+')[0].ToLowerInvariant()
-                    $actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-                    if ($actual -ne $expected) {
-                        throw "SHA256 checksum mismatch for $ZipName"
+                Remove-Item -Force $ZipPath -ErrorAction SilentlyContinue
+                Invoke-WebRequest -Uri "$BaseUrl/$ZipName" -OutFile $ZipPath -UseBasicParsing
+                $SumsPath = Join-Path $TempRoot "SHA256SUMS.txt"
+                Remove-Item -Force $SumsPath -ErrorAction SilentlyContinue
+                try {
+                    Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+                    $line = Select-String -Path $SumsPath -Pattern ([regex]::Escape($ZipName)) | Select-Object -First 1
+                    if ($line) {
+                        $expected = ($line.Line -split '\s+')[0].ToLowerInvariant()
+                        $actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                        if ($actual -ne $expected) {
+                            throw "SHA256 checksum mismatch for $ZipName"
+                        }
+                        Write-Done "Verified SHA256 checksum ($ZipName)"
                     }
-                    Write-Done "Verified SHA256 checksum ($ZipName)"
-                }
-            } catch {}
+                } catch {}
 
-            Expand-Archive -Path $ZipPath -DestinationPath $StageDir -Force
-            $Downloaded = $true
-            Write-Done "Downloaded prebuilt $ZipName"
-        } catch {
-            Write-Warn "Prebuilt release archive unavailable ($($_.Exception.Message)); falling back to source build."
+                Expand-Archive -Path $ZipPath -DestinationPath $StageDir -Force
+                $Downloaded = $true
+                Write-Done "Downloaded prebuilt $ZipName"
+                break
+            } catch {
+                Write-Warn "Archive unavailable at $BaseUrl ($($_.Exception.Message))"
+            }
+        }
+
+        if (-not $Downloaded) {
+            Write-Warn "Prebuilt release archive unavailable; falling back to source build."
         }
     }
 
