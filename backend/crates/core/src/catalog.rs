@@ -197,14 +197,60 @@ pub fn model_level_capabilities(
                 (Vec::new(), None)
             }
         }
+        ProviderKind::OpenAi => {
+            if live_reasoning == Some(false) {
+                return (Vec::new(), None);
+            }
+            let lower = base.to_ascii_lowercase();
+            let is_reasoning = live_reasoning == Some(true)
+                || lower.starts_with("o1")
+                || lower.starts_with("o3")
+                || lower.starts_with("o4")
+                || lower.starts_with("gpt-5");
+            if is_reasoning {
+                (
+                    vec!["auto".into(), "none".into(), "low".into(), "medium".into(), "high".into()],
+                    Some("auto".into()),
+                )
+            } else {
+                (Vec::new(), None)
+            }
+        }
+        ProviderKind::Codex => {
+            if live_reasoning == Some(false) || base.contains("image") || base == "transcribe" {
+                return (Vec::new(), None);
+            }
+            if base.starts_with("gpt-6.1") || base.starts_with("gpt-6-sol") || base.starts_with("gpt-6-luna") {
+                (
+                    vec!["auto".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()],
+                    Some("auto".into()),
+                )
+            } else {
+                (
+                    vec!["auto".into(), "none".into(), "low".into(), "medium".into(), "high".into()],
+                    Some("auto".into()),
+                )
+            }
+        }
     }
 }
 
-/// Human-friendly display name for a model ID across OpenCode Free, Antigravity, and OVHcloud.
+/// Human-friendly display name for a model ID across OpenCode Free, Antigravity, OVHcloud, and OpenAI.
 pub fn display_name_for_model(provider: ProviderKind, model_id: &str) -> String {
     let base = base_model_id(model_id);
     if provider == ProviderKind::Antigravity {
         let (_, name) = canonical_antigravity_model(base);
+        return name;
+    }
+    if provider == ProviderKind::OpenAi {
+        for m in OPENAI_MODELS {
+            if m.id.eq_ignore_ascii_case(base) {
+                return m.name.to_string();
+            }
+        }
+    }
+    if provider == ProviderKind::Codex {
+        let (_, name) = canonical_codex_model(base);
         return name;
     }
     if provider == ProviderKind::Ovh {
@@ -405,9 +451,119 @@ pub fn is_ovh_model(model_id: &str) -> bool {
     OVH_MODELS.iter().any(|m| m.id.to_ascii_lowercase() == base)
 }
 
+/// Merges Codex model variants and aliases into a canonical `(model_id, display_name)`.
+pub fn canonical_codex_model(raw_id: &str) -> (String, String) {
+    let clean = base_model_id(raw_id).trim().to_ascii_lowercase();
+    let stripped = clean.strip_prefix("codex/").unwrap_or(&clean);
+    let stripped = stripped.strip_prefix("openai/").unwrap_or(stripped);
+
+    for m in CODEX_MODELS {
+        if m.id.eq_ignore_ascii_case(stripped) {
+            return (m.id.to_string(), m.name.to_string());
+        }
+    }
+
+    if stripped.starts_with("gpt-6.1-sol") || stripped == "gpt-6.1" {
+        return ("gpt-6.1-sol".to_string(), "GPT 6.1 Sol".to_string());
+    }
+    if stripped.starts_with("gpt-6.1-terra") {
+        return ("gpt-6.1-terra".to_string(), "GPT 6.1 Terra".to_string());
+    }
+    if stripped.starts_with("gpt-6-astra")
+        || stripped == "gpt-6"
+        || stripped == "gpt-6.0"
+        || stripped == "astra"
+    {
+        return ("gpt-6-astra".to_string(), "GPT 6.0 Astra".to_string());
+    }
+    if stripped.starts_with("gpt-6-sol") || stripped == "sol" {
+        return ("gpt-6.1-sol".to_string(), "GPT 6.1 Sol".to_string());
+    }
+    if stripped.starts_with("gpt-6-luna") || stripped == "luna" {
+        return ("gpt-6-luna".to_string(), "GPT 6.0 Luna".to_string());
+    }
+    if stripped.starts_with("gpt-5.6-sol")
+        || stripped == "gpt-5.6"
+        || stripped == "gpt-5"
+    {
+        return ("gpt-5.6-sol".to_string(), "GPT 5.6 Sol".to_string());
+    }
+    if stripped.starts_with("gpt-5.6-terra") || stripped == "terra" {
+        return ("gpt-5.6-terra".to_string(), "GPT 5.6 Terra".to_string());
+    }
+    if stripped.starts_with("gpt-5.6-luna") {
+        return ("gpt-5.6-luna".to_string(), "GPT 5.6 Luna".to_string());
+    }
+    if stripped.contains("reserve") {
+        return ("gpt-reserve".to_string(), "GPT Reserve".to_string());
+    }
+    if stripped.contains("review") {
+        return ("codex-auto-review".to_string(), "Codex Auto Review".to_string());
+    }
+
+    (stripped.to_string(), stripped.to_string())
+}
+
+pub fn is_codex_model(model_id: &str) -> bool {
+    let base = base_model_id(model_id).to_ascii_lowercase();
+    let stripped = base.strip_prefix("codex/").unwrap_or(&base);
+    let stripped = stripped.strip_prefix("openai/").unwrap_or(stripped);
+    CODEX_MODELS.iter().any(|m| m.id.to_ascii_lowercase() == stripped)
+        || stripped.starts_with("gpt-6")
+        || stripped.starts_with("gpt-5.6")
+        || stripped == "gpt-5"
+        || stripped == "gpt-reserve"
+        || stripped.starts_with("codex-")
+        || stripped == "astra"
+        || stripped == "sol"
+        || stripped == "terra"
+        || stripped == "luna"
+}
+
+pub fn is_openai_model(model_id: &str) -> bool {
+    let base = base_model_id(model_id).to_ascii_lowercase();
+    if base.starts_with("gpt-oss-120b") || is_codex_model(&base) {
+        return false;
+    }
+    OPENAI_MODELS.iter().any(|m| m.id.to_ascii_lowercase() == base)
+        || base.starts_with("gpt-")
+        || base.starts_with("chatgpt-")
+        || base.starts_with("o1")
+        || base.starts_with("o3")
+        || base.starts_with("o4")
+        || base.starts_with("text-embedding-")
+        || base.starts_with("whisper-")
+        || base.starts_with("tts-")
+        || base.starts_with("dall-e-")
+}
+
 pub fn resolve_provider_for_model(parsed: &ParsedModel) -> ProviderKind {
     if let Some(p) = parsed.provider_hint {
+        // If the provider hint is OpenCodeFree, but the target model is actually a Codex,
+        // Antigravity, OVH, or OpenAI model (for example, from a combo or tool that used
+        // generic "oc/" prefixing by mistake), re-route to the true provider because
+        // OpenCode Free cannot serve those models without API keys.
+        if p == ProviderKind::OpenCodeFree {
+            if is_codex_model(&parsed.model_id) {
+                return ProviderKind::Codex;
+            }
+            if is_antigravity_model(&parsed.model_id) {
+                return ProviderKind::Antigravity;
+            }
+            if is_ovh_model(&parsed.model_id) {
+                return ProviderKind::Ovh;
+            }
+            if is_openai_model(&parsed.model_id) {
+                return ProviderKind::OpenAi;
+            }
+        }
         return p;
+    }
+    if is_codex_model(&parsed.model_id) {
+        return ProviderKind::Codex;
+    }
+    if is_openai_model(&parsed.model_id) {
+        return ProviderKind::OpenAi;
     }
     if is_antigravity_model(&parsed.model_id) {
         return ProviderKind::Antigravity;
@@ -419,7 +575,13 @@ pub fn resolve_provider_for_model(parsed: &ParsedModel) -> ProviderKind {
 }
 
 pub fn target_format(provider: ProviderKind, model_id: &str) -> WireFormat {
-    if provider == ProviderKind::Antigravity || provider == ProviderKind::Ovh {
+    if provider == ProviderKind::Codex {
+        return WireFormat::OpenAiResponses;
+    }
+    if provider == ProviderKind::Antigravity
+        || provider == ProviderKind::Ovh
+        || provider == ProviderKind::OpenAi
+    {
         return WireFormat::OpenAiChat;
     }
     let base = base_model_id(model_id).to_ascii_lowercase();
@@ -436,6 +598,16 @@ pub fn target_format(provider: ProviderKind, model_id: &str) -> WireFormat {
 }
 
 pub fn supported_formats(provider: ProviderKind, model_id: &str) -> &'static [WireFormat] {
+    if provider == ProviderKind::Codex {
+        return &[
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+        ];
+    }
+    if provider == ProviderKind::OpenAi {
+        return &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages];
+    }
     match target_format(provider, model_id) {
         WireFormat::OpenAiResponses => &[WireFormat::OpenAiResponses],
         WireFormat::AnthropicMessages => &[WireFormat::AnthropicMessages],
@@ -877,11 +1049,318 @@ pub static OVH_MODELS: &[CatalogModel] = &[
     },
 ];
 
+pub static OPENAI_MODELS: &[CatalogModel] = &[
+    CatalogModel {
+        id: "gpt-5.5",
+        name: "GPT-5.5",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-5.4",
+        name: "GPT-5.4",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-5.4-mini",
+        name: "GPT-5.4 Mini",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-5.4-nano",
+        name: "GPT-5.4 Nano",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-5.2",
+        name: "GPT-5.2",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-5.1",
+        name: "GPT-5.1",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-5",
+        name: "GPT-5",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-5-mini",
+        name: "GPT-5 Mini",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-5-nano",
+        name: "GPT-5 Nano",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-4o",
+        name: "GPT-4o",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-4o-mini",
+        name: "GPT-4o Mini",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-4-turbo",
+        name: "GPT-4 Turbo",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-4.1",
+        name: "GPT-4.1",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-4.1-mini",
+        name: "GPT-4.1 Mini",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "gpt-4.1-nano",
+        name: "GPT-4.1 Nano",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "o3",
+        name: "O3",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "o3-mini",
+        name: "O3 Mini",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "o3-pro",
+        name: "O3 Pro",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "o4-mini",
+        name: "O4 Mini",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "o1",
+        name: "O1",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "o1-mini",
+        name: "O1 Mini",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages],
+    },
+    CatalogModel {
+        id: "text-embedding-3-large",
+        name: "Text Embedding 3 Large",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "text-embedding-3-small",
+        name: "Text Embedding 3 Small",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "text-embedding-ada-002",
+        name: "Text Embedding Ada 002",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "tts-1",
+        name: "TTS-1",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "tts-1-hd",
+        name: "TTS-1 HD",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "whisper-1",
+        name: "Whisper 1",
+        provider: ProviderKind::OpenAi,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+];
+
+pub static CODEX_MODELS: &[CatalogModel] = &[
+    CatalogModel {
+        id: "gpt-6.1-sol",
+        name: "GPT 6.1 Sol",
+        provider: ProviderKind::Codex,
+        target_format: WireFormat::OpenAiResponses,
+        supported_formats: &[
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "gpt-6.1-terra",
+        name: "GPT 6.1 Terra",
+        provider: ProviderKind::Codex,
+        target_format: WireFormat::OpenAiResponses,
+        supported_formats: &[
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "gpt-6-astra",
+        name: "GPT 6.0 Astra",
+        provider: ProviderKind::Codex,
+        target_format: WireFormat::OpenAiResponses,
+        supported_formats: &[
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "gpt-6-sol",
+        name: "GPT 6.0 Sol",
+        provider: ProviderKind::Codex,
+        target_format: WireFormat::OpenAiResponses,
+        supported_formats: &[
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "gpt-6-luna",
+        name: "GPT 6.0 Luna",
+        provider: ProviderKind::Codex,
+        target_format: WireFormat::OpenAiResponses,
+        supported_formats: &[
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "gpt-5.6-sol",
+        name: "GPT 5.6 Sol",
+        provider: ProviderKind::Codex,
+        target_format: WireFormat::OpenAiResponses,
+        supported_formats: &[
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "gpt-5.6-terra",
+        name: "GPT 5.6 Terra",
+        provider: ProviderKind::Codex,
+        target_format: WireFormat::OpenAiResponses,
+        supported_formats: &[
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "gpt-5.6-luna",
+        name: "GPT 5.6 Luna",
+        provider: ProviderKind::Codex,
+        target_format: WireFormat::OpenAiResponses,
+        supported_formats: &[
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "gpt-reserve",
+        name: "GPT Reserve",
+        provider: ProviderKind::Codex,
+        target_format: WireFormat::OpenAiResponses,
+        supported_formats: &[
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "codex-auto-review",
+        name: "Codex Auto Review",
+        provider: ProviderKind::Codex,
+        target_format: WireFormat::OpenAiResponses,
+        supported_formats: &[
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+];
+
 pub fn curated_models_for_provider(provider: ProviderKind) -> &'static [CatalogModel] {
     match provider {
         ProviderKind::OpenCodeFree => OPENCODE_FREE_MODELS,
         ProviderKind::Antigravity => ANTIGRAVITY_MODELS,
         ProviderKind::Ovh => OVH_MODELS,
+        ProviderKind::OpenAi => OPENAI_MODELS,
+        ProviderKind::Codex => CODEX_MODELS,
     }
 }
 
@@ -1009,5 +1488,63 @@ mod tests {
             target_format(ProviderKind::OpenCodeFree, "union-alpha"),
             WireFormat::AnthropicMessages
         );
+        assert_eq!(
+            target_format(ProviderKind::OpenAi, "gpt-4o"),
+            WireFormat::OpenAiChat
+        );
+    }
+
+    #[test]
+    fn parses_and_resolves_openai_models() {
+        let p1 = parse_model_spec("openai/gpt-4o");
+        assert_eq!(p1.provider_hint, Some(ProviderKind::OpenAi));
+        assert_eq!(p1.model_id, "gpt-4o");
+        assert_eq!(resolve_provider_for_model(&p1), ProviderKind::OpenAi);
+
+        let p2 = parse_model_spec("oa/o3-mini(medium)");
+        assert_eq!(p2.provider_hint, Some(ProviderKind::OpenAi));
+        assert_eq!(p2.model_id, "o3-mini");
+        assert_eq!(p2.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(resolve_provider_for_model(&p2), ProviderKind::OpenAi);
+
+        let p3 = parse_model_spec("oa/gpt-5.4");
+        assert_eq!(p3.provider_hint, Some(ProviderKind::OpenAi));
+        assert_eq!(p3.model_id, "gpt-5.4");
+        assert_eq!(resolve_provider_for_model(&p3), ProviderKind::OpenAi);
+
+        let p_codex = parse_model_spec("cx/gpt-6.1-sol(high)");
+        assert_eq!(p_codex.provider_hint, Some(ProviderKind::Codex));
+        assert_eq!(p_codex.model_id, "gpt-6.1-sol");
+        assert_eq!(p_codex.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(resolve_provider_for_model(&p_codex), ProviderKind::Codex);
+
+        let p_bare = parse_model_spec("gpt-4o-mini");
+        assert_eq!(p_bare.provider_hint, None);
+        assert_eq!(resolve_provider_for_model(&p_bare), ProviderKind::OpenAi);
+        assert!(is_openai_model("gpt-4o-mini"));
+        assert!(is_openai_model("o1"));
+        assert!(is_openai_model("o3-mini"));
+        assert!(!is_openai_model("gpt-oss-120b"));
+        assert!(is_codex_model("gpt-6.1-sol"));
+        assert!(is_codex_model("gpt-5.6-sol"));
+        assert!(is_codex_model("gpt-6"));
+        assert!(is_codex_model("astra"));
+        assert!(is_codex_model("sol"));
+
+        assert_eq!(canonical_codex_model("gpt-6").0, "gpt-6-astra");
+        assert_eq!(canonical_codex_model("gpt-6.1").0, "gpt-6.1-sol");
+        assert_eq!(canonical_codex_model("sol").0, "gpt-6.1-sol");
+        assert_eq!(canonical_codex_model("gpt-5").0, "gpt-5.6-sol");
+        assert_eq!(canonical_codex_model("codex/gpt-6.1-terra").0, "gpt-6.1-terra");
+
+        // Verify oc/ prefixed codex model correctly routes to Codex provider
+        let p_oc_codex = parse_model_spec("oc/gpt-6.1-sol(auto)");
+        assert_eq!(p_oc_codex.provider_hint, Some(ProviderKind::OpenCodeFree));
+        assert_eq!(resolve_provider_for_model(&p_oc_codex), ProviderKind::Codex);
+
+        // Verify oc/ prefixed antigravity model correctly routes to Antigravity provider
+        let p_oc_ag = parse_model_spec("oc/claude-opus-4-6-thinking");
+        assert_eq!(p_oc_ag.provider_hint, Some(ProviderKind::OpenCodeFree));
+        assert_eq!(resolve_provider_for_model(&p_oc_ag), ProviderKind::Antigravity);
     }
 }
