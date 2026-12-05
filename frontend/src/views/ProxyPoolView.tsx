@@ -16,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Square,
   Trash2,
   Upload,
@@ -41,6 +42,26 @@ import { api } from "../api";
 import { formatTimeAgo, maskProxyUrl } from "../utils/format";
 
 type ProxyFilter = "all" | "healthy" | "timeout";
+
+const DEFAULT_PROXY_TEST_URL = "https://www.gstatic.com/generate_204";
+
+const PROXY_TEST_URL_PRESETS: Array<{ label: string; url: string }> = [
+  { label: "Google 204", url: "https://www.gstatic.com/generate_204" },
+  { label: "Cloudflare 204", url: "https://cp.cloudflare.com/generate_204" },
+  { label: "OpenAI", url: "https://api.openai.com/v1/models" },
+  { label: "Anthropic", url: "https://api.anthropic.com/v1/messages" },
+  { label: "OpenCode", url: "https://opencode.ai/zen/v1/models" },
+];
+
+function formatTestUrlHost(raw?: string | null): string {
+  const clean = (raw || DEFAULT_PROXY_TEST_URL).trim();
+  try {
+    const u = new URL(clean);
+    return u.host + (u.pathname !== "/" ? u.pathname : "");
+  } catch {
+    return clean;
+  }
+}
 
 function parseNodeIndex(name: string): number | null {
   const m = name.trim().match(/^node\s*[-_#]?\s*(\d+)$/i);
@@ -136,6 +157,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   onTestAll,
   onTestOne,
   onUpdateTestInterval,
+  onUpdateTestConfig,
   onOpenProviders,
 }: {
   testIntervalSec: number;
@@ -152,6 +174,10 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   onTestAll: () => Promise<void>;
   onTestOne: (id: string) => Promise<void>;
   onUpdateTestInterval: (seconds: number) => Promise<void>;
+  onUpdateTestConfig?: (payload: {
+    test_interval_sec?: number;
+    test_url?: string;
+  }) => Promise<{ test_interval_sec: number; test_url?: string; last_auto_test_at: number | null }>;
   onOpenProviders: () => void;
 }) {
   const internalNowMs = useLiveClock(15_000, nowMsProp === undefined);
@@ -176,6 +202,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
     return "list";
   });
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [testSettingsOpen, setTestSettingsOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const PAGE_SIZE = 100;
   const [page, setPage] = useState(0);
@@ -227,6 +254,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   // The polled page response carries the live test cadence, so the view does
   // not need the full pool list just to render the countdown.
   const testIntervalSec = pageData?.test_interval_sec ?? testIntervalSecProp;
+  const serverTestUrl = pageData?.test_url || DEFAULT_PROXY_TEST_URL;
   const lastAutoTestAt = pageData?.last_auto_test_at ?? lastAutoTestAtProp;
 
   // Multi-select batch deletion state
@@ -234,13 +262,19 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   const [batchDeleting, setBatchDeleting] = useState(false);
   const [normalizing, setNormalizing] = useState(false);
 
-  // Configurable TesieCore auto-test interval (default 15s)
+  // Configurable TesieCore auto-test interval (default 15s) & test URL
   const [intervalInput, setIntervalInput] = useState(String(testIntervalSec || 15));
+  const [testUrlInput, setTestUrlInput] = useState(serverTestUrl);
+  const [testSettingsError, setTestSettingsError] = useState<string | null>(null);
   const [savingInterval, setSavingInterval] = useState(false);
 
   useEffect(() => {
     setIntervalInput(String(testIntervalSec || 15));
   }, [testIntervalSec]);
+
+  useEffect(() => {
+    setTestUrlInput(serverTestUrl);
+  }, [serverTestUrl]);
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -447,13 +481,46 @@ export const ProxyPoolView = memo(function ProxyPoolView({
     }
   }
 
-  async function applyInterval(sec: number) {
-    const clamped = Math.max(5, Math.min(3600, Math.round(sec)));
-    setIntervalInput(String(clamped));
-    if (clamped === testIntervalSec) return;
+  function openTestSettingsModal() {
+    setIntervalInput(String(testIntervalSec || 15));
+    setTestUrlInput(serverTestUrl);
+    setTestSettingsError(null);
+    setMoreMenuOpen(false);
+    setTestSettingsOpen(true);
+  }
+
+  async function savePoolTestSettings(runTestAfter = false) {
+    const parsedInterval = Number(intervalInput);
+    const clampedInterval = Number.isFinite(parsedInterval)
+      ? Math.max(5, Math.min(3600, Math.round(parsedInterval)))
+      : testIntervalSec || 15;
+    const cleanUrl = testUrlInput.trim() || DEFAULT_PROXY_TEST_URL;
+
+    if (!/^https?:\/\/[^/\s]+/i.test(cleanUrl)) {
+      setTestSettingsError("Proxy test URL must start with http:// or https:// and include a host.");
+      return;
+    }
+
+    setTestSettingsError(null);
+    setIntervalInput(String(clampedInterval));
+    setTestUrlInput(cleanUrl);
     setSavingInterval(true);
     try {
-      await onUpdateTestInterval(clamped);
+      if (onUpdateTestConfig) {
+        await onUpdateTestConfig({
+          test_interval_sec: clampedInterval,
+          test_url: cleanUrl,
+        });
+      } else {
+        await onUpdateTestInterval(clampedInterval);
+      }
+      reloadRows();
+      setTestSettingsOpen(false);
+      if (runTestAfter) {
+        void onTestAll();
+      }
+    } catch (err) {
+      setTestSettingsError(err instanceof Error ? err.message : "Failed to save test settings");
     } finally {
       setSavingInterval(false);
     }
@@ -563,8 +630,8 @@ export const ProxyPoolView = memo(function ProxyPoolView({
         </div>
       )}
 
-      {/* Separate Pool Header & Expressive Pill Controls */}
-      <div className="tr-surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
+      {/* Separate Backgroundless Pool Header & Icon-Only Expressive Pill Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-0.5 py-0.5">
         <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)] tabular-nums">
           <span className="text-sm font-semibold text-[var(--text-primary)]">
             TesieCore Pool
@@ -606,111 +673,92 @@ export const ProxyPoolView = memo(function ProxyPoolView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* Auto-test cadence pill */}
-          <div className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--bg-elevated)] px-3 text-xs">
-            <Clock className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-            <span className="text-[11px] text-[var(--text-muted)]">Auto</span>
-            <input
-              type="number"
-              min={5}
-              max={3600}
-              value={intervalInput}
-              disabled={savingInterval}
-              onChange={(e) => setIntervalInput(e.target.value)}
-              onBlur={() => {
-                const n = Number(intervalInput);
-                if (Number.isFinite(n) && n >= 5) {
-                  void applyInterval(n);
-                } else {
-                  setIntervalInput(String(testIntervalSec));
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  const n = Number(intervalInput);
-                  if (Number.isFinite(n) && n >= 5) {
-                    void applyInterval(n);
-                  }
-                }
-              }}
-              className="w-11 rounded-full bg-[var(--bg-surface)] px-1.5 py-0.5 text-center font-mono text-[11px] text-[var(--text-primary)] tabular-nums focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
-              aria-label="TesieCore auto-test interval in seconds"
-            />
-            <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-              s
-              <AutoTestCountdown
-                lastAutoTestAt={lastAutoTestAt}
-                testIntervalSec={testIntervalSec}
-              />
-            </span>
-          </div>
-
-          {/* Joined tonal pill group */}
-          <div className="inline-flex h-9 items-center rounded-full bg-[var(--bg-elevated)] p-1">
-            {onNormalizeProxyNames && (summary?.total ?? 0) > 0 && (
-              <button
-                type="button"
-                disabled={normalizing}
-                onClick={() => void handleNormalizeNames()}
-                title="Re-sequence external proxy names to NODE - 1, NODE - 2…"
-                className="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.97] disabled:opacity-45"
-              >
-                <Hash className="h-3.5 w-3.5" />
-                <span>Re-number</span>
-              </button>
-            )}
-
+          {/* Joined icon-only pill capsule (daily actions only) */}
+          <div className="inline-flex h-10 items-center gap-0.5 rounded-full bg-[var(--bg-surface)] px-1.5 shadow-[var(--card-shadow)]">
             <button
               type="button"
               disabled={testingAll || (summary?.total ?? 0) === 0}
               onClick={() => void onTestAll()}
-              title="Run latency test across all proxies"
-              className="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.97] disabled:opacity-45"
+              aria-label="Test all proxies"
+              title={testingAll ? "Testing all proxies…" : `Test all proxies (${formatTestUrlHost(serverTestUrl)})`}
+              className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-primary)]/90 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.94] disabled:opacity-40"
             >
               {testingAll ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                <RefreshCw className="h-4 w-4 animate-spin text-[var(--accent)]" />
               ) : (
-                <Zap className="h-3.5 w-3.5" />
+                <Zap className="h-4 w-4" />
               )}
-              <span>{testingAll ? "Testing…" : "Test all"}</span>
             </button>
 
             <button
               type="button"
               onClick={() => setImportOpen(true)}
+              aria-label="Import proxies"
               title="Batch import proxy URLs"
-              className="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.97]"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-primary)]/90 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.94]"
             >
-              <Upload className="h-3.5 w-3.5" />
-              <span>Import</span>
+              <Upload className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={openAddModal}
+              aria-label="Add proxy"
+              title="Add proxy node"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-primary)]/90 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.94]"
+            >
+              <Plus className="h-4 w-4" />
             </button>
           </div>
 
-          {/* Primary pill CTA */}
-          <button
-            type="button"
-            onClick={openAddModal}
-            className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 text-xs font-semibold text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.97]"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>Add proxy</span>
-          </button>
-
-          {/* Circular overflow menu button */}
+          {/* Circular 3-dot menu for settings & secondary tools */}
           <div ref={moreMenuRef} className="relative">
             <button
               type="button"
               onClick={() => setMoreMenuOpen((open) => !open)}
               aria-expanded={moreMenuOpen}
-              aria-label="More pool actions"
-              title="More pool actions"
-              className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96]"
+              aria-label="Pool settings and actions"
+              title="Pool settings and actions"
+              className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--bg-surface)] text-[var(--text-primary)]/90 shadow-[var(--card-shadow)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.94]"
             >
               <MoreVertical className="h-4 w-4" />
             </button>
 
             {moreMenuOpen && (
-              <div className="absolute right-0 z-30 mt-2 w-48 rounded-2xl bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)] ring-1 ring-[var(--border-subtle)]/80">
+              <div className="absolute right-0 z-30 mt-2 w-64 rounded-2xl bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-float)] ring-1 ring-[var(--border-subtle)]/80">
+                <button
+                  type="button"
+                  onClick={openTestSettingsModal}
+                  className="flex w-full items-start gap-2.5 rounded-xl px-3 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                >
+                  <SlidersHorizontal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-[var(--text-primary)]">
+                      Pool test settings…
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                      {testIntervalSec}s &middot; {formatTestUrlHost(serverTestUrl)}
+                    </div>
+                  </div>
+                </button>
+
+                <div className="my-1 h-px bg-[var(--border-subtle)]/60" />
+
+                {onNormalizeProxyNames && (summary?.total ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    disabled={normalizing}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void handleNormalizeNames();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+                  >
+                    <Hash className="h-3.5 w-3.5" />
+                    <span>{normalizing ? "Re-numbering…" : "Re-number nodes (NODE - 1…)"}</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
@@ -1548,6 +1596,144 @@ export const ProxyPoolView = memo(function ProxyPoolView({
             </Button>
             <Button type="submit" variant="primary" disabled={submitting}>
               {submitting ? "Importing…" : "Import proxies"}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Pool Test Settings Modal (Auto-Test Interval + Target Probe URL) */}
+      <Modal
+        open={testSettingsOpen}
+        onClose={() => setTestSettingsOpen(false)}
+        title="Pool Test Settings"
+        subtitle="Configure how often TesieCore auto-tests proxies and which URL latency probes hit"
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void savePoolTestSettings(false);
+          }}
+          className="space-y-4"
+        >
+          {testSettingsError && (
+            <div className="rounded-xl bg-[var(--danger-soft)] px-3.5 py-2 text-xs text-[var(--danger)]">
+              {testSettingsError}
+            </div>
+          )}
+
+          <div>
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <label
+                htmlFor="pool-test-interval-input"
+                className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]"
+              >
+                <Clock className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                Auto-test interval (seconds)
+              </label>
+              <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                Next run
+                <AutoTestCountdown
+                  lastAutoTestAt={lastAutoTestAt}
+                  testIntervalSec={testIntervalSec}
+                />
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                id="pool-test-interval-input"
+                type="number"
+                min={5}
+                max={3600}
+                required
+                value={intervalInput}
+                onChange={(e) => setIntervalInput(e.target.value)}
+                className={`${INPUT_CLASS} w-28 font-mono tabular-nums`}
+              />
+              <div className="flex flex-wrap gap-1.5">
+                {[15, 30, 60, 120, 300].map((sec) => {
+                  const active = Number(intervalInput) === sec;
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => setIntervalInput(String(sec))}
+                      className={`rounded-full px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+                        active
+                          ? "bg-[var(--text-primary)] text-[var(--bg-canvas)]"
+                          : "bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+              Range: 5 to 3600 seconds between automatic TesieCore delay sweeps.
+            </p>
+          </div>
+
+          <div>
+            <label
+              htmlFor="pool-test-url-input"
+              className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+            >
+              Proxy test URL
+            </label>
+            <input
+              id="pool-test-url-input"
+              type="url"
+              placeholder={DEFAULT_PROXY_TEST_URL}
+              value={testUrlInput}
+              onChange={(e) => setTestUrlInput(e.target.value)}
+              className={`${INPUT_CLASS} font-mono text-xs`}
+            />
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {PROXY_TEST_URL_PRESETS.map((preset) => {
+                const active = testUrlInput.trim() === preset.url;
+                return (
+                  <button
+                    key={preset.url}
+                    type="button"
+                    onClick={() => setTestUrlInput(preset.url)}
+                    className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      active
+                        ? "bg-[var(--accent)] text-[var(--accent-fg)]"
+                        : "bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
+              TesieCore sends HTTP/HTTPS delay checks to this URL through each proxy to measure
+              latency and mark nodes healthy or timed out.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap justify-end gap-2 pt-1">
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={savingInterval}
+              onClick={() => setTestSettingsOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" variant="secondary" disabled={savingInterval}>
+              {savingInterval ? "Saving…" : "Save"}
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              disabled={savingInterval || testingAll}
+              onClick={() => void savePoolTestSettings(true)}
+            >
+              <Zap className="h-3.5 w-3.5" />
+              Save &amp; Test All
             </Button>
           </div>
         </form>

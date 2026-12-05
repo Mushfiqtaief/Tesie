@@ -80,6 +80,7 @@ export interface ProxiesListResponse {
   next_node_index: number;
   summary: ProxyPoolSummary;
   test_interval_sec: number;
+  test_url?: string;
   last_auto_test_at: number | null;
   state_warning?: string | null;
 }
@@ -119,6 +120,7 @@ export interface ProxyBrief {
 export interface ProxyBriefListResponse {
   proxies: ProxyBrief[];
   test_interval_sec: number;
+  test_url?: string;
   last_auto_test_at: number | null;
 }
 
@@ -871,6 +873,7 @@ export interface GatewaySettings {
   default_free_ip_max_tokens: number | null;
   session_ttl_ms: number;
   proxy_test_interval_sec: number;
+  proxy_test_url?: string;
   exhaustive_failover: boolean;
   response_cache_enabled: boolean;
   response_cache_ttl_sec: number;
@@ -913,10 +916,17 @@ export interface UpdateCheckResponse {
   published_at?: string | null;
   html_url: string;
   upstream_repo: string;
+  asset_name?: string | null;
+  asset_download_url?: string | null;
+  asset_size_bytes?: number | null;
+  can_auto_update?: boolean;
 }
 
 export interface UpdateApplyResponse {
   status: "success" | "warning" | "error";
+  restarting?: boolean;
+  target_version?: string | null;
+  asset_name?: string | null;
   message: string;
   log?: string;
 }

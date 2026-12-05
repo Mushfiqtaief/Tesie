@@ -452,6 +452,12 @@ pub struct UsageLogRecord {
     pub created_at: i64,
 }
 
+pub const DEFAULT_PROXY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
+fn default_proxy_test_url() -> String {
+    DEFAULT_PROXY_TEST_URL.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewaySettings {
     pub strict_proxy_mode: bool,
@@ -460,6 +466,8 @@ pub struct GatewaySettings {
     pub default_free_ip_max_tokens: Option<i64>,
     pub session_ttl_ms: i64,
     pub proxy_test_interval_sec: u64,
+    #[serde(default = "default_proxy_test_url")]
+    pub proxy_test_url: String,
     pub exhaustive_failover: bool,
     pub response_cache_enabled: bool,
     pub response_cache_ttl_sec: i64,
@@ -486,6 +494,7 @@ impl Default for GatewaySettings {
             default_free_ip_max_tokens: None,
             session_ttl_ms: 14_400_000,
             proxy_test_interval_sec: 15,
+            proxy_test_url: default_proxy_test_url(),
             exhaustive_failover: true,
             response_cache_enabled: true,
             response_cache_ttl_sec: 86_400,

@@ -4,7 +4,8 @@ use argon2::password_hash::{rand_core::OsRng, PasswordHash, SaltString};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
-use tesie_core::{GatewaySettings, Result, TesRouteError};
+use tesie_core::{GatewaySettings, Result, TesRouteError, DEFAULT_PROXY_TEST_URL};
+use url::Url;
 
 use crate::{map_sqlx_err, now_ms};
 
@@ -23,6 +24,7 @@ pub struct UpdateSettingsInput {
     pub default_free_ip_max_tokens: Option<Option<i64>>,
     pub session_ttl_ms: Option<i64>,
     pub proxy_test_interval_sec: Option<u64>,
+    pub proxy_test_url: Option<String>,
     pub exhaustive_failover: Option<bool>,
     pub response_cache_enabled: Option<bool>,
     pub response_cache_ttl_sec: Option<i64>,
@@ -91,6 +93,16 @@ impl SettingsRepo {
             && let Ok(n) = v.trim().parse::<u64>()
         {
             out.proxy_test_interval_sec = n.clamp(5, 3600);
+        }
+        if let Some(v) = map.get("proxy_test_url") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty()
+                && Url::parse(trimmed)
+                    .ok()
+                    .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+            {
+                out.proxy_test_url = trimmed.to_string();
+            }
         }
         if let Some(v) = map.get("exhaustive_failover") {
             out.exhaustive_failover =
@@ -184,6 +196,25 @@ impl SettingsRepo {
             let clamped = interval_sec.clamp(5, 3600);
             self.set_raw("proxy_test_interval_sec", &clamped.to_string(), now)
                 .await?;
+        }
+        if let Some(ref raw_url) = input.proxy_test_url {
+            let trimmed = raw_url.trim();
+            let normalized = if trimmed.is_empty() {
+                DEFAULT_PROXY_TEST_URL
+            } else {
+                let parsed = Url::parse(trimmed).map_err(|_| {
+                    TesRouteError::BadRequest(
+                        "proxy_test_url must be a valid http:// or https:// URL".into(),
+                    )
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    return Err(TesRouteError::BadRequest(
+                        "proxy_test_url must use http:// or https:// with a hostname".into(),
+                    ));
+                }
+                trimmed
+            };
+            self.set_raw("proxy_test_url", normalized, now).await?;
         }
         if let Some(failover) = input.exhaustive_failover {
             self.set_raw("exhaustive_failover", if failover { "true" } else { "false" }, now)

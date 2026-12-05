@@ -5,7 +5,7 @@ use tesie_core::{ProxyNode, Result, TesRouteError};
 use url::Url;
 
 pub const TESROUTE_POOL_GROUP: &str = "TESIE_POOL";
-pub const DEFAULT_MIHOMO_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+pub const DEFAULT_MIHOMO_TEST_URL: &str = tesie_core::DEFAULT_PROXY_TEST_URL;
 
 pub fn validate_proxy_url(proxy_url: &str) -> Result<()> {
     parse_proxy_url_to_mihomo("_check", proxy_url)?;
@@ -211,6 +211,15 @@ pub fn generate_mihomo_yaml(
     ctl_secret: &str,
     nodes: &[ProxyNode],
 ) -> Result<String> {
+    generate_mihomo_yaml_with_test_url(ctl_addr, ctl_secret, nodes, None)
+}
+
+pub fn generate_mihomo_yaml_with_test_url(
+    ctl_addr: &str,
+    ctl_secret: &str,
+    nodes: &[ProxyNode],
+    test_url: Option<&str>,
+) -> Result<String> {
     let mut proxies = Vec::new();
     let mut pool_member_names = vec!["DIRECT".to_string()];
 
@@ -227,10 +236,15 @@ pub fn generate_mihomo_yaml(
         }
     }
 
+    let effective_test_url = test_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MIHOMO_TEST_URL);
+
     let proxy_groups = vec![json!({
         "name": TESROUTE_POOL_GROUP,
         "type": "select",
-        "url": DEFAULT_MIHOMO_TEST_URL,
+        "url": effective_test_url,
         "proxies": pool_member_names,
     })];
 

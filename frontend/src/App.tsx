@@ -11,6 +11,8 @@ import { NAV_GROUPS, Sidebar, type RoutePath } from "./components/Sidebar";
 import { DashboardSkeleton } from "./components/Skeleton";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import { Button, INPUT_CLASS, Modal } from "./components/UiPrimitives";
+import { UpdatePromptModal } from "./components/UpdatePromptModal";
+import { isUpdatePromptDismissedToday } from "./utils/updatePrompt";
 import type {
   AntigravityAccountView,
   ApiKeyView,
@@ -37,6 +39,7 @@ import type {
   StatusResponse,
   TopologyResponse,
   UpdateApiKeyPayload,
+  UpdateCheckResponse,
   UpdateComboPayload,
   UpdateCustomProviderPayload,
   UpdateIpQuotaLimitsPayload,
@@ -233,6 +236,10 @@ export function App() {
   // Optional ADMIN_TOKEN unlock dialog
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [adminTokenInput, setAdminTokenInput] = useState(() => getStoredAdminToken());
+
+  // Once-per-day new-tab update check popup
+  const [updatePromptInfo, setUpdatePromptInfo] = useState<UpdateCheckResponse | null>(null);
+  const updatePromptCheckedRef = useRef(false);
 
   const notify = useCallback((text: string, isError = false) => {
     setToast({ text, isError });
@@ -644,6 +651,30 @@ export function App() {
     }
   }, [loadAll]);
 
+  // Check once per new tab load for an upstream release, respecting daily dismissal
+  useEffect(() => {
+    if (loading || authModalOpen || updatePromptCheckedRef.current) return;
+    updatePromptCheckedRef.current = true;
+    let cancelled = false;
+    api
+      .checkUpdate()
+      .then((res) => {
+        if (
+          !cancelled &&
+          res.update_available &&
+          !isUpdatePromptDismissedToday(res.latest_version)
+        ) {
+          setUpdatePromptInfo(res);
+        }
+      })
+      .catch(() => {
+        // Silent background check: failures should never interrupt dashboard use
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loading, authModalOpen]);
+
   // Route-scoped, visibility-aware smart polling
   useEffect(() => {
     if (authModalOpen) return;
@@ -816,6 +847,25 @@ export function App() {
       notify(`TesieCore auto-test interval set to ${res.test_interval_sec}s`);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to update test interval", true);
+      throw err;
+    }
+  }
+
+  async function handleUpdateTestConfig(payload: {
+    test_interval_sec?: number;
+    test_url?: string;
+  }) {
+    try {
+      const res = await api.updateProxyTestConfig(payload);
+      setProxyTestIntervalSec(res.test_interval_sec);
+      notify(
+        res.test_url
+          ? `Pool test settings updated (${res.test_interval_sec}s)`
+          : `TesieCore auto-test interval set to ${res.test_interval_sec}s`,
+      );
+      return res;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to update pool test settings", true);
       throw err;
     }
   }
@@ -1539,6 +1589,7 @@ export function App() {
                 onTestAll={handleTestAllProxies}
                 onTestOne={handleTestSingleProxy}
                 onUpdateTestInterval={handleUpdateTestInterval}
+                onUpdateTestConfig={handleUpdateTestConfig}
                 onOpenProviders={handleOpenProviders}
               />
             )}
@@ -1611,6 +1662,13 @@ export function App() {
           <span>{toast.text}</span>
         </div>
       )}
+
+      {/* Daily Update Available Prompt (shown once per local day on new tab open) */}
+      <UpdatePromptModal
+        info={updatePromptInfo}
+        onClose={() => setUpdatePromptInfo(null)}
+        onNotify={notify}
+      />
 
       {/* Optional Dashboard Password Prompt (shown automatically if server responds 401) */}
       <Modal

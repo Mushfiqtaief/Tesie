@@ -249,13 +249,20 @@ export const api = {
     );
   },
 
-  updateProxyTestInterval: async (
-    test_interval_sec: number,
-  ): Promise<{ test_interval_sec: number; last_auto_test_at: number | null }> => {
+  updateProxyTestConfig: async (payload: {
+    test_interval_sec?: number;
+    test_url?: string;
+  }): Promise<{ test_interval_sec: number; test_url?: string; last_auto_test_at: number | null }> => {
     return requestJson("/api/admin/proxies/test-config", {
       method: "PUT",
-      body: JSON.stringify({ test_interval_sec }),
+      body: JSON.stringify(payload),
     });
+  },
+
+  updateProxyTestInterval: async (
+    test_interval_sec: number,
+  ): Promise<{ test_interval_sec: number; test_url?: string; last_auto_test_at: number | null }> => {
+    return api.updateProxyTestConfig({ test_interval_sec });
   },
 
   updateProxy: async (id: string, payload: UpdateProxyPayload): Promise<ProxyWithQuota> => {

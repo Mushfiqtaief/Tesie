@@ -18,10 +18,10 @@ pub use models::{
     default_routing_strategy_for, normalize_routing_strategy, AntigravityMitmConfig,
     AntigravityModelQuotaEntry, AntigravityPoolWindow, AntigravityQuotaSnapshot, ApiKeyRecord,
     BridgeEvent, BridgeStats, CodexModelQuotaEntry, CodexQuotaSnapshot, CodexWindowQuota,
-    ComboRecord, CustomProvider, GatewaySettings, IpCandidate, IpQuota,
-    IpQuotaStatus, ModelOverride, MultimodalBridgeConfig, ProviderConfig, ProviderConnection,
-    ProviderKind, ProxyNode, ResponseCacheRecord, ResponseCacheStats, UsageLogInput,
-    UsageLogRecord, WireFormat,
+    ComboRecord, CustomProvider, GatewaySettings, IpCandidate, IpQuota, IpQuotaStatus,
+    ModelOverride, MultimodalBridgeConfig, ProviderConfig, ProviderConnection, ProviderKind,
+    ProxyNode, ResponseCacheRecord, ResponseCacheStats, UsageLogInput, UsageLogRecord, WireFormat,
+    DEFAULT_PROXY_TEST_URL,
 };
 pub use token_saver::{
     apply_token_saver_to_request, compress_text_detailed, style_prompt_for, RequestSavingsReport,

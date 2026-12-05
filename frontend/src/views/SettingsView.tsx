@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { api, setStoredAdminToken } from "../api";
 import { Button, INPUT_CLASS, StatusPill } from "../components/UiPrimitives";
+import { waitForGatewayAfterUpdate } from "../utils/updatePrompt";
 import type {
   BackupImportSummary,
   ResponseCacheStats,
@@ -155,14 +156,26 @@ export const SettingsView = memo(function SettingsView({
     setUpdateLog(null);
     try {
       const res: UpdateApplyResponse = await api.applyUpdate();
-      if (res.status === "error") {
-        onNotify(res.message || "Update encountered an error", true);
-      } else {
-        onNotify(res.message || "Update applied successfully!");
-      }
       if (res.log) {
         setUpdateLog(res.log);
       }
+      if (res.status === "error") {
+        onNotify(res.message || "Update encountered an error", true);
+        return;
+      }
+
+      if (res.restarting) {
+        const targetVer = res.target_version || updateInfo?.latest_version || "latest";
+        onNotify(`Verified update — restarting Tesie to v${targetVer}…`);
+        const check = await waitForGatewayAfterUpdate(res.target_version || updateInfo?.latest_version);
+        if (check.online) {
+          onNotify(`Updated Tesie to v${check.version || targetVer}`);
+        }
+        window.location.reload();
+        return;
+      }
+
+      onNotify(res.message || "Update applied successfully!");
       await loadSettings();
       await handleCheckUpdate(true);
       await onReloadAll();

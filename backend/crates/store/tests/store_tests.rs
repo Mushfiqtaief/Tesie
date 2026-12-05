@@ -796,3 +796,40 @@ async fn factory_reset_wipes_data_but_keeps_the_admin_password() {
             .enabled
     );
 }
+
+#[tokio::test]
+async fn proxy_test_url_defaults_validates_and_resets() {
+    let store = Store::connect_in_memory().await.unwrap();
+    let initial = store.settings().get_settings().await.unwrap();
+    assert_eq!(initial.proxy_test_url, "https://www.gstatic.com/generate_204");
+
+    let updated = store
+        .settings()
+        .update_settings(UpdateSettingsInput {
+            proxy_test_url: Some("https://cp.cloudflare.com/generate_204".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.proxy_test_url, "https://cp.cloudflare.com/generate_204");
+
+    let err = store
+        .settings()
+        .update_settings(UpdateSettingsInput {
+            proxy_test_url: Some("ftp://invalid.example.com".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("http:// or https://"));
+
+    let reset = store
+        .settings()
+        .update_settings(UpdateSettingsInput {
+            proxy_test_url: Some("   ".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(reset.proxy_test_url, "https://www.gstatic.com/generate_204");
+}

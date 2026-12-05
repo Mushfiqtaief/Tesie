@@ -15,7 +15,9 @@ use tesie_store::{now_ms, Store};
 use tokio::process::Child;
 use tracing::{debug, info, warn};
 
-use crate::config_gen::{generate_mihomo_yaml, DEFAULT_MIHOMO_TEST_URL, TESROUTE_POOL_GROUP};
+use crate::config_gen::{
+    generate_mihomo_yaml_with_test_url, DEFAULT_MIHOMO_TEST_URL, TESROUTE_POOL_GROUP,
+};
 
 #[derive(Debug, Clone)]
 pub struct MihomoConfig {
@@ -138,7 +140,18 @@ impl MihomoController {
         let config_path = abs_work_dir.join("config.yaml");
 
         let nodes = store.proxies().list_proxies().await?;
-        let yaml = generate_mihomo_yaml(&cfg.ctl_addr, &cfg.ctl_secret, &nodes)?;
+        let configured_url = store
+            .settings()
+            .get_settings()
+            .await
+            .ok()
+            .map(|s| s.proxy_test_url);
+        let yaml = generate_mihomo_yaml_with_test_url(
+            &cfg.ctl_addr,
+            &cfg.ctl_secret,
+            &nodes,
+            configured_url.as_deref(),
+        )?;
         let write_path = config_path.clone();
         tokio::task::spawn_blocking(move || std::fs::write(&write_path, yaml))
             .await
@@ -280,7 +293,18 @@ impl MihomoController {
             // A failed query must abort the respawn: writing an empty config.yaml here
             // silently drops the whole proxy pool.
             let nodes = store.proxies().list_proxies().await?;
-            let yaml = generate_mihomo_yaml(&self.ctl_addr, &self.ctl_secret, &nodes)?;
+            let configured_url = store
+                .settings()
+                .get_settings()
+                .await
+                .ok()
+                .map(|s| s.proxy_test_url);
+            let yaml = generate_mihomo_yaml_with_test_url(
+                &self.ctl_addr,
+                &self.ctl_secret,
+                &nodes,
+                configured_url.as_deref(),
+            )?;
             let config_path = self.work_dir.join("config.yaml");
             let write_path = config_path.clone();
             tokio::task::spawn_blocking(move || std::fs::write(&write_path, yaml))
@@ -521,9 +545,20 @@ impl MihomoController {
         test_url: Option<&str>,
     ) -> Result<Vec<MihomoProxyState>> {
         let _guard = self.test_lock.lock().await;
+        let configured_url = if test_url.map(str::trim).is_some_and(|s| !s.is_empty()) {
+            None
+        } else {
+            store
+                .settings()
+                .get_settings()
+                .await
+                .ok()
+                .map(|s| s.proxy_test_url)
+        };
         let url = test_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| configured_url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
             .unwrap_or(DEFAULT_MIHOMO_TEST_URL);
 
         let encoded_group = encode_uri_path_segment(TESROUTE_POOL_GROUP);
@@ -648,7 +683,18 @@ impl MihomoController {
     pub async fn reload_from_store(&self, store: &Store) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
         let nodes = store.proxies().list_proxies().await?;
-        let yaml = generate_mihomo_yaml(&self.ctl_addr, &self.ctl_secret, &nodes)?;
+        let configured_url = store
+            .settings()
+            .get_settings()
+            .await
+            .ok()
+            .map(|s| s.proxy_test_url);
+        let yaml = generate_mihomo_yaml_with_test_url(
+            &self.ctl_addr,
+            &self.ctl_secret,
+            &nodes,
+            configured_url.as_deref(),
+        )?;
         let config_path = self.work_dir.join("config.yaml");
         if let Some(parent) = config_path.parent() {
             let parent = parent.to_path_buf();

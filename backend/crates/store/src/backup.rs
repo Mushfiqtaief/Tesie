@@ -164,6 +164,7 @@ impl BackupRepo {
                     default_free_ip_max_tokens: Some(s.default_free_ip_max_tokens),
                     session_ttl_ms: Some(s.session_ttl_ms),
                     proxy_test_interval_sec: Some(s.proxy_test_interval_sec),
+                    proxy_test_url: Some(s.proxy_test_url),
                     exhaustive_failover: Some(s.exhaustive_failover),
                     response_cache_enabled: Some(s.response_cache_enabled),
                     response_cache_ttl_sec: Some(s.response_cache_ttl_sec),

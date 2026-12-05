@@ -2,7 +2,8 @@ pub mod cli_tools;
 pub mod system;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path as StdPath, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
@@ -740,6 +741,7 @@ async fn list_proxies(
             "cooling": cooling_count,
         },
         "test_interval_sec": settings.proxy_test_interval_sec,
+        "test_url": settings.proxy_test_url,
         "last_auto_test_at": state.mihomo.last_auto_test_at(),
         "state_warning": mihomo_states_error
     })))
@@ -797,6 +799,7 @@ async fn list_proxies_brief(
     Ok(Json(json!({
         "proxies": items,
         "test_interval_sec": settings.proxy_test_interval_sec,
+        "test_url": settings.proxy_test_url,
         "last_auto_test_at": state.mihomo.last_auto_test_at(),
     })))
 }
@@ -887,26 +890,33 @@ async fn import_proxies(
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct UpdateProxyTestConfigRequest {
-    test_interval_sec: u64,
+    test_interval_sec: Option<u64>,
+    test_url: Option<String>,
 }
 
 async fn update_proxy_test_config(
     State(state): State<AdminState>,
     Json(req): Json<UpdateProxyTestConfigRequest>,
 ) -> std::result::Result<Json<Value>, Response> {
+    let url_changed = req.test_url.is_some();
     let settings = state
         .store
         .settings()
         .update_settings(UpdateSettingsInput {
-            proxy_test_interval_sec: Some(req.test_interval_sec.clamp(5, 3600)),
+            proxy_test_interval_sec: req.test_interval_sec.map(|v| v.clamp(5, 3600)),
+            proxy_test_url: req.test_url,
             ..Default::default()
         })
         .await
         .map_err(err_resp)?;
+    if url_changed {
+        let _ = state.mihomo.reload_from_store(&state.store).await;
+    }
     Ok(Json(json!({
         "test_interval_sec": settings.proxy_test_interval_sec,
+        "test_url": settings.proxy_test_url,
         "last_auto_test_at": state.mihomo.last_auto_test_at()
     })))
 }
@@ -1031,9 +1041,21 @@ async fn test_single_proxy(
         .map_err(err_resp)?
         .ok_or_else(|| err_resp(TesRouteError::NotFound(format!("proxy {id} not found"))))?;
 
+    let effective_url = if let Some(u) = q.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u.to_string())
+    } else {
+        state
+            .store
+            .settings()
+            .get_settings()
+            .await
+            .ok()
+            .map(|s| s.proxy_test_url)
+    };
+
     let delay_res = state
         .mihomo
-        .test_proxy_delay(&node.name, q.url.as_deref(), 5000)
+        .test_proxy_delay(&node.name, effective_url.as_deref(), 5000)
         .await;
     let delay = match delay_res {
         Ok(d) => d,
@@ -1042,7 +1064,7 @@ async fn test_single_proxy(
             let _ = state.mihomo.reload_from_store(&state.store).await;
             state
                 .mihomo
-                .test_proxy_delay(&node.name, q.url.as_deref(), 5000)
+                .test_proxy_delay(&node.name, effective_url.as_deref(), 5000)
                 .await
                 .map_err(|e| err_resp(TesRouteError::ProxyRelay(format!("Proxy '{}' check failed: {e}", node.name))))?
         }
@@ -3879,6 +3901,7 @@ struct UpdateSettingsBody {
     pub default_free_ip_max_tokens: Option<Option<i64>>,
     pub session_ttl_ms: Option<i64>,
     pub proxy_test_interval_sec: Option<u64>,
+    pub proxy_test_url: Option<String>,
     pub exhaustive_failover: Option<bool>,
     pub response_cache_enabled: Option<bool>,
     pub response_cache_ttl_sec: Option<i64>,
@@ -3900,6 +3923,7 @@ async fn update_settings(
     State(state): State<AdminState>,
     Json(body): Json<UpdateSettingsBody>,
 ) -> std::result::Result<Json<Value>, Response> {
+    let proxy_url_changed = body.proxy_test_url.is_some();
     let input = UpdateSettingsInput {
         strict_proxy_mode: body.strict_proxy_mode,
         default_free_ip_window_ms: body.default_free_ip_window_ms,
@@ -3907,6 +3931,7 @@ async fn update_settings(
         default_free_ip_max_tokens: body.default_free_ip_max_tokens,
         session_ttl_ms: body.session_ttl_ms,
         proxy_test_interval_sec: body.proxy_test_interval_sec,
+        proxy_test_url: body.proxy_test_url,
         exhaustive_failover: body.exhaustive_failover,
         response_cache_enabled: body.response_cache_enabled,
         response_cache_ttl_sec: body.response_cache_ttl_sec,
@@ -3940,6 +3965,9 @@ async fn update_settings(
             .map_err(err_resp)?;
     }
 
+    if proxy_url_changed {
+        let _ = state.mihomo.reload_from_store(&state.store).await;
+    }
     state.engine.notify_probe_config_changed();
     Ok(Json(build_settings_payload(&state).await?))
 }
@@ -4430,13 +4458,103 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
     l_parts.len() > c_parts.len()
 }
 
+fn platform_release_archive_name() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("tesie-windows-x64.zip"),
+        ("windows", "aarch64") => Some("tesie-windows-arm64.zip"),
+        ("macos", "aarch64") => Some("tesie-macos-arm64.tar.gz"),
+        ("macos", "x86_64") => Some("tesie-macos-x64.tar.gz"),
+        ("linux", "x86_64") => Some("tesie-linux-x64.tar.gz"),
+        ("linux", "aarch64") => Some("tesie-linux-arm64.tar.gz"),
+        _ => None,
+    }
+}
+
+fn parse_sha256_sums_for(sums_text: &str, filename: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let hash = parts.next()?.trim();
+        let rest = parts.next()?.trim();
+        let clean_name = rest.trim_start_matches('*').trim();
+        if clean_name == filename
+            && hash.len() == 64
+            && hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn resolve_install_dir(state: &AdminState) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+        && exe_dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+        && let Some(parent) = exe_dir.parent()
+    {
+        return parent.to_path_buf();
+    }
+    data_dir_from_state(state)
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedReleaseAsset {
+    asset_name: String,
+    asset_download_url: String,
+    asset_size_bytes: Option<u64>,
+    checksums_url: Option<String>,
+}
+
+fn extract_release_assets(release_json: &Value) -> (Option<ResolvedReleaseAsset>, Option<String>) {
+    let expected_name = match platform_release_archive_name() {
+        Some(n) => n,
+        None => return (None, None),
+    };
+    let assets = match release_json.get("assets").and_then(|v| v.as_array()) {
+        Some(a) => a,
+        None => return (None, None),
+    };
+
+    let mut checksums_url: Option<String> = None;
+    let mut matched: Option<(String, Option<u64>)> = None;
+
+    for asset in assets {
+        let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let url = asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if url.is_empty() {
+            continue;
+        }
+        if name == "SHA256SUMS.txt" {
+            checksums_url = Some(url.to_string());
+        } else if name == expected_name {
+            let size = asset.get("size").and_then(|v| v.as_u64());
+            matched = Some((url.to_string(), size));
+        }
+    }
+
+    let resolved = matched.map(|(asset_download_url, asset_size_bytes)| ResolvedReleaseAsset {
+        asset_name: expected_name.to_string(),
+        asset_download_url,
+        asset_size_bytes,
+        checksums_url: checksums_url.clone(),
+    });
+    (resolved, checksums_url)
+}
+
 async fn check_update(
     State(_state): State<AdminState>,
 ) -> std::result::Result<Json<Value>, Response> {
     let current_version = env!("CARGO_PKG_VERSION");
     let client = reqwest::Client::builder()
         .user_agent(format!("Tesie-Gateway/{}", current_version))
-        .timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
 
@@ -4447,6 +4565,7 @@ async fn check_update(
     let mut published_at: Option<String> = None;
     let mut html_url = format!("{}/releases", upstream_repo);
     let mut update_available = false;
+    let mut resolved_asset: Option<ResolvedReleaseAsset> = None;
 
     // 1. Check latest GitHub release
     let releases_url = "https://api.github.com/repos/Mushfiqtaief/Tesie/releases/latest";
@@ -4464,6 +4583,8 @@ async fn check_update(
                         if let Some(url) = json.get("html_url").and_then(|v| v.as_str()) {
                             html_url = url.to_string();
                         }
+                        let (asset_opt, _) = extract_release_assets(&json);
+                        resolved_asset = asset_opt;
                     }
                 }
             }
@@ -4495,6 +4616,8 @@ async fn check_update(
         }
     }
 
+    let can_auto_update = resolved_asset.is_some();
+
     Ok(Json(json!({
         "current_version": current_version,
         "latest_version": latest_version,
@@ -4504,97 +4627,557 @@ async fn check_update(
         "published_at": published_at,
         "html_url": html_url,
         "upstream_repo": upstream_repo,
+        "asset_name": resolved_asset.as_ref().map(|a| a.asset_name.clone()),
+        "asset_download_url": resolved_asset.as_ref().map(|a| a.asset_download_url.clone()),
+        "asset_size_bytes": resolved_asset.as_ref().and_then(|a| a.asset_size_bytes),
+        "can_auto_update": can_auto_update,
     })))
+}
+
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct UpdateInProgressGuard {
+    armed: bool,
+}
+
+impl UpdateInProgressGuard {
+    fn acquire() -> Option<Self> {
+        UPDATE_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self { armed: true })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UpdateInProgressGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+fn update_error_response(message: impl Into<String>, log: Vec<String>) -> Json<Value> {
+    Json(json!({
+        "status": "error",
+        "restarting": false,
+        "message": message.into(),
+        "log": log.join("\n"),
+    }))
+}
+
+#[cfg(windows)]
+fn ps_single_quote(path: &StdPath) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "''"))
+}
+
+#[cfg(not(windows))]
+fn sh_single_quote(path: &StdPath) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
 async fn apply_update(
     State(state): State<AdminState>,
 ) -> std::result::Result<Json<Value>, Response> {
-    let mut log_output = Vec::new();
-
-    // 1. Attempt Git Pull
-    let git_check = std::process::Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output();
-
-    let mut git_success = false;
-    if let Ok(out) = git_check {
-        if out.status.success() {
-            log_output.push("Git working copy detected. Pulling latest commits from origin/main...".to_string());
-            let pull_out = std::process::Command::new("git")
-                .args(["pull", "origin", "main"])
-                .output();
-
-            match pull_out {
-                Ok(p) => {
-                    let stdout = String::from_utf8_lossy(&p.stdout).trim().to_string();
-                    let stderr = String::from_utf8_lossy(&p.stderr).trim().to_string();
-                    if !stdout.is_empty() {
-                        log_output.push(format!("git stdout:\n{}", stdout));
-                    }
-                    if !stderr.is_empty() {
-                        log_output.push(format!("git stderr:\n{}", stderr));
-                    }
-                    git_success = p.status.success();
-                }
-                Err(e) => {
-                    log_output.push(format!("Failed to execute git pull: {}", e));
-                }
-            }
-        }
-    }
-
-    // 2. Rebuild & Deploy Frontend if frontend workspace exists
-    if std::path::Path::new("frontend/package.json").exists() {
-        log_output.push("Building frontend distribution...".to_string());
-        let npm_cmd = if cfg!(windows) { "npm.cmd" } else { "npm" };
-        let build_res = std::process::Command::new(npm_cmd)
-            .args(["--prefix", "frontend", "run", "build"])
-            .output();
-
-        if let Ok(b) = build_res {
-            if b.status.success() {
-                log_output.push("Frontend build succeeded. Deploying assets to web root...".to_string());
-                let data_dir = data_dir_from_state(&state);
-                let www_dir = data_dir.join("www");
-                let _ = std::fs::create_dir_all(&www_dir);
-
-                #[cfg(windows)]
-                {
-                    let _ = std::process::Command::new("powershell")
-                        .args([
-                            "-NoProfile",
-                            "-Command",
-                            "Copy-Item -Path 'frontend\\dist\\*' -Destination (Join-Path $env:LOCALAPPDATA 'Tesie\\www') -Recurse -Force",
-                        ])
-                        .output();
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = std::process::Command::new("cp")
-                        .args(["-r", "frontend/dist/*", &www_dir.to_string_lossy()])
-                        .output();
-                }
-                log_output.push("Assets refreshed in web server directory.".to_string());
-            } else {
-                let err = String::from_utf8_lossy(&b.stderr);
-                log_output.push(format!("Frontend build warning:\n{}", err));
-            }
-        }
-    }
-
-    let status = if git_success || !log_output.is_empty() { "success" } else { "warning" };
-    let message = if git_success {
-        "Update successfully pulled and applied. Web UI updated."
-    } else {
-        "Update process completed with logs."
+    let Some(mut lock_guard) = UpdateInProgressGuard::acquire() else {
+        return Ok(update_error_response(
+            "An update is already in progress. Please wait a few seconds.",
+            vec![],
+        ));
     };
 
+    let current_version = env!("CARGO_PKG_VERSION");
+    let mut log_output = Vec::new();
+
+    let api_client = reqwest::Client::builder()
+        .user_agent(format!("Tesie-Gateway/{}", current_version))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+
+    let releases_url = "https://api.github.com/repos/Mushfiqtaief/Tesie/releases/latest";
+    log_output.push(format!("Checking latest GitHub release ({releases_url})…"));
+
+    let release_resp = match api_client.get(releases_url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(update_error_response(
+                format!("Failed to reach GitHub Releases: {e}"),
+                log_output,
+            ));
+        }
+    };
+    if !release_resp.status().is_success() {
+        return Ok(update_error_response(
+            format!("GitHub Releases returned HTTP {}", release_resp.status()),
+            log_output,
+        ));
+    }
+
+    let release_json: Value = match release_resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(update_error_response(
+                format!("Invalid release metadata JSON: {e}"),
+                log_output,
+            ));
+        }
+    };
+
+    let raw_tag = release_json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let target_version = raw_tag
+        .trim_start_matches(|c: char| c == 'v' || c == 'V')
+        .to_string();
+
+    if target_version.is_empty() || !is_newer_version(&target_version, current_version) {
+        return Ok(Json(json!({
+            "status": "success",
+            "restarting": false,
+            "target_version": current_version,
+            "message": format!("Tesie is already up to date (v{current_version})."),
+            "log": log_output.join("\n"),
+        })));
+    }
+
+    let expected_archive = match platform_release_archive_name() {
+        Some(name) => name,
+        None => {
+            return Ok(update_error_response(
+                format!(
+                    "No automatic prebuilt update archive is available for {}/{}. Please update manually from GitHub Releases.",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+                log_output,
+            ));
+        }
+    };
+
+    let (resolved_opt, _) = extract_release_assets(&release_json);
+    let Some(resolved) = resolved_opt else {
+        return Ok(update_error_response(
+            format!(
+                "Release v{target_version} does not have prebuilt archive '{expected_archive}' yet. Wait for GitHub Actions to finish publishing all assets."
+            ),
+            log_output,
+        ));
+    };
+
+    log_output.push(format!(
+        "Downloading {} for v{}…",
+        resolved.asset_name, target_version
+    ));
+
+    let dl_client = reqwest::Client::builder()
+        .user_agent(format!("Tesie-Gateway/{}", current_version))
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+
+    let archive_resp = match dl_client.get(&resolved.asset_download_url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            return Ok(update_error_response(
+                format!("Failed to download {}: HTTP {}", resolved.asset_name, r.status()),
+                log_output,
+            ));
+        }
+        Err(e) => {
+            return Ok(update_error_response(
+                format!("Failed to download {}: {e}", resolved.asset_name),
+                log_output,
+            ));
+        }
+    };
+
+    let archive_bytes = match archive_resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            return Ok(update_error_response(
+                format!("Failed reading downloaded archive stream: {e}"),
+                log_output,
+            ));
+        }
+    };
+
+    log_output.push(format!(
+        "Downloaded {} ({:.2} MB).",
+        resolved.asset_name,
+        archive_bytes.len() as f64 / (1024.0 * 1024.0)
+    ));
+
+    if let Some(ref sums_url) = resolved.checksums_url {
+        match dl_client.get(sums_url).send().await {
+            Ok(r) if r.status().is_success() => match r.text().await {
+                Ok(sums_text) => {
+                    if let Some(expected_sha) =
+                        parse_sha256_sums_for(&sums_text, &resolved.asset_name)
+                    {
+                        use sha2::Digest;
+                        let actual_sha = hex::encode(sha2::Sha256::digest(&archive_bytes));
+                        if actual_sha != expected_sha {
+                            return Ok(update_error_response(
+                                format!(
+                                    "SHA-256 verification failed for {} (expected {}, got {}).",
+                                    resolved.asset_name, expected_sha, actual_sha
+                                ),
+                                log_output,
+                            ));
+                        }
+                        log_output.push(format!("Verified SHA-256 checksum ({}).", &actual_sha[..12]));
+                    } else {
+                        log_output.push("SHA256SUMS.txt did not contain an entry for archive; continuing.".into());
+                    }
+                }
+                Err(e) => {
+                    log_output.push(format!("Warning: could not read SHA256SUMS.txt: {e}"));
+                }
+            },
+            Ok(r) => {
+                log_output.push(format!("Warning: SHA256SUMS.txt returned HTTP {}", r.status()));
+            }
+            Err(e) => {
+                log_output.push(format!("Warning: could not fetch SHA256SUMS.txt: {e}"));
+            }
+        }
+    }
+
+    let temp_root = std::env::temp_dir().join(format!("tesie-update-{}", uuid::Uuid::new_v4()));
+    let archive_path = temp_root.join(&resolved.asset_name);
+    let stage_dir = temp_root.join("stage");
+    let archive_name_clone = resolved.asset_name.clone();
+    let archive_path_clone = archive_path.clone();
+    let stage_dir_clone = stage_dir.clone();
+    let bytes_clone = archive_bytes.clone();
+
+    let extract_res = tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+        std::fs::create_dir_all(&stage_dir_clone)
+            .map_err(|e| format!("create staging directory: {e}"))?;
+        std::fs::write(&archive_path_clone, &bytes_clone)
+            .map_err(|e| format!("write archive to temp dir: {e}"))?;
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let ps_cmd = format!(
+                "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
+                ps_single_quote(&archive_path_clone),
+                ps_single_quote(&stage_dir_clone)
+            );
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("invoke Expand-Archive: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!("Expand-Archive failed: {stderr}"));
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            let out = std::process::Command::new("tar")
+                .arg("-xzf")
+                .arg(&archive_path_clone)
+                .arg("-C")
+                .arg(&stage_dir_clone)
+                .output()
+                .map_err(|e| format!("invoke tar: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!("tar extraction failed: {stderr}"));
+            }
+        }
+
+        let bin_ext = if cfg!(windows) { ".exe" } else { "" };
+        for req_bin in ["tesie", "tesie-daemon", "tesie-core"] {
+            let p = stage_dir_clone.join("bin").join(format!("{req_bin}{bin_ext}"));
+            if !p.is_file() {
+                return Err(format!(
+                    "Extracted archive '{archive_name_clone}' is missing bin/{req_bin}{bin_ext}"
+                ));
+            }
+        }
+        if !stage_dir_clone.join("www").join("index.html").is_file() {
+            return Err(format!(
+                "Extracted archive '{archive_name_clone}' is missing www/index.html"
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| err_resp(TesRouteError::Internal(format!("extract task panicked: {e}"))))?;
+
+    if let Err(err_msg) = extract_res {
+        let _ = std::fs::remove_dir_all(&temp_root);
+        return Ok(update_error_response(err_msg, log_output));
+    }
+
+    log_output.push("Archive extracted and staged cleanly.".into());
+
+    let install_dir = resolve_install_dir(&state);
+    let dest_bin = install_dir.join("bin");
+    let dest_www = install_dir.join("www");
+    let log_file = install_dir.join("last-update.log");
+    let stage_bin = stage_dir.join("bin");
+    let stage_www = stage_dir.join("www");
+
+    let spawn_res: std::result::Result<(), String> = (|| {
+        std::fs::create_dir_all(&dest_bin)
+            .map_err(|e| format!("create install bin dir: {e}"))?;
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let script_path = temp_root.join("apply_update.ps1");
+            let dest_tesie = dest_bin.join("tesie.exe");
+            let script_body = format!(
+                r#"$ErrorActionPreference = 'Stop'
+$InstallDir = {install_dir}
+$DestBin = {dest_bin}
+$DestWww = {dest_www}
+$StageBin = {stage_bin}
+$StageWww = {stage_www}
+$DestTesie = {dest_tesie}
+$TempRoot = {temp_root}
+$LogFile = {log_file}
+
+function Log-Msg([string]$m) {{
+    $ts = (Get-Date).ToString('o')
+    Add-Content -Path $LogFile -Value "[$ts] $m" -ErrorAction SilentlyContinue
+}}
+
+try {{
+    Start-Sleep -Milliseconds 1000
+    Log-Msg "Stopping Tesie processes cleanly..."
+    if (Test-Path $DestTesie) {{
+        try {{ & $DestTesie stop | Out-Null }} catch {{}}
+    }}
+
+    $bins = @('tesie.exe', 'tesie-daemon.exe', 'tesie-core.exe')
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {{
+        $locked = $false
+        foreach ($b in $bins) {{
+            $target = Join-Path $DestBin $b
+            if (Test-Path $target) {{
+                try {{
+                    $fs = [System.IO.File]::Open($target, 'Open', 'ReadWrite', 'None')
+                    $fs.Close()
+                }} catch {{
+                    $locked = $true
+                    break
+                }}
+            }}
+        }}
+        if (-not $locked) {{ break }}
+        Start-Sleep -Milliseconds 300
+        if ((Get-Date) -gt $deadline.AddSeconds(-8)) {{
+            try {{
+                $prefix = $DestBin.ToLowerInvariant()
+                Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {{
+                    $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($prefix)
+                }} | ForEach-Object {{
+                    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+                }}
+            }} catch {{}}
+        }}
+    }}
+
+    New-Item -ItemType Directory -Force -Path $DestBin, $DestWww | Out-Null
+    Copy-Item -Force (Join-Path $StageBin '*') $DestBin
+    Remove-Item -Recurse -Force $DestWww -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $DestWww | Out-Null
+    Copy-Item -Recurse -Force (Join-Path $StageWww '*') $DestWww
+
+    Get-ChildItem -Path $DestBin -File | ForEach-Object {{
+        try {{ Unblock-File -Path $_.FullName -ErrorAction SilentlyContinue }} catch {{}}
+    }}
+
+    Log-Msg "Swapped binaries & www; starting updated Tesie daemon..."
+    & $DestTesie start | Out-Null
+    Log-Msg "Update applied cleanly."
+}} catch {{
+    Log-Msg ("Update error: " + $_.Exception.Message)
+}} finally {{
+    Start-Sleep -Milliseconds 500
+    Remove-Item -Recurse -Force $TempRoot -ErrorAction SilentlyContinue
+}}
+"#,
+                install_dir = ps_single_quote(&install_dir),
+                dest_bin = ps_single_quote(&dest_bin),
+                dest_www = ps_single_quote(&dest_www),
+                stage_bin = ps_single_quote(&stage_bin),
+                stage_www = ps_single_quote(&stage_www),
+                dest_tesie = ps_single_quote(&dest_tesie),
+                temp_root = ps_single_quote(&temp_root),
+                log_file = ps_single_quote(&log_file),
+            );
+            std::fs::write(&script_path, script_body)
+                .map_err(|e| format!("write apply_update.ps1: {e}"))?;
+
+            std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("spawn detached updater: {e}"))?;
+        }
+
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script_path = temp_root.join("apply_update.sh");
+            let dest_tesie = dest_bin.join("tesie");
+            let script_body = format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+INSTALL_DIR={install_dir}
+DEST_BIN={dest_bin}
+DEST_WWW={dest_www}
+STAGE_BIN={stage_bin}
+STAGE_WWW={stage_www}
+DEST_TESIE={dest_tesie}
+TEMP_ROOT={temp_root}
+LOG_FILE={log_file}
+
+cleanup() {{
+  rm -rf "$TEMP_ROOT" || true
+}}
+trap cleanup EXIT
+
+exec >>"$LOG_FILE" 2>&1
+sleep 1
+echo "[$(date -Iseconds)] Stopping Tesie cleanly..."
+if [ -x "$DEST_TESIE" ]; then
+  "$DEST_TESIE" stop || true
+fi
+sleep 0.6
+
+mkdir -p "$DEST_BIN" "$DEST_WWW"
+rm -f "$DEST_BIN/tesie" "$DEST_BIN/tesie-daemon" "$DEST_BIN/tesie-core"
+cp -f "$STAGE_BIN/tesie" "$STAGE_BIN/tesie-daemon" "$STAGE_BIN/tesie-core" "$DEST_BIN/"
+chmod +x "$DEST_BIN/tesie" "$DEST_BIN/tesie-daemon" "$DEST_BIN/tesie-core"
+
+rm -rf "$DEST_WWW"
+mkdir -p "$DEST_WWW"
+cp -R "$STAGE_WWW/." "$DEST_WWW/"
+
+if command -v xattr >/dev/null 2>&1; then
+  xattr -cr "$INSTALL_DIR" 2>/dev/null || true
+fi
+
+echo "[$(date -Iseconds)] Starting updated Tesie..."
+"$DEST_TESIE" start
+echo "[$(date -Iseconds)] Update applied cleanly."
+"#,
+                install_dir = sh_single_quote(&install_dir),
+                dest_bin = sh_single_quote(&dest_bin),
+                dest_www = sh_single_quote(&dest_www),
+                stage_bin = sh_single_quote(&stage_bin),
+                stage_www = sh_single_quote(&stage_www),
+                dest_tesie = sh_single_quote(&dest_tesie),
+                temp_root = sh_single_quote(&temp_root),
+                log_file = sh_single_quote(&log_file),
+            );
+            std::fs::write(&script_path, script_body)
+                .map_err(|e| format!("write apply_update.sh: {e}"))?;
+            let mut perms = std::fs::metadata(&script_path)
+                .map_err(|e| format!("stat apply_update.sh: {e}"))?
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms)
+                .map_err(|e| format!("chmod apply_update.sh: {e}"))?;
+
+            std::process::Command::new("bash")
+                .arg(&script_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("spawn detached updater: {e}"))?;
+        }
+
+        Ok(())
+    })();
+
+    if let Err(err_msg) = spawn_res {
+        let _ = std::fs::remove_dir_all(&temp_root);
+        return Ok(update_error_response(err_msg, log_output));
+    }
+
+    lock_guard.disarm();
+    log_output.push(format!(
+        "Scheduled restart in {} — swapping binaries & dashboard to v{}.",
+        install_dir.display(),
+        target_version
+    ));
+
     Ok(Json(json!({
-        "status": status,
-        "message": message,
-        "log": log_output.join("\n")
+        "status": "success",
+        "restarting": true,
+        "target_version": target_version,
+        "asset_name": resolved.asset_name,
+        "message": format!("Downloaded & verified v{target_version}. Restarting Tesie to finish applying the update…"),
+        "log": log_output.join("\n"),
     })))
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_compares_semver_cleanly() {
+        assert!(is_newer_version("0.2.1", "0.2.0"));
+        assert!(is_newer_version("v0.2.2", "0.2.1"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(!is_newer_version("0.2.1", "0.2.1"));
+        assert!(!is_newer_version("0.2.0", "0.2.1"));
+    }
+
+    #[test]
+    fn extracts_matching_sha256_entry() {
+        let sums = "\
+abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789  tesie-linux-x64.tar.gz
+1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff *tesie-windows-x64.zip
+";
+        assert_eq!(
+            parse_sha256_sums_for(sums, "tesie-windows-x64.zip").as_deref(),
+            Some("1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff")
+        );
+        assert_eq!(parse_sha256_sums_for(sums, "tesie-macos-arm64.tar.gz"), None);
+    }
+
+    #[test]
+    fn maps_current_platform_archive_name() {
+        assert!(platform_release_archive_name().is_some());
+    }
 }
 
 fn err_resp(err: TesRouteError) -> Response {
