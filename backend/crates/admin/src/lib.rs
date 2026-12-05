@@ -4501,12 +4501,47 @@ fn resolve_install_dir(state: &AdminState) -> PathBuf {
     data_dir_from_state(state)
 }
 
+const UPSTREAM_REPO_URL: &str = "https://github.com/Mushfiqtaief/Tesie";
+const GITHUB_API_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/Mushfiqtaief/Tesie/releases/latest";
+const GITHUB_WEB_LATEST_RELEASE_URL: &str =
+    "https://github.com/Mushfiqtaief/Tesie/releases/latest";
+
 #[derive(Debug, Clone)]
 struct ResolvedReleaseAsset {
     asset_name: String,
     asset_download_url: String,
     asset_size_bytes: Option<u64>,
     checksums_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct UpstreamReleaseInfo {
+    tag_name: String,
+    clean_version: String,
+    release_name: Option<String>,
+    release_notes: Option<String>,
+    published_at: Option<String>,
+    html_url: String,
+    resolved_asset: Option<ResolvedReleaseAsset>,
+}
+
+fn extract_tag_from_release_redirect(location: &str) -> Option<String> {
+    let clean = location
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let (_, tag) = clean.rsplit_once("/releases/tag/")?;
+    let tag = tag.trim();
+    if tag.is_empty()
+        || tag.contains('/')
+        || tag.eq_ignore_ascii_case("nightly")
+        || !tag.chars().any(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(tag.to_string())
 }
 
 fn extract_release_assets(release_json: &Value) -> (Option<ResolvedReleaseAsset>, Option<String>) {
@@ -4548,17 +4583,141 @@ fn extract_release_assets(release_json: &Value) -> (Option<ResolvedReleaseAsset>
     (resolved, checksums_url)
 }
 
+async fn fetch_latest_upstream_release(
+    client: &reqwest::Client,
+    user_agent: &str,
+) -> std::result::Result<UpstreamReleaseInfo, String> {
+    let api_error = match client.get(GITHUB_API_LATEST_RELEASE_URL).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(json) => {
+                if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
+                    let tag_trimmed = tag.trim();
+                    if !tag_trimmed.is_empty() {
+                        let clean_version = tag_trimmed
+                            .trim_start_matches(|c: char| c == 'v' || c == 'V')
+                            .to_string();
+                        let release_name = json
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+                        let release_notes = json
+                            .get("body")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+                        let published_at = json
+                            .get("published_at")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+                        let html_url = json
+                            .get("html_url")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("{UPSTREAM_REPO_URL}/releases/tag/{tag_trimmed}"));
+                        let (resolved_asset, _) = extract_release_assets(&json);
+                        return Ok(UpstreamReleaseInfo {
+                            tag_name: tag_trimmed.to_string(),
+                            clean_version,
+                            release_name,
+                            release_notes,
+                            published_at,
+                            html_url,
+                            resolved_asset,
+                        });
+                    }
+                }
+                "GitHub API release response missing tag_name".to_string()
+            }
+            Err(e) => format!("Invalid GitHub API release metadata JSON: {e}"),
+        },
+        Ok(resp) => format!("GitHub API returned HTTP {}", resp.status()),
+        Err(e) => format!("Failed to reach GitHub API: {e}"),
+    };
+
+    // Fallback to the unthrottled github.com /releases/latest 302 redirect + direct asset HEAD check
+    let no_redirect_client = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("{api_error}; fallback client build failed: {e}"))?;
+
+    let redirect_resp = no_redirect_client
+        .get(GITHUB_WEB_LATEST_RELEASE_URL)
+        .send()
+        .await
+        .map_err(|e| format!("{api_error}; fallback redirect request failed: {e}"))?;
+
+    let status = redirect_resp.status();
+    let location = redirect_resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!(
+                "{api_error}; fallback redirect returned HTTP {status} without Location header"
+            )
+        })?;
+
+    let tag_name = extract_tag_from_release_redirect(&location).ok_or_else(|| {
+        format!("{api_error}; could not extract release tag from redirect '{location}'")
+    })?;
+
+    let clean_version = tag_name
+        .trim_start_matches(|c: char| c == 'v' || c == 'V')
+        .to_string();
+    let html_url = format!("{UPSTREAM_REPO_URL}/releases/tag/{tag_name}");
+    let release_name = Some(format!("Tesie {tag_name}"));
+
+    let mut resolved_asset = None;
+    if let Some(expected_name) = platform_release_archive_name() {
+        let asset_download_url =
+            format!("{UPSTREAM_REPO_URL}/releases/download/{tag_name}/{expected_name}");
+        let checksums_url = Some(format!(
+            "{UPSTREAM_REPO_URL}/releases/download/{tag_name}/SHA256SUMS.txt"
+        ));
+        if let Ok(head_resp) = client.head(&asset_download_url).send().await
+            && head_resp.status().is_success()
+        {
+            let asset_size_bytes = head_resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| head_resp.content_length())
+                .filter(|&n| n > 0);
+            resolved_asset = Some(ResolvedReleaseAsset {
+                asset_name: expected_name.to_string(),
+                asset_download_url,
+                asset_size_bytes,
+                checksums_url,
+            });
+        }
+    }
+
+    Ok(UpstreamReleaseInfo {
+        tag_name,
+        clean_version,
+        release_name,
+        release_notes: None,
+        published_at: None,
+        html_url,
+        resolved_asset,
+    })
+}
+
 async fn check_update(
     State(_state): State<AdminState>,
 ) -> std::result::Result<Json<Value>, Response> {
     let current_version = env!("CARGO_PKG_VERSION");
+    let user_agent = format!("Tesie-Gateway/{}", current_version);
     let client = reqwest::Client::builder()
-        .user_agent(format!("Tesie-Gateway/{}", current_version))
+        .user_agent(&user_agent)
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
 
-    let upstream_repo = "https://github.com/Mushfiqtaief/Tesie";
+    let upstream_repo = UPSTREAM_REPO_URL;
     let mut latest_version = current_version.to_string();
     let mut release_name: Option<String> = None;
     let mut release_notes: Option<String> = None;
@@ -4567,28 +4726,17 @@ async fn check_update(
     let mut update_available = false;
     let mut resolved_asset: Option<ResolvedReleaseAsset> = None;
 
-    // 1. Check latest GitHub release
-    let releases_url = "https://api.github.com/repos/Mushfiqtaief/Tesie/releases/latest";
-    if let Ok(resp) = client.get(releases_url).send().await {
-        if resp.status().is_success() {
-            if let Ok(json) = resp.json::<Value>().await {
-                if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
-                    let clean_tag = tag.trim_start_matches(|c: char| c == 'v' || c == 'V');
-                    if is_newer_version(clean_tag, current_version) {
-                        latest_version = clean_tag.to_string();
-                        update_available = true;
-                        release_name = json.get("name").and_then(|v| v.as_str()).map(String::from);
-                        release_notes = json.get("body").and_then(|v| v.as_str()).map(String::from);
-                        published_at = json.get("published_at").and_then(|v| v.as_str()).map(String::from);
-                        if let Some(url) = json.get("html_url").and_then(|v| v.as_str()) {
-                            html_url = url.to_string();
-                        }
-                        let (asset_opt, _) = extract_release_assets(&json);
-                        resolved_asset = asset_opt;
-                    }
-                }
-            }
-        }
+    // 1. Check latest GitHub release (API primary, web redirect fallback when API is rate-limited)
+    if let Ok(info) = fetch_latest_upstream_release(&client, &user_agent).await
+        && is_newer_version(&info.clean_version, current_version)
+    {
+        latest_version = info.clean_version;
+        update_available = true;
+        release_name = info.release_name;
+        release_notes = info.release_notes;
+        published_at = info.published_at;
+        html_url = info.html_url;
+        resolved_asset = info.resolved_asset;
     }
 
     // 2. Fallback to GitHub Tags if no formal release is marked latest or not newer
@@ -4691,51 +4839,31 @@ async fn apply_update(
     };
 
     let current_version = env!("CARGO_PKG_VERSION");
+    let user_agent = format!("Tesie-Gateway/{}", current_version);
     let mut log_output = Vec::new();
 
     let api_client = reqwest::Client::builder()
-        .user_agent(format!("Tesie-Gateway/{}", current_version))
+        .user_agent(&user_agent)
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
 
-    let releases_url = "https://api.github.com/repos/Mushfiqtaief/Tesie/releases/latest";
-    log_output.push(format!("Checking latest GitHub release ({releases_url})…"));
+    log_output.push(format!(
+        "Checking latest GitHub release ({GITHUB_API_LATEST_RELEASE_URL})…"
+    ));
 
-    let release_resp = match api_client.get(releases_url).send().await {
-        Ok(r) => r,
-        Err(e) => {
+    let release_info = match fetch_latest_upstream_release(&api_client, &user_agent).await {
+        Ok(info) => info,
+        Err(err_msg) => {
             return Ok(update_error_response(
-                format!("Failed to reach GitHub Releases: {e}"),
-                log_output,
-            ));
-        }
-    };
-    if !release_resp.status().is_success() {
-        return Ok(update_error_response(
-            format!("GitHub Releases returned HTTP {}", release_resp.status()),
-            log_output,
-        ));
-    }
-
-    let release_json: Value = match release_resp.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            return Ok(update_error_response(
-                format!("Invalid release metadata JSON: {e}"),
+                format!("Failed to reach GitHub Releases: {err_msg}"),
                 log_output,
             ));
         }
     };
 
-    let raw_tag = release_json
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let target_version = raw_tag
-        .trim_start_matches(|c: char| c == 'v' || c == 'V')
-        .to_string();
+    let target_version = release_info.clean_version.clone();
+    log_output.push(format!("Latest upstream release: {}", release_info.tag_name));
 
     if target_version.is_empty() || !is_newer_version(&target_version, current_version) {
         return Ok(Json(json!({
@@ -4761,8 +4889,7 @@ async fn apply_update(
         }
     };
 
-    let (resolved_opt, _) = extract_release_assets(&release_json);
-    let Some(resolved) = resolved_opt else {
+    let Some(resolved) = release_info.resolved_asset else {
         return Ok(update_error_response(
             format!(
                 "Release v{target_version} does not have prebuilt archive '{expected_archive}' yet. Wait for GitHub Actions to finish publishing all assets."
@@ -5177,6 +5304,39 @@ abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789  tesie-linux-x6
     #[test]
     fn maps_current_platform_archive_name() {
         assert!(platform_release_archive_name().is_some());
+    }
+
+    #[test]
+    fn extracts_tag_from_github_release_redirect() {
+        assert_eq!(
+            extract_tag_from_release_redirect(
+                "https://github.com/Mushfiqtaief/Tesie/releases/tag/v0.2.2"
+            )
+            .as_deref(),
+            Some("v0.2.2")
+        );
+        assert_eq!(
+            extract_tag_from_release_redirect(
+                "https://github.com/Mushfiqtaief/Tesie/releases/tag/v0.2.3?ref=1#notes"
+            )
+            .as_deref(),
+            Some("v0.2.3")
+        );
+        assert_eq!(
+            extract_tag_from_release_redirect("/Mushfiqtaief/Tesie/releases/tag/v1.0.0/")
+                .as_deref(),
+            Some("v1.0.0")
+        );
+        assert_eq!(
+            extract_tag_from_release_redirect(
+                "https://github.com/Mushfiqtaief/Tesie/releases/tag/nightly"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_release_redirect("https://github.com/Mushfiqtaief/Tesie/releases"),
+            None
+        );
     }
 }
 
