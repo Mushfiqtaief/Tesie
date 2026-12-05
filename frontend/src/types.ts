@@ -970,6 +970,27 @@ export interface ResetCooldownsResponse {
   cleared_model_failures: number;
 }
 
+export interface FactoryResetSummary {
+  proxy_nodes: number;
+  ip_quotas: number;
+  provider_connections: number;
+  api_keys: number;
+  provider_configs: number;
+  combos: number;
+  usage_logs: number;
+  custom_providers: number;
+  model_overrides?: number;
+  token_saver_logs: number;
+  response_cache: number;
+  settings_reset: number;
+}
+
+export interface FactoryResetResponse {
+  ok: boolean;
+  summary: FactoryResetSummary;
+  message: string;
+}
+
 export interface CreateProxyPayload {
   name?: string;
   proxy_type?: string;

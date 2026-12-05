@@ -178,6 +178,7 @@ pub fn admin_router(state: AdminState) -> Router {
             post(reset_all_cooldowns_maintenance),
         )
         .route("/maintenance/prune-logs", post(prune_logs_maintenance))
+        .route("/maintenance/factory-reset", post(factory_reset_maintenance))
         .route("/cache/stats", get(get_cache_stats))
         .route("/cache/purge", post(purge_cache))
         .route(
@@ -4064,6 +4065,38 @@ async fn prune_logs_maintenance(
         "deleted_logs": deleted,
         "remaining_logs": remaining,
         "message": format!("Pruned {} old logs. {} logs remaining.", deleted, remaining),
+    })))
+}
+
+#[derive(Deserialize)]
+struct FactoryResetInput {
+    confirm: String,
+}
+
+async fn factory_reset_maintenance(
+    State(state): State<AdminState>,
+    Json(body): Json<FactoryResetInput>,
+) -> std::result::Result<Json<Value>, Response> {
+    if body.confirm != "RESET" {
+        return Err(err_resp(TesRouteError::BadRequest(
+            "factory reset requires confirm = \"RESET\"".to_string(),
+        )));
+    }
+
+    let summary = state.store.factory_reset().await.map_err(err_resp)?;
+
+    if let Some(ref mem) = state.memory_cache {
+        mem.clear();
+    }
+    let _ = state.engine.antigravity().clear_all_model_cooldowns();
+    let _ = state.mihomo.reload_from_store(&state.store).await;
+    state.engine.notify_probe_config_changed();
+    state.engine.antigravity().notify_probe_config_changed();
+
+    Ok(Json(json!({
+        "ok": true,
+        "summary": summary,
+        "message": "All data cleared. Configuration restored to defaults.",
     })))
 }
 

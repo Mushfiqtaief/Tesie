@@ -79,6 +79,10 @@ export const SettingsView = memo(function SettingsView({
   const [clearingLogs, setClearingLogs] = useState(false);
   const [clearingTokenSaver, setClearingTokenSaver] = useState(false);
 
+  // Factory reset
+  const [resettingAll, setResettingAll] = useState(false);
+  const [resetConfirmText, setResetConfirmText] = useState("");
+
   // Response Cache & Log Retention state
   const [cacheStats, setCacheStats] = useState<ResponseCacheStats | null>(null);
   const [togglingCache, setTogglingCache] = useState(false);
@@ -361,6 +365,21 @@ export const SettingsView = memo(function SettingsView({
       onNotify(err instanceof Error ? err.message : "Failed to clear Token Saver stats", true);
     } finally {
       setClearingTokenSaver(false);
+    }
+  }
+
+  async function handleFactoryReset() {
+    setResettingAll(true);
+    try {
+      const res = await api.factoryReset();
+      setResetConfirmText("");
+      onNotify(res.message || "All data cleared");
+      await loadSettings();
+      await onReloadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to reset all data", true);
+    } finally {
+      setResettingAll(false);
     }
   }
 
@@ -1291,6 +1310,62 @@ export const SettingsView = memo(function SettingsView({
               </Button>
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* ──────────────────────────────────────────────────────────── */}
+      {/* Section 5: Danger Zone — Reset Everything                    */}
+      {/* ──────────────────────────────────────────────────────────── */}
+      <section className="tr-surface-card overflow-hidden rounded-2xl">
+        <div className="bg-[var(--danger-soft)]/30 px-6 py-4">
+          <h2 className="flex items-center gap-2 text-sm font-semibold tracking-tight text-[var(--danger)]">
+            <Trash2 className="h-4 w-4" />
+            Danger Zone
+          </h2>
+          <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+            Irreversible. Wipes all proxies, accounts, API keys, combos, custom providers, request
+            history, cache, and telemetry, then restores settings to defaults.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-4">
+          <div className="max-w-lg">
+            <div className="text-sm font-medium text-[var(--text-primary)]">
+              Reset Everything
+            </div>
+            <p className="mt-0.5 text-xs text-[var(--text-muted)] leading-relaxed">
+              Export a backup first if you might need this configuration again. Your dashboard
+              password is kept so you are not locked out.
+            </p>
+            <div className="mt-2 flex items-center gap-2">
+              <label
+                htmlFor="factory-reset-confirm"
+                className="text-xs text-[var(--text-secondary)]"
+              >
+                Type <code className="font-mono text-[11px] text-[var(--danger)]">RESET</code> to
+                enable:
+              </label>
+              <input
+                id="factory-reset-confirm"
+                type="text"
+                value={resetConfirmText}
+                onChange={(e) => setResetConfirmText(e.target.value)}
+                placeholder="RESET"
+                spellCheck="false"
+                autoComplete="off"
+                className={`${INPUT_CLASS} w-32 py-1.5 px-2.5 font-mono text-[11px]`}
+              />
+            </div>
+          </div>
+          <Button
+            variant="danger"
+            size="sm"
+            disabled={resettingAll || resetConfirmText !== "RESET"}
+            onClick={() => void handleFactoryReset()}
+          >
+            <Trash2 className={`h-3.5 w-3.5 ${resettingAll ? "animate-pulse" : ""}`} />
+            {resettingAll ? "Resetting…" : "Reset Everything"}
+          </Button>
         </div>
       </section>
     </div>

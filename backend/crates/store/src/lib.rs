@@ -19,7 +19,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use tesie_core::{Result, TesRouteError};
@@ -798,6 +798,88 @@ impl Store {
 
     pub fn model_overrides(&self) -> ModelOverridesRepo {
         ModelOverridesRepo::new(self.pool.clone())
+    }
+
+    /// Deletes every user-owned row and restores settings to their defaults. The dashboard
+    /// admin password is the one setting that survives, so a reset cannot lock the user out.
+    pub async fn factory_reset(&self) -> Result<FactoryResetSummary> {
+        let mut summary = FactoryResetSummary::default();
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+
+        for table in [
+            "usage_logs",
+            "token_saver_logs",
+            "response_cache",
+            "ip_quotas",
+            "provider_connections",
+            "api_keys",
+            "combos",
+            "custom_providers",
+            "model_overrides",
+            "provider_configs",
+        ] {
+            let deleted = sqlx::query(&format!("DELETE FROM {table}"))
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?
+                .rows_affected();
+            summary.set(table, deleted);
+        }
+
+        // The synthetic `direct` node is structural, not user data — mihomo needs it to route.
+        summary.proxy_nodes = sqlx::query("DELETE FROM proxy_nodes WHERE is_direct = 0")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?
+            .rows_affected();
+
+        summary.settings_reset = sqlx::query(
+            "DELETE FROM settings WHERE key <> 'admin_password'",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .rows_affected();
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+
+        self.seed_provider_configs().await?;
+
+        Ok(summary)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct FactoryResetSummary {
+    pub proxy_nodes: u64,
+    pub ip_quotas: u64,
+    pub provider_connections: u64,
+    pub api_keys: u64,
+    pub provider_configs: u64,
+    pub combos: u64,
+    pub usage_logs: u64,
+    pub custom_providers: u64,
+    pub model_overrides: u64,
+    pub token_saver_logs: u64,
+    pub response_cache: u64,
+    pub settings_reset: u64,
+}
+
+impl FactoryResetSummary {
+    fn set(&mut self, table: &str, deleted: u64) {
+        match table {
+            "ip_quotas" => self.ip_quotas = deleted,
+            "provider_connections" => self.provider_connections = deleted,
+            "api_keys" => self.api_keys = deleted,
+            "provider_configs" => self.provider_configs = deleted,
+            "combos" => self.combos = deleted,
+            "usage_logs" => self.usage_logs = deleted,
+            "custom_providers" => self.custom_providers = deleted,
+            "model_overrides" => self.model_overrides = deleted,
+            "token_saver_logs" => self.token_saver_logs = deleted,
+            "response_cache" => self.response_cache = deleted,
+            _ => {}
+        }
     }
 }
 
