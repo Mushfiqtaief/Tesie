@@ -8,6 +8,16 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional semver tag (e.g. v0.3.0) to publish as an official release; leave blank to update the rolling nightly prebuilt release'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: write
@@ -114,6 +124,13 @@ jobs:
             goarch: amd64
             bin_ext: ".exe"
             archive: tesie-windows-x64.zip
+          - label: Windows ARM64
+            os: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+            goos: windows
+            goarch: arm64
+            bin_ext: ".exe"
+            archive: tesie-windows-arm64.zip
 
     steps:
       - name: Checkout repository
@@ -173,7 +190,7 @@ jobs:
           path: stage/www
 
       - name: Package Unix tarball
-        if: matrix.os != 'windows-latest'
+        if: "!startsWith(matrix.os, 'windows-')"
         shell: bash
         run: |
           cp README.md stage/README.md
@@ -182,7 +199,7 @@ jobs:
           tar -C stage -czf "dist/${{ matrix.archive }}" .
 
       - name: Package Windows zip
-        if: matrix.os == 'windows-latest'
+        if: "startsWith(matrix.os, 'windows-')"
         shell: pwsh
         run: |
           Copy-Item README.md stage\README.md
@@ -198,7 +215,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_tag, 'v'))
     needs: [test, build]
     runs-on: ubuntu-latest
     steps:
@@ -218,7 +235,64 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          prerelease: false
+          make_latest: true
           generate_release_notes: true
+          files: |
+            release-assets/tesie-*
+            release-assets/SHA256SUMS.txt
+
+  publish-nightly:
+    name: Publish Rolling Prebuilt Release (nightly)
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && !startsWith(inputs.release_tag, 'v'))
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download all platform bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum tesie-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Update rolling nightly tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -fa nightly -m "Rolling prebuilt release for main (${GITHUB_SHA::7})" "${GITHUB_SHA}"
+          git push origin refs/tags/nightly --force
+
+      - name: Publish rolling nightly release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: "Tesie Prebuilt (Latest main)"
+          prerelease: true
+          make_latest: false
+          body: |
+            Rolling prebuilt binaries automatically built by GitHub Actions from commit `${{ github.sha }}`.
+
+            ### 1-line Install (auto-detects OS & CPU architecture)
+            - **macOS / Linux (`x64` & `arm64`):**
+              ```bash
+              curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install.sh" | bash
+              ```
+            - **Windows (`x64` & `arm64` PowerShell):**
+              ```powershell
+              irm "https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install.ps1" | iex
+              ```
           files: |
             release-assets/tesie-*
             release-assets/SHA256SUMS.txt
