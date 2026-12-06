@@ -1,7 +1,7 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$Repo = $(if ($env:TESIE_REPO) { $env:TESIE_REPO } else { "Mushfiqtaief/Tesie" }),
-    [string]$InstallDir = $(if ($env:TESIE_INSTALL_DIR) { $env:TESIE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Tesie" }),
+    [string]$InstallDir = $(if ($env:TESIE_INSTALL_DIR) { $env:TESIE_INSTALL_DIR } else { Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "Tesie" }),
     [string]$Version = $(if ($env:TESIE_VERSION) { $env:TESIE_VERSION } else { "latest" }),
     [switch]$FromSource,
     [switch]$NoOpen
@@ -9,14 +9,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-function Write-Step([string]$msg) { Write-Host "  • $msg" -ForegroundColor Cyan }
-function Write-Done([string]$msg) { Write-Host "  ✓ $msg" -ForegroundColor Green }
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+
+function Write-Step([string]$msg) { Write-Host "  -> $msg" -ForegroundColor Cyan }
+function Write-Done([string]$msg) { Write-Host "  [ok] $msg" -ForegroundColor Green }
 function Write-Warn([string]$msg) { Write-Host "  ! $msg" -ForegroundColor Yellow }
 
 $UseSource = $FromSource.IsPresent -or ($env:TESIE_FROM_SOURCE -eq "1")
 $SkipOpen = $NoOpen.IsPresent -or ($env:TESIE_NO_OPEN -eq "1")
 
-$TempRoot = Join-Path $env:TEMP ("tesie-install-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))
+$TempBase = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+$TempRoot = Join-Path $TempBase ("tesie-install-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))
 $StageDir = Join-Path $TempRoot "stage"
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "bin"), (Join-Path $StageDir "www") | Out-Null
 
@@ -113,6 +118,8 @@ try {
                 Remove-Item -Force $SumsPath -ErrorAction SilentlyContinue
                 try {
                     Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+                } catch {}
+                if (Test-Path $SumsPath) {
                     $line = Select-String -Path $SumsPath -Pattern ([regex]::Escape($ZipName)) | Select-Object -First 1
                     if ($line) {
                         $expected = ($line.Line -split '\s+')[0].ToLowerInvariant()
@@ -122,7 +129,7 @@ try {
                         }
                         Write-Done "Verified SHA256 checksum ($ZipName)"
                     }
-                } catch {}
+                }
 
                 Expand-Archive -Path $ZipPath -DestinationPath $StageDir -Force
                 $Downloaded = $true
