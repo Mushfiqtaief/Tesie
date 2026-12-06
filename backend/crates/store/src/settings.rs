@@ -1,17 +1,20 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use argon2::password_hash::{rand_core::OsRng, PasswordHash, SaltString};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 use tesie_core::{GatewaySettings, Result, TesRouteError, DEFAULT_PROXY_TEST_URL};
 use url::Url;
 
-use crate::{map_sqlx_err, now_ms};
+use crate::{map_sqlx_err, now_ms, StoreRuntimeCache};
 
 #[derive(Clone, Debug)]
 pub struct SettingsRepo {
     pool: SqlitePool,
+    cache: Arc<StoreRuntimeCache>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -40,10 +43,20 @@ pub struct UpdateSettingsInput {
 
 impl SettingsRepo {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self::with_cache(pool, Arc::new(StoreRuntimeCache::default()))
+    }
+
+    pub fn with_cache(pool: SqlitePool, cache: Arc<StoreRuntimeCache>) -> Self {
+        Self { pool, cache }
     }
 
     pub async fn get_settings(&self) -> Result<GatewaySettings> {
+        if let Ok(guard) = self.cache.settings.read()
+            && let Some(ref cached) = *guard
+        {
+            return Ok(cached.clone());
+        }
+
         let rows = sqlx::query("SELECT key, value FROM settings")
             .fetch_all(&self.pool)
             .await
@@ -156,6 +169,10 @@ impl SettingsRepo {
             out.log_file_path = v.trim().to_string();
         }
 
+        if let Ok(mut guard) = self.cache.settings.write() {
+            *guard = Some(out.clone());
+        }
+
         Ok(out)
     }
 
@@ -263,6 +280,9 @@ impl SettingsRepo {
             self.set_raw("log_file_path", &log_file_path, now).await?;
         }
 
+        if let Ok(mut guard) = self.cache.settings.write() {
+            *guard = None;
+        }
         let updated = self.get_settings().await?;
         // Mirror settings updates onto `opencode` provider_configs row when proxy/quota settings changed
         if input.strict_proxy_mode.is_some()
@@ -299,6 +319,9 @@ impl SettingsRepo {
             .execute(&self.pool)
             .await
             .map_err(map_sqlx_err)?;
+            if let Ok(mut guard) = self.cache.provider_configs.write() {
+                guard.remove("opencode");
+            }
         }
 
         Ok(updated)
@@ -319,7 +342,16 @@ impl SettingsRepo {
     }
 
     pub async fn has_admin_password(&self) -> Result<bool> {
-        Ok(self.get_admin_password().await?.is_some())
+        if let Ok(guard) = self.cache.has_admin_password.read()
+            && let Some(cached) = *guard
+        {
+            return Ok(cached);
+        }
+        let has = self.get_admin_password().await?.is_some();
+        if let Ok(mut guard) = self.cache.has_admin_password.write() {
+            *guard = Some(has);
+        }
+        Ok(has)
     }
 
     pub async fn set_admin_password(&self, password: Option<&str>) -> Result<()> {
@@ -328,22 +360,28 @@ impl SettingsRepo {
         match clean {
             Some(pw) => {
                 self.set_raw("admin_password", &hash_admin_password(pw)?, now)
-                    .await
+                    .await?;
             }
             None => {
                 sqlx::query("DELETE FROM settings WHERE key = 'admin_password'")
                     .execute(&self.pool)
                     .await
                     .map_err(map_sqlx_err)?;
-                Ok(())
             }
         }
+        if let Ok(mut guard) = self.cache.has_admin_password.write() {
+            *guard = Some(clean.is_some());
+        }
+        if let Ok(mut guard) = self.cache.verified_admin_hash.write() {
+            *guard = None;
+        }
+        Ok(())
     }
 
     /// Constant-time check of a candidate against the stored credential.
     ///
-    /// Legacy plaintext rows are compared in constant time and then re-hashed in place, so a
-    /// successful unlock is the last time that password exists in cleartext on disk.
+    /// Uses an in-memory `(stored_phc, sha256(verified_candidate))` fast path once verified,
+    /// and offloads full Argon2id verification onto `spawn_blocking` so worker threads never stall.
     pub async fn verify_admin_password(&self, candidate: &str) -> Result<bool> {
         let Some(stored) = self.get_admin_password().await? else {
             return Ok(false);
@@ -356,10 +394,35 @@ impl SettingsRepo {
             let _ = self
                 .set_raw("admin_password", &hash_admin_password(candidate)?, now_ms())
                 .await;
+            if let Ok(mut guard) = self.cache.verified_admin_hash.write() {
+                *guard = None;
+            }
             return Ok(true);
         }
 
-        Ok(verify_phc(&stored, candidate))
+        let cand_sha: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
+        if let Ok(guard) = self.cache.verified_admin_hash.read()
+            && let Some((ref cached_phc, ref cached_sha)) = *guard
+            && cached_phc == &stored
+            && ct_eq(cached_sha, &cand_sha)
+        {
+            return Ok(true);
+        }
+
+        let stored_clone = stored.clone();
+        let candidate_owned = candidate.to_string();
+        let ok = tokio::task::spawn_blocking(move || verify_phc(&stored_clone, &candidate_owned))
+            .await
+            .unwrap_or(false);
+        if ok {
+            if let Ok(mut guard) = self.cache.verified_admin_hash.write() {
+                *guard = Some((stored, cand_sha));
+            }
+            if let Ok(mut guard) = self.cache.has_admin_password.write() {
+                *guard = Some(true);
+            }
+        }
+        Ok(ok)
     }
 
     async fn set_raw(&self, key: &str, value: &str, now: i64) -> Result<()> {

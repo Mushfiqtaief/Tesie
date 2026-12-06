@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowUp,
@@ -15,10 +16,12 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { SystemLogsPanel } from "../components/SystemLogsPanel";
 import {
   LogDiagnosticContent,
   buildDiagnosticReport,
@@ -31,9 +34,11 @@ import {
   Button,
   EmptyState,
   INPUT_CLASS,
+  SegmentedControl,
   SlideOverDrawer,
+  SwitchPanel,
 } from "../components/UiPrimitives";
-import type { ProxyBrief, UsageLogRecord } from "../types";
+import type { ProxyBrief, SystemLogSummary, UsageLogRecord } from "../types";
 import {
   formatClockTime,
   formatCompactNumber,
@@ -75,6 +80,9 @@ export const LogsView = memo(function LogsView({
 }) {
   const captionId = useId();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [activeLogTab, setActiveLogTab] = useState<"routing" | "system">("routing");
+  const [systemSummary, setSystemSummary] = useState<SystemLogSummary | null>(null);
 
   const [logs, setLogs] = useState<UsageLogRecord[]>([]);
   const [initialLoading, setInitialLoading] = useState(true);
@@ -458,12 +466,54 @@ export const LogsView = memo(function LogsView({
           ? "text-[var(--warning)]"
           : "text-[var(--danger)]";
 
-  if (initialLoading) {
+  if (initialLoading && activeLogTab === "routing") {
     return <TableSkeleton rows={8} />;
   }
 
+  const systemAlertCount = (systemSummary?.error ?? 0) + (systemSummary?.warn ?? 0);
+
   return (
     <div className="space-y-4">
+      {/* Unified Logs View Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <SegmentedControl<"routing" | "system">
+          surface="surface"
+          size="sm"
+          ariaLabel="Log stream category"
+          value={activeLogTab}
+          onChange={setActiveLogTab}
+          options={[
+            {
+              value: "routing",
+              label: "AI Routing",
+              icon: <Activity className="h-3.5 w-3.5" />,
+            },
+            {
+              value: "system",
+              label: "System & Core",
+              icon: <Terminal className="h-3.5 w-3.5" />,
+              badge:
+                systemAlertCount > 0 ? (
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums ${
+                      (systemSummary?.error ?? 0) > 0
+                        ? "bg-[var(--danger-soft)] text-[var(--danger)]"
+                        : "bg-[var(--warning-soft)] text-[var(--warning)]"
+                    }`}
+                  >
+                    {systemAlertCount}
+                  </span>
+                ) : undefined,
+            },
+          ]}
+        />
+      </div>
+
+      <SwitchPanel transitionKey={activeLogTab}>
+      {activeLogTab === "system" ? (
+        <SystemLogsPanel onNotify={onNotify} onSummaryChange={setSystemSummary} />
+      ) : (
+        <>
       {/* Compact Operational Telemetry Strip */}
       <section className="tr-surface-card rounded-2xl px-5 py-4">
         <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
@@ -542,30 +592,13 @@ export const LogsView = memo(function LogsView({
         <section className="tr-surface-card min-w-0 overflow-hidden rounded-2xl">
           {/* Row 1: 1-Click Status Pills & Actions */}
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 pt-4 pb-3">
-            <div
-              role="group"
-              aria-label="Quick status filter"
-              className="flex flex-wrap items-center gap-1.5"
-            >
-              {statusPills.map((pill) => {
-                const active = statusFilter === pill.value;
-                return (
-                  <button
-                    key={pill.value || "all"}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setStatusFilter(pill.value)}
-                    className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-[background-color,color,transform] duration-150 [transition-timing-function:var(--ease-out)] active:scale-[0.97] ${
-                      active
-                        ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                        : "bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {pill.label}
-                  </button>
-                );
-              })}
-            </div>
+            <SegmentedControl
+              size="sm"
+              ariaLabel="Quick status filter"
+              value={statusFilter}
+              onChange={setStatusFilter}
+              options={statusPills}
+            />
 
             <div className="flex flex-wrap items-center gap-1.5">
               <Button
@@ -1004,6 +1037,9 @@ export const LogsView = memo(function LogsView({
       >
         {selected && <LogDiagnosticContent log={selected} onNotify={onNotify} />}
       </SlideOverDrawer>
+        </>
+      )}
+      </SwitchPanel>
     </div>
   );
 });

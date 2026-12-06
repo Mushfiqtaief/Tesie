@@ -1060,15 +1060,17 @@ impl ModelCatalogCache {
         }
 
         if json_opt.is_none() {
-            if let Ok(client) = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_millis(6000))
-                .build()
+            static OVH_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+            let client = OVH_CLIENT.get_or_init(|| {
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_millis(6000))
+                    .build()
+                    .expect("build ovh catalog reqwest client")
+            });
+            if let Ok(r) = client.get(OVH_MODELS_URL).send().await
+                && r.status().is_success()
             {
-                if let Ok(r) = client.get(OVH_MODELS_URL).send().await
-                    && r.status().is_success()
-                {
-                    json_opt = r.json::<Value>().await.ok();
-                }
+                json_opt = r.json::<Value>().await.ok();
             }
         }
 

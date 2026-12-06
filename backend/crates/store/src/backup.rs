@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
@@ -10,11 +12,12 @@ use crate::custom_providers::CustomProvidersRepo;
 use crate::provider_configs::{ProviderConfigsRepo, UpdateProviderConfigInput};
 use crate::settings::{SettingsRepo, UpdateSettingsInput};
 use crate::token_saver::TokenSaverRepo;
-use crate::{map_sqlx_err, now_ms};
+use crate::{map_sqlx_err, now_ms, StoreRuntimeCache};
 
 #[derive(Clone, Debug)]
 pub struct BackupRepo {
     pool: SqlitePool,
+    cache: Arc<StoreRuntimeCache>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -59,7 +62,11 @@ fn default_version() -> u32 {
 
 impl BackupRepo {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self::with_cache(pool, Arc::new(StoreRuntimeCache::default()))
+    }
+
+    pub fn with_cache(pool: SqlitePool, cache: Arc<StoreRuntimeCache>) -> Self {
+        Self { pool, cache }
     }
 
     pub async fn export_backup(&self, include_secrets: bool) -> Result<Value> {
@@ -384,6 +391,8 @@ impl BackupRepo {
             }
             summary.api_keys += 1;
         }
+
+        self.cache.invalidate_all();
 
         Ok(summary)
     }

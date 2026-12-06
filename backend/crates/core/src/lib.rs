@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod error;
 pub mod logfile;
 pub mod models;
+pub mod system_log;
 pub mod token_saver;
 
 pub use cache::MemoryCache;
@@ -14,6 +15,10 @@ pub use catalog::{
 };
 pub use error::{extract_clean_context_message, is_context_length_error, Result, TesRouteError};
 pub use logfile::{LogFile, LogFileWriter};
+pub use system_log::{
+    global_system_logs, record_core_log_line, record_system_log, SystemLogBuffer, SystemLogEntry,
+    SystemLogLayer, SystemLogSummary,
+};
 pub use models::{
     default_routing_strategy_for, normalize_routing_strategy, AntigravityMitmConfig,
     AntigravityModelQuotaEntry, AntigravityPoolWindow, AntigravityQuotaSnapshot, ApiKeyRecord,

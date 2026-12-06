@@ -970,6 +970,18 @@ fn candidate_origins_for(parsed: &Url) -> Vec<Url> {
 /// Discovers a website's favicon directly from its homepage HTML (`<link rel="icon">`,
 /// `/favicon.svg`, `/favicon.png`, `/favicon.ico`) and returns an inline `data:image/...` URI
 /// so it works reliably offline and on desktop UIs without third-party runtime dependencies.
+fn favicon_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(4))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .build()
+            .expect("build favicon reqwest client")
+    })
+}
+
 pub async fn discover_favicon_data_uri(base_url: &str) -> Option<String> {
     let parsed = Url::parse(base_url.trim()).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -980,12 +992,7 @@ pub async fn discover_favicon_data_uri(base_url: &str) -> Option<String> {
         return None;
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-        .ok()?;
+    let client = favicon_client();
 
     let origins = candidate_origins_for(&parsed);
     let mut icon_candidates: Vec<String> = Vec::new();

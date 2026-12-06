@@ -19,6 +19,7 @@ import {
   Modal,
   SegmentedControl,
   StatusPill,
+  SwitchPanel,
 } from "../components/UiPrimitives";
 import type {
   ApiKeyView,
@@ -182,7 +183,7 @@ const { text } = await generateText({
   return (
     <div className="space-y-5">
       {/* Endpoints + API Keys */}
-      <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
         <Card
           noPadding
           className="xl:col-span-5"
@@ -444,9 +445,11 @@ const { text } = await generateText({
           </div>
         }
       >
-        <pre className="overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 font-mono text-xs leading-relaxed text-[var(--text-secondary)]">
-          {snippets[snippetTab]}
-        </pre>
+        <SwitchPanel transitionKey={snippetTab}>
+          <pre className="overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 font-mono text-xs leading-relaxed text-[var(--text-secondary)]">
+            {snippets[snippetTab]}
+          </pre>
+        </SwitchPanel>
       </Card>
 
       {/* Create Key Modal */}

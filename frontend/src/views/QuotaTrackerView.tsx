@@ -29,9 +29,12 @@ import {
   Button,
   EmptyState,
   INPUT_CLASS,
+  LiveCountdown,
   MeterBar,
   Modal,
+  SegmentedControl,
   SlideOverDrawer,
+  SwitchPanel,
 } from "../components/UiPrimitives";
 import type {
   AntigravityAccountView,
@@ -242,35 +245,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   const codexAccts = codexAccounts ?? [];
   const hasCodexAccounts = codexAccts.length > 0;
 
-  const hasShortCountdown = useMemo(() => {
-    const refNow = Date.now();
-    const withinWindow = (ts?: number | null) =>
-      typeof ts === "number" && ts > refNow && ts - refNow < 90_000;
-    for (const q of ipQuotas) {
-      if (q.status === "cooldown" && withinWindow(q.cooldown_until)) return true;
-    }
-    for (const acct of agAccounts) {
-      if (withinWindow(acct.cooldown_until)) return true;
-      for (const mq of acct.quota?.models ?? []) {
-        if (withinWindow(mq.session_reset_at)) return true;
-      }
-    }
-    for (const acct of codexAccts) {
-      if (withinWindow(acct.cooldown_until)) return true;
-      const targetMs = acct.quota?.primary_window?.reset_at
-        ? acct.quota.primary_window.reset_at < 1e11
-          ? acct.quota.primary_window.reset_at * 1000
-          : acct.quota.primary_window.reset_at
-        : null;
-      if (withinWindow(targetMs)) return true;
-    }
-    return false;
-  }, [ipQuotas, agAccounts, codexAccts]);
-
-  const internalNowMs = useLiveClock(
-    hasShortCountdown ? 1000 : 15_000,
-    nowMsProp === undefined,
-  );
+  const internalNowMs = useLiveClock(15_000, nowMsProp === undefined);
   const nowMs = nowMsProp ?? internalNowMs;
 
   useEffect(() => {
@@ -737,38 +712,21 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
         <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
           <div className="flex flex-wrap items-center gap-3.5">
             {providerTabs.length > 1 ? (
-              <div
-                role="tablist"
-                aria-label="Quota provider"
-                className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-elevated)] p-1"
-              >
-                {providerTabs.map((pt) => {
-                  const selected = pt.id === activeProvider.id;
-                  return (
-                    <button
-                      key={pt.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={selected}
-                      onClick={() => {
-                        setSelectedProviderId(pt.id);
-                        setSearch("");
-                      }}
-                      className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-[13px] font-medium whitespace-nowrap transition-colors ${
-                        selected
-                          ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      <ProviderIcon src={getProviderLogo(pt.id)} name={pt.name} size={18} />
-                      <span>{pt.name}</span>
-                      <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                        {pt.active_count}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+              <SegmentedControl
+                size="sm"
+                ariaLabel="Quota provider"
+                value={activeProvider.id}
+                onChange={(next) => {
+                  setSelectedProviderId(next);
+                  setSearch("");
+                }}
+                options={providerTabs.map((pt) => ({
+                  value: pt.id,
+                  label: pt.name,
+                  icon: <ProviderIcon src={getProviderLogo(pt.id)} name={pt.name} size={18} />,
+                  badge: pt.active_count,
+                }))}
+              />
             ) : (
               <div className="flex items-center gap-2.5">
                 <ProviderIcon
@@ -960,119 +918,81 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
 
           <div className="flex flex-wrap items-center gap-2.5">
             {isCodex ? (
-              <div className="inline-flex rounded-full bg-[var(--bg-surface)] p-0.5">
-                {(
-                  [
-                    { id: "all", label: `All (${codexAccts.length})` },
-                    { id: "cooling", label: `Cooling (${codexCoolingCount})` },
-                    { id: "ready", label: `Ready (${codexReadyCount})` },
-                    ...(codexDisabledCount > 0
-                      ? [{ id: "disabled" as CodexAccountFilter, label: `Disabled (${codexDisabledCount})` }]
-                      : []),
-                  ] as Array<{ id: CodexAccountFilter; label: string }>
-                ).map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => setCodexFilter(f.id)}
-                    className={`rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
-                      codexFilter === f.id
-                        ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl<CodexAccountFilter>
+                surface="surface"
+                size="sm"
+                ariaLabel="Codex account status filter"
+                value={codexFilter}
+                onChange={setCodexFilter}
+                options={[
+                  { value: "all", label: `All (${codexAccts.length})` },
+                  { value: "cooling", label: `Cooling (${codexCoolingCount})` },
+                  { value: "ready", label: `Ready (${codexReadyCount})` },
+                  ...(codexDisabledCount > 0
+                    ? [{ value: "disabled" as CodexAccountFilter, label: `Disabled (${codexDisabledCount})` }]
+                    : []),
+                ]}
+              />
             ) : isAntigravity ? (
-              <div className="inline-flex rounded-full bg-[var(--bg-surface)] p-0.5">
-                {(
-                  [
-                    { id: "all", label: `All (${agAccounts.length})` },
-                    { id: "cooling", label: `Cooling (${agCoolingCount})` },
-                    { id: "ready", label: `Ready (${agReadyCount})` },
-                    ...(agDisabledCount > 0
-                      ? [{ id: "disabled" as AgAccountFilter, label: `Disabled (${agDisabledCount})` }]
-                      : []),
-                  ] as Array<{ id: AgAccountFilter; label: string }>
-                ).map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => setAgFilter(f.id)}
-                    className={`rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
-                      agFilter === f.id
-                        ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl<AgAccountFilter>
+                surface="surface"
+                size="sm"
+                ariaLabel="Antigravity account status filter"
+                value={agFilter}
+                onChange={setAgFilter}
+                options={[
+                  { value: "all", label: `All (${agAccounts.length})` },
+                  { value: "cooling", label: `Cooling (${agCoolingCount})` },
+                  { value: "ready", label: `Ready (${agReadyCount})` },
+                  ...(agDisabledCount > 0
+                    ? [{ value: "disabled" as AgAccountFilter, label: `Disabled (${agDisabledCount})` }]
+                    : []),
+                ]}
+              />
             ) : (
-              <div className="inline-flex rounded-full bg-[var(--bg-surface)] p-0.5">
-                {(
-                  [
-                    { id: "all", label: `All (${currentProviderIpQuotas.length})` },
-                    { id: "cooling", label: `Cooling (${realCoolingCount})` },
-                    { id: "active", label: `Ready (${realReadyCount})` },
-                  ] as Array<{ id: IpPoolFilter; label: string }>
-                ).map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => setIpFilter(f.id)}
-                    className={`rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
-                      ipFilter === f.id
-                        ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl<IpPoolFilter>
+                surface="surface"
+                size="sm"
+                ariaLabel="IP pool status filter"
+                value={ipFilter}
+                onChange={setIpFilter}
+                options={[
+                  { value: "all", label: `All (${currentProviderIpQuotas.length})` },
+                  { value: "cooling", label: `Cooling (${realCoolingCount})` },
+                  { value: "active", label: `Ready (${realReadyCount})` },
+                ]}
+              />
             )}
 
             {/* View Toggle: Table (4/line) | List (2/line) */}
-            <div
-              className="inline-flex rounded-full bg-[var(--bg-surface)] p-0.5"
-              role="group"
-              aria-label="Quota view layout"
-            >
-              <button
-                type="button"
-                onClick={() => handleChangeViewMode("table")}
-                title={isAntigravity || isCodex ? "Grid cards view" : "Table view (4 items per line)"}
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
-                  viewMode === "table"
-                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <LayoutGrid className="h-4 w-4" />
-                Table
-              </button>
-              <button
-                type="button"
-                onClick={() => handleChangeViewMode("list")}
-                title={isAntigravity || isCodex ? "Expanded row cards" : "List view (2 items per line)"}
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
-                  viewMode === "list"
-                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <List className="h-4 w-4" />
-                List
-              </button>
-            </div>
+            <SegmentedControl<QuotaViewMode>
+              surface="surface"
+              size="sm"
+              ariaLabel="Quota view layout"
+              value={viewMode}
+              onChange={handleChangeViewMode}
+              options={[
+                {
+                  value: "table",
+                  label: "Table",
+                  icon: <LayoutGrid className="h-4 w-4" />,
+                  title: isAntigravity || isCodex ? "Grid cards view" : "Table view (4 items per line)",
+                },
+                {
+                  value: "list",
+                  label: "List",
+                  icon: <List className="h-4 w-4" />,
+                  title: isAntigravity || isCodex ? "Expanded row cards" : "List view (2 items per line)",
+                },
+              ]}
+            />
           </div>
         </div>
       </section>
 
+      <SwitchPanel
+        transitionKey={`${activeProvider.id}-${viewMode}-${isCodex ? codexFilter : isAntigravity ? agFilter : ipFilter}`}
+      >
       {/* ================= OPENAI CODEX PER-ACCOUNT QUOTA VIEW ================= */}
       {isCodex ? (
         filteredCodexAccounts.length === 0 ? (
@@ -1083,11 +1003,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
           />
         ) : (
           <div
-            key={`codex-${viewMode}`}
             className={
               viewMode === "table"
-                ? "animate-tab-switch grid grid-cols-1 gap-4 xl:grid-cols-2"
-                : "animate-tab-switch space-y-3.5"
+                ? "grid grid-cols-1 gap-4 xl:grid-cols-2"
+                : "space-y-3.5"
             }
           >
             {filteredCodexAccounts.map((acct, idx) => {
@@ -1111,7 +1030,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                   {cooling ? (
                     <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-amber-400 shadow-sm">
                       <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                      <span>Cooldown ({formatCountdown(resetAtMs, nowMs)})</span>
+                      <span>Cooldown (<LiveCountdown targetMs={resetAtMs} fallbackNowMs={nowMs} />)</span>
                     </div>
                   ) : !acct.enabled ? (
                     <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-zinc-500/35 bg-zinc-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-zinc-400 shadow-sm">
@@ -1245,14 +1164,14 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                             <span>{mu.model}</span>
                             {!mu.available && mu.available_at && (
                               <span className="text-[10px] text-amber-400 font-sans">
-                                (
-                                {formatCountdown(
-                                  mu.available_at < 1e11
-                                    ? mu.available_at * 1000
-                                    : mu.available_at,
-                                  nowMs,
-                                )}
-                                )
+                                (<LiveCountdown
+                                  targetMs={
+                                    mu.available_at < 1e11
+                                      ? mu.available_at * 1000
+                                      : mu.available_at
+                                  }
+                                  fallbackNowMs={nowMs}
+                                />)
                               </span>
                             )}
                           </span>
@@ -1274,11 +1193,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
           />
         ) : (
           <div
-            key={`ag-${viewMode}`}
             className={
               viewMode === "table"
-                ? "animate-tab-switch grid grid-cols-1 gap-4 xl:grid-cols-2"
-                : "animate-tab-switch space-y-3.5"
+                ? "grid grid-cols-1 gap-4 xl:grid-cols-2"
+                : "space-y-3.5"
             }
           >
             {filteredAgAccounts.map((acct, idx) => {
@@ -1342,7 +1260,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                   ) : cooling ? (
                     <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-amber-400 shadow-sm">
                       <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                      <span>Cooldown ({formatCountdown(acct.cooldown_until, nowMs)})</span>
+                      <span>Cooldown (<LiveCountdown targetMs={acct.cooldown_until} fallbackNowMs={nowMs} />)</span>
                     </div>
                   ) : !acct.enabled ? (
                     acct.last_error && /license|gemini code assist/i.test(acct.last_error) ? (
@@ -1529,7 +1447,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                               <div className="flex items-center gap-1.5 shrink-0 font-mono text-[11px] tabular-nums">
                                 {modelCooling && (
                                   <span className="text-amber-400">
-                                    ({failCount}f · {formatCountdown(coolUntil, nowMs)})
+                                    ({failCount}f · <LiveCountdown targetMs={coolUntil} fallbackNowMs={nowMs} />)
                                   </span>
                                 )}
                                 {is5hExhausted ? (
@@ -1539,7 +1457,13 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                                   >
                                     <span>0%</span>
                                     <span className="text-[10px] text-amber-400 font-normal">
-                                      ({mq.session_reset_at && mq.session_reset_at > nowMs ? formatCountdown(mq.session_reset_at, nowMs) : "5h limit"})
+                                      (
+                                      <LiveCountdown
+                                        targetMs={mq.session_reset_at}
+                                        fallbackNowMs={nowMs}
+                                        fallback="5h limit"
+                                      />
+                                      )
                                     </span>
                                   </span>
                                 ) : (
@@ -1595,11 +1519,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
       ) : (
         /* SEPARATE EXIT-IP CARDS: 4 items/line in Table view, 2 items/line in List view */
         <div
-          key={`${viewMode}-${ipFilter}`}
           className={
             viewMode === "list"
-              ? "animate-tab-switch grid grid-cols-1 gap-3 md:grid-cols-2"
-              : "animate-tab-switch grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4"
+              ? "grid grid-cols-1 gap-3 md:grid-cols-2"
+              : "grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4"
           }
         >
           {visibleIpQuotas.map((q) => {
@@ -1620,12 +1543,17 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
             const usedToks =
               q.tokens_in_window || q.total_prompt_tokens + q.total_completion_tokens;
             const isVerifyingThis = verifyingIpKey === q.ip_key;
-            const cooldownBadgeLabel =
-              q.cooldown_until && q.cooldown_until > nowMs
-                ? `Queued · ${formatCountdown(q.cooldown_until, nowMs)}`
-                : activeProbeEnabled
-                  ? `Queued · ${activeProbeIntervalSec}s check`
-                  : "Queued";
+            const hasScheduledCooldown = Boolean(q.cooldown_until && q.cooldown_until > nowMs);
+            const fallbackQueuedLabel = activeProbeEnabled
+              ? `Queued · ${activeProbeIntervalSec}s check`
+              : "Queued";
+            const cooldownBadgeNode = hasScheduledCooldown ? (
+              <>
+                Queued · <LiveCountdown targetMs={q.cooldown_until} fallbackNowMs={nowMs} />
+              </>
+            ) : (
+              fallbackQueuedLabel
+            );
             const cardSurface = "tr-surface-card hover:bg-[var(--bg-elevated)]/70";
 
             if (viewMode === "list") {
@@ -1638,7 +1566,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                   {cooling && (
                     <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-amber-400 shadow-sm">
                       <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                      <span>{cooldownBadgeLabel}</span>
+                      <span>{cooldownBadgeNode}</span>
                     </div>
                   )}
 
@@ -1750,7 +1678,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                 {cooling && (
                   <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-amber-400 shadow-sm">
                     <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                    <span>{cooldownBadgeLabel}</span>
+                    <span>{cooldownBadgeNode}</span>
                   </div>
                 )}
 
@@ -1862,6 +1790,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
           })}
         </div>
       )}
+      </SwitchPanel>
 
       {!isAntigravity && !isCodex && filteredIpQuotas.length > visibleIpQuotas.length && (
         <div className="flex flex-wrap items-center justify-center gap-2 pt-1">

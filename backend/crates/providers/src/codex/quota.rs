@@ -91,6 +91,18 @@ fn extract_window(obj: Option<&Value>, default_label: &str) -> Option<CodexWindo
 }
 
 /// Fetches live Codex rate limit and usage snapshot from ChatGPT's wham API.
+fn codex_quota_client(timeout_secs: u64) -> &'static reqwest::Client {
+    static CLIENT_20S: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static CLIENT_25S: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let cell = if timeout_secs <= 20 { &CLIENT_20S } else { &CLIENT_25S };
+    cell.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(timeout_secs))
+            .build()
+            .expect("build codex quota reqwest client")
+    })
+}
+
 pub async fn fetch_codex_account_quota(
     store: &Store,
     mihomo: &Arc<MihomoController>,
@@ -136,10 +148,7 @@ pub async fn fetch_codex_account_quota(
         ));
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| TesRouteError::Internal(e.to_string()))?;
+    let client = codex_quota_client(20);
 
     let mut req = client
         .get(CODEX_USAGE_URL)
@@ -333,10 +342,7 @@ pub async fn redeem_codex_reset_credit(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|e| TesRouteError::Internal(e.to_string()))?;
+    let client = codex_quota_client(25);
 
     let redeem_request_id = Uuid::new_v4().to_string();
     let mut req = client

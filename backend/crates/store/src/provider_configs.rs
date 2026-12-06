@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
@@ -6,7 +7,7 @@ use tesie_core::{
     default_routing_strategy_for, normalize_routing_strategy, ProviderConfig, Result,
 };
 
-use crate::{map_sqlx_err, now_ms};
+use crate::{map_sqlx_err, now_ms, StoreRuntimeCache};
 
 pub const MIN_PROBE_INTERVAL_SEC: i64 = 5;
 pub const MAX_PROBE_INTERVAL_SEC: i64 = 86_400;
@@ -15,6 +16,7 @@ pub const DEFAULT_PROBE_INTERVAL_SEC: i64 = 30;
 #[derive(Clone, Debug)]
 pub struct ProviderConfigsRepo {
     pool: SqlitePool,
+    cache: Arc<StoreRuntimeCache>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -38,7 +40,11 @@ pub struct UpdateProviderConfigInput {
 
 impl ProviderConfigsRepo {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self::with_cache(pool, Arc::new(StoreRuntimeCache::default()))
+    }
+
+    pub fn with_cache(pool: SqlitePool, cache: Arc<StoreRuntimeCache>) -> Self {
+        Self { pool, cache }
     }
 
     pub async fn list_configs(&self) -> Result<Vec<ProviderConfig>> {
@@ -57,6 +63,12 @@ impl ProviderConfigsRepo {
     }
 
     pub async fn get_or_default(&self, provider_id: &str) -> Result<ProviderConfig> {
+        if let Ok(guard) = self.cache.provider_configs.read()
+            && let Some(cached) = guard.get(provider_id)
+        {
+            return Ok(cached.clone());
+        }
+
         let row = sqlx::query(
             "SELECT provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
                     max_requests_per_window, max_tokens_per_window, session_ttl_ms,
@@ -69,39 +81,44 @@ impl ProviderConfigsRepo {
         .await
         .map_err(map_sqlx_err)?;
 
-        if let Some(r) = row {
-            return row_to_config(&r);
+        let cfg = if let Some(r) = row {
+            row_to_config(&r)?
+        } else {
+            let is_custom = provider_id.starts_with("cp-");
+            let default_probe_interval = if provider_id == "antigravity" {
+                600
+            } else {
+                DEFAULT_PROBE_INTERVAL_SEC
+            };
+            let default_proxy_mode = if is_custom { "direct" } else { "all" };
+            let (default_window_ms, default_max_reqs) = if provider_id.eq_ignore_ascii_case("ovh") {
+                (60_000, Some(2))
+            } else {
+                (3_600_000, None)
+            };
+
+            ProviderConfig {
+                provider_id: provider_id.to_string(),
+                enabled: true,
+                proxy_mode: default_proxy_mode.to_string(),
+                selected_proxy_ids: Vec::new(),
+                window_duration_ms: default_window_ms,
+                max_requests_per_window: default_max_reqs,
+                max_tokens_per_window: None,
+                session_ttl_ms: 14_400_000,
+                thinking_level: "auto".to_string(),
+                max_attempts: None,
+                probe_enabled: !is_custom,
+                probe_interval_sec: default_probe_interval,
+                routing_strategy: default_routing_strategy_for(provider_id).to_string(),
+                updated_at: now_ms(),
+            }
+        };
+
+        if let Ok(mut guard) = self.cache.provider_configs.write() {
+            guard.insert(provider_id.to_string(), cfg.clone());
         }
-
-        let is_custom = provider_id.starts_with("cp-");
-        let default_probe_interval = if provider_id == "antigravity" {
-            600
-        } else {
-            DEFAULT_PROBE_INTERVAL_SEC
-        };
-        let default_proxy_mode = if is_custom { "direct" } else { "all" };
-        let (default_window_ms, default_max_reqs) = if provider_id.eq_ignore_ascii_case("ovh") {
-            (60_000, Some(2))
-        } else {
-            (3_600_000, None)
-        };
-
-        Ok(ProviderConfig {
-            provider_id: provider_id.to_string(),
-            enabled: true,
-            proxy_mode: default_proxy_mode.to_string(),
-            selected_proxy_ids: Vec::new(),
-            window_duration_ms: default_window_ms,
-            max_requests_per_window: default_max_reqs,
-            max_tokens_per_window: None,
-            session_ttl_ms: 14_400_000,
-            thinking_level: "auto".to_string(),
-            max_attempts: None,
-            probe_enabled: !is_custom,
-            probe_interval_sec: default_probe_interval,
-            routing_strategy: default_routing_strategy_for(provider_id).to_string(),
-            updated_at: now_ms(),
-        })
+        Ok(cfg)
     }
 
     pub async fn delete_config(&self, provider_id: &str) -> Result<()> {
@@ -110,6 +127,9 @@ impl ProviderConfigsRepo {
             .execute(&self.pool)
             .await
             .map_err(map_sqlx_err)?;
+        if let Ok(mut guard) = self.cache.provider_configs.write() {
+            guard.remove(provider_id);
+        }
         Ok(())
     }
 
@@ -254,8 +274,14 @@ impl ProviderConfigsRepo {
                 .await
                 .map_err(map_sqlx_err)?;
             }
+            if let Ok(mut guard) = self.cache.settings.write() {
+                *guard = None;
+            }
         }
 
+        if let Ok(mut guard) = self.cache.provider_configs.write() {
+            guard.remove(provider_id);
+        }
         self.get_or_default(provider_id).await
     }
 

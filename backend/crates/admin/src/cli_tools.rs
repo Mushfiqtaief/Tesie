@@ -6,6 +6,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use tesie_core::TesRouteError;
 use tesie_store::Store;
 
 use crate::{err_resp, AdminState};
@@ -269,16 +270,20 @@ pub fn inspect_codex_at(path: &Path, bin_found: bool) -> Value {
     })
 }
 
-pub async fn get_all_cli_statuses() -> Json<Value> {
-    let oc_path = opencode_config_path();
-    let cl_path = claude_settings_path();
-    let cx_path = codex_config_path();
-
-    Json(json!({
-        "opencode": inspect_opencode_at(&oc_path, binary_exists_on_system("opencode")),
-        "claude": inspect_claude_at(&cl_path, binary_exists_on_system("claude")),
-        "codex": inspect_codex_at(&cx_path, binary_exists_on_system("codex")),
-    }))
+pub async fn get_all_cli_statuses() -> std::result::Result<Json<Value>, Response> {
+    let payload = tokio::task::spawn_blocking(|| {
+        let oc_path = opencode_config_path();
+        let cl_path = claude_settings_path();
+        let cx_path = codex_config_path();
+        json!({
+            "opencode": inspect_opencode_at(&oc_path, binary_exists_on_system("opencode")),
+            "claude": inspect_claude_at(&cl_path, binary_exists_on_system("claude")),
+            "codex": inspect_codex_at(&cx_path, binary_exists_on_system("codex")),
+        })
+    })
+    .await
+    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+    Ok(Json(payload))
 }
 
 // ============================================================================
@@ -482,9 +487,14 @@ pub fn reset_opencode_at_path(path: &Path, model_to_remove: Option<&str>) -> std
     Ok(())
 }
 
-pub async fn get_opencode_settings() -> Json<Value> {
-    let path = opencode_config_path();
-    Json(inspect_opencode_at(&path, binary_exists_on_system("opencode")))
+pub async fn get_opencode_settings() -> std::result::Result<Json<Value>, Response> {
+    let status = tokio::task::spawn_blocking(|| {
+        let path = opencode_config_path();
+        inspect_opencode_at(&path, binary_exists_on_system("opencode"))
+    })
+    .await
+    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+    Ok(Json(status))
 }
 
 pub async fn apply_opencode_settings(
@@ -492,22 +502,25 @@ pub async fn apply_opencode_settings(
     Json(input): Json<ApplyOpenCodeInput>,
 ) -> std::result::Result<Json<Value>, Response> {
     let key = resolve_cli_api_key(&state.store, input.api_key.as_deref()).await;
-    let path = opencode_config_path();
-    apply_opencode_to_path(
-        &path,
-        &input.base_url,
-        &key,
-        &input.models,
-        input.active_model.as_deref(),
-        input.subagent_model.as_deref(),
-    )
-    .map_err(|msg| {
-        (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
-    })?;
+    let status = tokio::task::spawn_blocking(move || -> std::result::Result<Value, String> {
+        let path = opencode_config_path();
+        apply_opencode_to_path(
+            &path,
+            &input.base_url,
+            &key,
+            &input.models,
+            input.active_model.as_deref(),
+            input.subagent_model.as_deref(),
+        )?;
+        Ok(inspect_opencode_at(&path, true))
+    })
+    .await
+    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())?;
 
     Ok(Json(json!({
         "success": true,
-        "status": inspect_opencode_at(&path, true)
+        "status": status
     })))
 }
 
@@ -519,13 +532,20 @@ pub struct RemoveModelQuery {
 pub async fn reset_opencode_settings(
     Query(q): Query<RemoveModelQuery>,
 ) -> std::result::Result<Json<Value>, Response> {
-    let path = opencode_config_path();
-    reset_opencode_at_path(&path, q.model.as_deref()).map_err(|msg| {
+    let model = q.model;
+    let status = tokio::task::spawn_blocking(move || -> std::result::Result<Value, String> {
+        let path = opencode_config_path();
+        reset_opencode_at_path(&path, model.as_deref())?;
+        Ok(inspect_opencode_at(&path, binary_exists_on_system("opencode")))
+    })
+    .await
+    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|msg| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response()
     })?;
     Ok(Json(json!({
         "success": true,
-        "status": inspect_opencode_at(&path, binary_exists_on_system("opencode"))
+        "status": status
     })))
 }
 
@@ -641,9 +661,14 @@ pub fn reset_claude_at_path(path: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
-pub async fn get_claude_settings() -> Json<Value> {
-    let path = claude_settings_path();
-    Json(inspect_claude_at(&path, binary_exists_on_system("claude")))
+pub async fn get_claude_settings() -> std::result::Result<Json<Value>, Response> {
+    let status = tokio::task::spawn_blocking(|| {
+        let path = claude_settings_path();
+        inspect_claude_at(&path, binary_exists_on_system("claude"))
+    })
+    .await
+    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+    Ok(Json(status))
 }
 
 pub async fn apply_claude_settings(
@@ -651,24 +676,34 @@ pub async fn apply_claude_settings(
     Json(input): Json<ApplyClaudeInput>,
 ) -> std::result::Result<Json<Value>, Response> {
     let key = resolve_cli_api_key(&state.store, input.api_key.as_deref()).await;
-    let path = claude_settings_path();
-    apply_claude_to_path(&path, &input, &key).map_err(|msg| {
-        (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
-    })?;
+    let status = tokio::task::spawn_blocking(move || -> std::result::Result<Value, String> {
+        let path = claude_settings_path();
+        apply_claude_to_path(&path, &input, &key)?;
+        Ok(inspect_claude_at(&path, true))
+    })
+    .await
+    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())?;
     Ok(Json(json!({
         "success": true,
-        "status": inspect_claude_at(&path, true)
+        "status": status
     })))
 }
 
 pub async fn reset_claude_settings() -> std::result::Result<Json<Value>, Response> {
-    let path = claude_settings_path();
-    reset_claude_at_path(&path).map_err(|msg| {
+    let status = tokio::task::spawn_blocking(|| -> std::result::Result<Value, String> {
+        let path = claude_settings_path();
+        reset_claude_at_path(&path)?;
+        Ok(inspect_claude_at(&path, binary_exists_on_system("claude")))
+    })
+    .await
+    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|msg| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response()
     })?;
     Ok(Json(json!({
         "success": true,
-        "status": inspect_claude_at(&path, binary_exists_on_system("claude"))
+        "status": status
     })))
 }
 
@@ -772,9 +807,14 @@ pub fn reset_codex_at_path(path: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
-pub async fn get_codex_settings() -> Json<Value> {
-    let path = codex_config_path();
-    Json(inspect_codex_at(&path, binary_exists_on_system("codex")))
+pub async fn get_codex_settings() -> std::result::Result<Json<Value>, Response> {
+    let status = tokio::task::spawn_blocking(|| {
+        let path = codex_config_path();
+        inspect_codex_at(&path, binary_exists_on_system("codex"))
+    })
+    .await
+    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+    Ok(Json(status))
 }
 
 pub async fn apply_codex_settings(
@@ -782,25 +822,35 @@ pub async fn apply_codex_settings(
     Json(input): Json<ApplyCodexInput>,
 ) -> std::result::Result<Json<Value>, Response> {
     let key = resolve_cli_api_key(&state.store, input.api_key.as_deref()).await;
-    let path = codex_config_path();
-    apply_codex_to_path(&path, &input, &key).map_err(|msg| {
-        (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
-    })?;
     let _ = &state;
+    let status = tokio::task::spawn_blocking(move || -> std::result::Result<Value, String> {
+        let path = codex_config_path();
+        apply_codex_to_path(&path, &input, &key)?;
+        Ok(inspect_codex_at(&path, true))
+    })
+    .await
+    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())?;
     Ok(Json(json!({
         "success": true,
-        "status": inspect_codex_at(&path, true)
+        "status": status
     })))
 }
 
 pub async fn reset_codex_settings() -> std::result::Result<Json<Value>, Response> {
-    let path = codex_config_path();
-    reset_codex_at_path(&path).map_err(|msg| {
+    let status = tokio::task::spawn_blocking(|| -> std::result::Result<Value, String> {
+        let path = codex_config_path();
+        reset_codex_at_path(&path)?;
+        Ok(inspect_codex_at(&path, binary_exists_on_system("codex")))
+    })
+    .await
+    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|msg| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response()
     })?;
     Ok(Json(json!({
         "success": true,
-        "status": inspect_codex_at(&path, binary_exists_on_system("codex"))
+        "status": status
     })))
 }
 

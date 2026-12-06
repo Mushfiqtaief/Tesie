@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use tesie_core::{
 
 use crate::proxies::ProxiesRepo;
 use crate::settings::SettingsRepo;
-use crate::{map_sqlx_err, now_ms};
+use crate::{map_sqlx_err, now_ms, StoreRuntimeCache};
 
 /// Minimum interval between window-reset UPDATE scans (see
 /// [`QuotasRepo::refresh_windows_and_cooldowns`]).
@@ -20,9 +20,7 @@ const REFRESH_GATE_MS: i64 = 1_000;
 #[derive(Clone, Debug)]
 pub struct QuotasRepo {
     pool: SqlitePool,
-    /// Shared across clones of the same store, so concurrent request paths
-    /// funnel into one refresh cadence per database.
-    last_refresh_ms: Arc<AtomicI64>,
+    cache: Arc<StoreRuntimeCache>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -43,10 +41,11 @@ pub struct UpdateIpQuotaLimitsInput {
 
 impl QuotasRepo {
     pub fn new(pool: SqlitePool) -> Self {
-        Self {
-            pool,
-            last_refresh_ms: Arc::new(AtomicI64::new(0)),
-        }
+        Self::with_cache(pool, Arc::new(StoreRuntimeCache::default()))
+    }
+
+    pub fn with_cache(pool: SqlitePool, cache: Arc<StoreRuntimeCache>) -> Self {
+        Self { pool, cache }
     }
 
     pub async fn ensure_ip_quota_row(
@@ -171,11 +170,11 @@ impl QuotasRepo {
         // through this UPDATE, and a matching-0-rows UPDATE still takes a SQLite
         // write lock. Window resets only need ~second granularity, so run the
         // scan at most once per second process-wide.
-        let last = self.last_refresh_ms.load(Ordering::Relaxed);
+        let last = self.cache.last_quota_refresh_ms.load(Ordering::Relaxed);
         if now.saturating_sub(last) < REFRESH_GATE_MS {
             return Ok(());
         }
-        self.last_refresh_ms.store(now, Ordering::Relaxed);
+        self.cache.last_quota_refresh_ms.store(now, Ordering::Relaxed);
 
         sqlx::query(
             "UPDATE ip_quotas
@@ -263,49 +262,74 @@ impl QuotasRepo {
     where
         F: Fn(&ProxyNode) -> bool,
     {
-        // 1. Auto-reset any expired cooldowns for OVH (also clear any corrupted multi-day cooldowns)
-        let _ = sqlx::query(
-            "UPDATE ip_quotas
-             SET status = 'active', cooldown_until = NULL, backoff_level = 0, updated_at = ?
-             WHERE provider_id = 'ovh' AND status = 'cooldown' AND (cooldown_until IS NULL OR cooldown_until <= ? OR cooldown_until > ? + 120000)",
-        )
-        .bind(now)
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await;
-
-        // 2. Auto-reset any expired windows for OVH (window_duration_ms = 60_000)
-        let _ = sqlx::query(
-            "UPDATE ip_quotas
-             SET window_started_at = ?, requests_in_window = 0, tokens_in_window = 0, updated_at = ?
-             WHERE provider_id = 'ovh' AND ? - window_started_at >= window_duration_ms",
-        )
-        .bind(now)
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await;
-
         let proxies = ProxiesRepo::new(self.pool.clone())
             .list_for_provider_config(cfg)
             .await?;
+        self.select_healthy_ovh_candidates_with_proxies(now, cfg, proxies, is_healthy)
+            .await
+    }
 
-        // One bulk INSERT for the whole selection. A per-node loop here meant a
-        // 12k-iteration sequence of SQLite round trips on every OVH request.
-        let ovh_keys: Vec<String> = proxies
+    pub async fn select_healthy_ovh_candidates_with_proxies<F>(
+        &self,
+        now: i64,
+        _cfg: &ProviderConfig,
+        proxies: Vec<ProxyNode>,
+        is_healthy: F,
+    ) -> Result<Vec<IpCandidate>>
+    where
+        F: Fn(&ProxyNode) -> bool,
+    {
+        // Time-gate OVH maintenance writes so concurrent polls avoid taking write locks.
+        let last_ovh = self.cache.last_ovh_refresh_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last_ovh) >= REFRESH_GATE_MS {
+            self.cache.last_ovh_refresh_ms.store(now, Ordering::Relaxed);
+
+            // 1. Auto-reset any expired cooldowns for OVH (also clear any corrupted multi-day cooldowns)
+            let _ = sqlx::query(
+                "UPDATE ip_quotas
+                 SET status = 'active', cooldown_until = NULL, backoff_level = 0, updated_at = ?
+                 WHERE provider_id = 'ovh' AND status = 'cooldown' AND (cooldown_until IS NULL OR cooldown_until <= ? OR cooldown_until > ? + 120000)",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .execute(&self.pool)
+            .await;
+
+            // 2. Auto-reset any expired windows for OVH (window_duration_ms = 60_000)
+            let _ = sqlx::query(
+                "UPDATE ip_quotas
+                 SET window_started_at = ?, requests_in_window = 0, tokens_in_window = 0, updated_at = ?
+                 WHERE provider_id = 'ovh' AND ? - window_started_at >= window_duration_ms",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .execute(&self.pool)
+            .await;
+        }
+
+        // Deduplicate keys, read existing rows first, and only write missing keys.
+        let mut seen_key_set = HashSet::with_capacity(proxies.len());
+        let mut ovh_keys = Vec::with_capacity(proxies.len());
+        for node in &proxies {
+            let key = format!("ovh:{}", node.ip_key());
+            if seen_key_set.insert(key.clone()) {
+                ovh_keys.push(key);
+            }
+        }
+
+        let mut quota_map = self.list_ip_quotas_for_keys(&ovh_keys).await?;
+        let missing_keys: Vec<String> = ovh_keys
             .iter()
-            .map(|node| format!("ovh:{}", node.ip_key()))
+            .filter(|k| !quota_map.contains_key(k.as_str()))
+            .cloned()
             .collect();
-        self.ensure_ip_quota_rows_bulk_for_provider("ovh", &ovh_keys, 60_000, Some(2), now)
-            .await?;
-
-        let all_quotas = self.list_ip_quotas_raw().await?;
-        let quota_map: HashMap<String, IpQuota> = all_quotas
-            .into_iter()
-            .filter(|q| q.provider_id == "ovh")
-            .map(|q| (q.ip_key.clone(), q))
-            .collect();
+        if !missing_keys.is_empty() {
+            self.ensure_ip_quota_rows_bulk_for_provider("ovh", &missing_keys, 60_000, Some(2), now)
+                .await?;
+            quota_map.extend(self.list_ip_quotas_for_keys(&missing_keys).await?);
+        }
 
         let mut seen_ips = HashSet::new();
         let mut candidates = Vec::new();
@@ -363,18 +387,29 @@ impl QuotasRepo {
     where
         F: Fn(&ProxyNode) -> bool,
     {
-        let settings = SettingsRepo::new(self.pool.clone()).get_settings().await?;
-        // One bulk INSERT for the whole pool instead of one statement per node;
-        // a 12k+ proxy pool cannot afford 12k sequential round trips per request.
-        let ip_keys: Vec<String> = proxies.iter().map(|p| p.ip_key()).collect();
-        self.ensure_ip_quota_rows_bulk(&ip_keys, &settings, now)
-            .await?;
+        let mut seen_key_set = HashSet::with_capacity(proxies.len());
+        let mut ip_keys = Vec::with_capacity(proxies.len());
+        for p in &proxies {
+            let key = p.ip_key();
+            if seen_key_set.insert(key.clone()) {
+                ip_keys.push(key);
+            }
+        }
 
-        let all_quotas = self.list_ip_quotas_raw().await?;
-        let quota_map: HashMap<String, IpQuota> = all_quotas
-            .into_iter()
-            .map(|q| (q.ip_key.clone(), q))
+        let mut quota_map = self.list_ip_quotas_for_keys(&ip_keys).await?;
+        let missing_keys: Vec<String> = ip_keys
+            .iter()
+            .filter(|k| !quota_map.contains_key(k.as_str()))
+            .cloned()
             .collect();
+        if !missing_keys.is_empty() {
+            let settings = SettingsRepo::with_cache(self.pool.clone(), self.cache.clone())
+                .get_settings()
+                .await?;
+            self.ensure_ip_quota_rows_bulk(&missing_keys, &settings, now)
+                .await?;
+            quota_map.extend(self.list_ip_quotas_for_keys(&missing_keys).await?);
+        }
 
         let mut seen_ips = HashSet::new();
         let mut candidates = Vec::new();
@@ -816,12 +851,9 @@ impl QuotasRepo {
         selected_proxies: Vec<ProxyNode>,
         now: i64,
     ) -> Result<Vec<IpQuotaWithProxies>> {
-        let settings = SettingsRepo::new(self.pool.clone()).get_settings().await?;
-
         let is_ovh = cfg.provider_id == "ovh";
         let mut ordered_ip_keys: Vec<String> = Vec::new();
         let mut by_ip: HashMap<String, Vec<String>> = HashMap::new();
-        let mut new_ip_keys: Vec<String> = Vec::new();
         for p in &selected_proxies {
             let ip_key = if is_ovh {
                 format!("ovh:{}", p.ip_key())
@@ -830,25 +862,37 @@ impl QuotasRepo {
             };
             if !by_ip.contains_key(&ip_key) {
                 ordered_ip_keys.push(ip_key.clone());
-                new_ip_keys.push(ip_key.clone());
             }
             by_ip.entry(ip_key).or_default().push(p.name.clone());
         }
 
-        // One bulk insert for the whole selection instead of one INSERT per proxy.
-        if is_ovh {
-            self.ensure_ip_quota_rows_bulk_for_provider("ovh", &new_ip_keys, 60_000, Some(2), now)
-                .await?;
-        } else {
-            self.ensure_ip_quota_rows_bulk(&new_ip_keys, &settings, now)
-                .await?;
-        }
-
-        let quotas = self.list_ip_quotas_raw().await?;
-        let mut quota_map: HashMap<String, IpQuota> = quotas
-            .into_iter()
-            .map(|q| (q.ip_key.clone(), q))
+        // Read existing quota rows first; only bulk-insert rows that are genuinely missing
+        // so read-only dashboard polls take zero SQLite write locks in steady state.
+        let mut quota_map = self.list_ip_quotas_for_keys(&ordered_ip_keys).await?;
+        let missing_keys: Vec<String> = ordered_ip_keys
+            .iter()
+            .filter(|k| !quota_map.contains_key(k.as_str()))
+            .cloned()
             .collect();
+        if !missing_keys.is_empty() {
+            if is_ovh {
+                self.ensure_ip_quota_rows_bulk_for_provider(
+                    "ovh",
+                    &missing_keys,
+                    60_000,
+                    Some(2),
+                    now,
+                )
+                .await?;
+            } else {
+                let settings = SettingsRepo::with_cache(self.pool.clone(), self.cache.clone())
+                    .get_settings()
+                    .await?;
+                self.ensure_ip_quota_rows_bulk(&missing_keys, &settings, now)
+                    .await?;
+            }
+            quota_map.extend(self.list_ip_quotas_for_keys(&missing_keys).await?);
+        }
 
         let mut out = Vec::with_capacity(ordered_ip_keys.len());
         for ip_key in ordered_ip_keys {

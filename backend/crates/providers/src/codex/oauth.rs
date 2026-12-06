@@ -26,6 +26,16 @@ pub const CODEX_FIXED_PORT: u16 = 1455;
 pub const CODEX_CALLBACK_PATH: &str = "/auth/callback";
 pub const CODEX_CLI_VERSION: &str = "0.167.1";
 
+fn codex_oauth_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(25))
+            .build()
+            .expect("build codex oauth reqwest client")
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CodexAuthData {
     pub access_token: String,
@@ -415,10 +425,7 @@ pub async fn complete_codex_oauth_from_callback_or_code(
     .map_err(|e| TesRouteError::Internal(e.to_string()))?;
     let body_str = form_builder.query().unwrap_or("").to_string();
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|e| TesRouteError::Internal(e.to_string()))?;
+    let client = codex_oauth_client();
 
     let resp = client
         .post(CODEX_TOKEN_URL)
@@ -521,10 +528,7 @@ pub async fn import_codex_refresh_token(
         return Err(TesRouteError::BadRequest("refresh token cannot be empty".into()));
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|e| TesRouteError::Internal(e.to_string()))?;
+    let client = codex_oauth_client();
 
     let req_body = json!({
         "client_id": CODEX_CLIENT_ID,
@@ -621,10 +625,7 @@ pub async fn refresh_codex_tokens(
     _mihomo: &Arc<MihomoController>,
     refresh_token: &str,
 ) -> Result<(String, String, Option<String>, i64)> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|e| TesRouteError::Internal(e.to_string()))?;
+    let client = codex_oauth_client();
 
     let req_body = json!({
         "client_id": CODEX_CLIENT_ID,

@@ -1,14 +1,17 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use tesie_core::{RequestSavingsReport, Result, TokenSaverConfig};
 
-use crate::{map_sqlx_err, now_ms};
+use crate::{map_sqlx_err, now_ms, StoreRuntimeCache};
 
 const TOKEN_SAVER_CONFIG_KEY: &str = "token_saver_config";
 
 #[derive(Clone, Debug)]
 pub struct TokenSaverRepo {
     pool: SqlitePool,
+    cache: Arc<StoreRuntimeCache>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -44,23 +47,37 @@ pub struct TokenSaverStats {
 
 impl TokenSaverRepo {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self::with_cache(pool, Arc::new(StoreRuntimeCache::default()))
+    }
+
+    pub fn with_cache(pool: SqlitePool, cache: Arc<StoreRuntimeCache>) -> Self {
+        Self { pool, cache }
     }
 
     pub async fn get_config(&self) -> Result<TokenSaverConfig> {
+        if let Ok(guard) = self.cache.token_saver_config.read()
+            && let Some(ref cached) = *guard
+        {
+            return Ok(cached.clone());
+        }
+
         let row = sqlx::query("SELECT value FROM settings WHERE key = ?")
             .bind(TOKEN_SAVER_CONFIG_KEY)
             .fetch_optional(&self.pool)
             .await
             .map_err(map_sqlx_err)?;
 
-        if let Some(r) = row {
+        let cfg = if let Some(r) = row {
             let raw: String = r.try_get("value").map_err(map_sqlx_err)?;
-            if let Ok(cfg) = serde_json::from_str::<TokenSaverConfig>(&raw) {
-                return Ok(cfg);
-            }
+            serde_json::from_str::<TokenSaverConfig>(&raw).unwrap_or_default()
+        } else {
+            TokenSaverConfig::default()
+        };
+
+        if let Ok(mut guard) = self.cache.token_saver_config.write() {
+            *guard = Some(cfg.clone());
         }
-        Ok(TokenSaverConfig::default())
+        Ok(cfg)
     }
 
     pub async fn save_config(&self, cfg: &TokenSaverConfig) -> Result<TokenSaverConfig> {
@@ -76,6 +93,9 @@ impl TokenSaverRepo {
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
+        if let Ok(mut guard) = self.cache.token_saver_config.write() {
+            *guard = Some(cfg.clone());
+        }
         Ok(cfg.clone())
     }
 

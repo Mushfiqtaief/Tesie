@@ -1261,7 +1261,10 @@ async fn handle_gateway_request_with_auth(
                 }
             }
         } else {
-            let _ = state.store.response_cache().record_miss().await;
+            let store_clone = state.store.clone();
+            tokio::spawn(async move {
+                let _ = store_clone.response_cache().record_miss().await;
+            });
         }
     }
 
@@ -1385,11 +1388,17 @@ async fn handle_gateway_request_with_auth(
     let model = provider_resp.model.clone();
 
     if ts_report.saved_tokens > 0 || ts_report.style_applied {
-        let _ = state
-            .store
-            .token_saver()
-            .record_savings(&provider_id, &model, &ts_report, &ts_cfg.style_mode)
-            .await;
+        let store_clone = state.store.clone();
+        let ts_provider = provider_id.clone();
+        let ts_model = model.clone();
+        let ts_report_bg = ts_report.clone();
+        let ts_style = ts_cfg.style_mode.clone();
+        tokio::spawn(async move {
+            let _ = store_clone
+                .token_saver()
+                .record_savings(&ts_provider, &ts_model, &ts_report_bg, &ts_style)
+                .await;
+        });
     }
 
     if client_wants_stream {
@@ -1402,11 +1411,23 @@ async fn handle_gateway_request_with_auth(
         let mem_clone = state.memory_cache.clone();
 
         let mapped_stream: Body = if let Some(key_str) = stream_key {
+            const MAX_STREAM_CACHE_BYTES: usize = 4 * 1024 * 1024;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
             tokio::spawn(async move {
                 let mut chunks = Vec::new();
+                let mut total_bytes: usize = 0;
+                let mut overflowed = false;
                 while let Some(b) = rx.recv().await {
+                    total_bytes = total_bytes.saturating_add(b.len());
+                    if total_bytes > MAX_STREAM_CACHE_BYTES {
+                        overflowed = true;
+                        chunks.clear();
+                        break;
+                    }
                     chunks.push(b);
+                }
+                if overflowed {
+                    return;
                 }
                 let byte_stream = futures::stream::iter(chunks.into_iter().map(Ok));
                 if let Ok(payload) = drain_and_aggregate(stream_format, &stream_model, byte_stream).await {
@@ -1433,7 +1454,9 @@ async fn handle_gateway_request_with_auth(
             let stream_with_tap = provider_resp.stream.map(move |item| {
                 match item {
                     Ok(b) => {
-                        let _ = tx.send(b.clone());
+                        if !tx.is_closed() {
+                            let _ = tx.send(b.clone());
+                        }
                         Ok(b)
                     }
                     Err(e) => Err(std::io::Error::other(e.to_string())),

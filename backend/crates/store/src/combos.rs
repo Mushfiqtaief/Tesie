@@ -1,13 +1,17 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use tesie_core::{ComboRecord, Result, TesRouteError};
 use uuid::Uuid;
 
-use crate::{map_sqlx_err, now_ms};
+use crate::{map_sqlx_err, now_ms, StoreRuntimeCache};
 
 #[derive(Clone, Debug)]
 pub struct CombosRepo {
     pool: SqlitePool,
+    cache: Arc<StoreRuntimeCache>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -28,7 +32,17 @@ pub struct UpdateComboInput {
 
 impl CombosRepo {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self::with_cache(pool, Arc::new(StoreRuntimeCache::default()))
+    }
+
+    pub fn with_cache(pool: SqlitePool, cache: Arc<StoreRuntimeCache>) -> Self {
+        Self { pool, cache }
+    }
+
+    fn invalidate_cache(&self) {
+        if let Ok(mut guard) = self.cache.combos_by_lower_name.write() {
+            *guard = None;
+        }
     }
 
     pub async fn list_combos(&self) -> Result<Vec<ComboRecord>> {
@@ -73,18 +87,26 @@ impl CombosRepo {
     }
 
     pub async fn get_by_name(&self, name: &str) -> Result<Option<ComboRecord>> {
-        let clean = name.trim();
-        let row = sqlx::query(
-            "SELECT id, name, strategy, models_json, enabled, created_at, updated_at
-             FROM combos
-             WHERE LOWER(name) = LOWER(?)",
-        )
-        .bind(clean)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
+        let clean = name.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(guard) = self.cache.combos_by_lower_name.read()
+            && let Some(map) = guard.as_ref()
+        {
+            return Ok(map.get(&clean).cloned());
+        }
 
-        row.as_ref().map(row_to_combo).transpose()
+        let combos = self.list_combos().await?;
+        let mut map = HashMap::with_capacity(combos.len());
+        for combo in combos {
+            map.insert(combo.name.to_ascii_lowercase(), combo);
+        }
+        let hit = map.get(&clean).cloned();
+        if let Ok(mut guard) = self.cache.combos_by_lower_name.write() {
+            *guard = Some(map);
+        }
+        Ok(hit)
     }
 
     pub async fn create_combo(&self, input: CreateComboInput) -> Result<ComboRecord> {
@@ -119,6 +141,7 @@ impl CombosRepo {
         .await
         .map_err(map_sqlx_err)?;
 
+        self.invalidate_cache();
         self.get_by_id(&id)
             .await?
             .ok_or_else(|| TesRouteError::Store("created combo missing".into()))
@@ -176,6 +199,7 @@ impl CombosRepo {
         .await
         .map_err(map_sqlx_err)?;
 
+        self.invalidate_cache();
         self.get_by_id(id)
             .await?
             .ok_or_else(|| TesRouteError::NotFound(format!("combo {id} not found")))
@@ -190,6 +214,7 @@ impl CombosRepo {
         if res.rows_affected() == 0 {
             return Err(TesRouteError::NotFound(format!("combo {id} not found")));
         }
+        self.invalidate_cache();
         Ok(())
     }
 }

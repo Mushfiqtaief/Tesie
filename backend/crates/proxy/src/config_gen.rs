@@ -257,7 +257,7 @@ pub fn generate_mihomo_yaml_with_test_url(
         "mixed-port": 0,
         "port": 0,
         "socks-port": 0,
-        "log-level": "warning",
+        "log-level": "info",
         "external-controller": ctl_addr,
         "secret": ctl_secret,
         "dns": {

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -5,11 +7,12 @@ use sqlx::{Row, SqlitePool};
 use tesie_core::{ApiKeyRecord, Result, TesRouteError};
 use uuid::Uuid;
 
-use crate::{map_sqlx_err, now_ms};
+use crate::{map_sqlx_err, now_ms, StoreRuntimeCache};
 
 #[derive(Clone, Debug)]
 pub struct KeysRepo {
     pool: SqlitePool,
+    cache: Arc<StoreRuntimeCache>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -37,7 +40,17 @@ pub struct CreatedApiKey {
 
 impl KeysRepo {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self::with_cache(pool, Arc::new(StoreRuntimeCache::default()))
+    }
+
+    pub fn with_cache(pool: SqlitePool, cache: Arc<StoreRuntimeCache>) -> Self {
+        Self { pool, cache }
+    }
+
+    fn invalidate_enabled_cache(&self) {
+        if let Ok(mut guard) = self.cache.has_enabled_keys.write() {
+            *guard = None;
+        }
     }
 
     pub async fn create_key(&self, input: CreateApiKeyInput) -> Result<CreatedApiKey> {
@@ -80,6 +93,7 @@ impl KeysRepo {
             .get_by_id(&id)
             .await?
             .ok_or_else(|| TesRouteError::Store("created key missing".into()))?;
+        self.invalidate_enabled_cache();
         Ok(CreatedApiKey { record, raw_key })
     }
 
@@ -99,11 +113,20 @@ impl KeysRepo {
     }
 
     pub async fn has_any_enabled_keys(&self) -> Result<bool> {
+        if let Ok(guard) = self.cache.has_enabled_keys.read()
+            && let Some(cached) = *guard
+        {
+            return Ok(cached);
+        }
         let count: i64 = sqlx::query_scalar("SELECT COUNT(1) FROM api_keys WHERE enabled = 1")
             .fetch_one(&self.pool)
             .await
             .map_err(map_sqlx_err)?;
-        Ok(count > 0)
+        let has = count > 0;
+        if let Ok(mut guard) = self.cache.has_enabled_keys.write() {
+            *guard = Some(has);
+        }
+        Ok(has)
     }
 
     pub async fn verify_and_check_quota(&self, raw_key: &str) -> Result<ApiKeyRecord> {
@@ -208,6 +231,7 @@ impl KeysRepo {
         .await
         .map_err(map_sqlx_err)?;
 
+        self.invalidate_enabled_cache();
         self.get_by_id(id)
             .await?
             .ok_or_else(|| TesRouteError::NotFound(format!("api key {id} not found")))
@@ -222,6 +246,7 @@ impl KeysRepo {
         if res.rows_affected() == 0 {
             return Err(TesRouteError::NotFound(format!("api key {id} not found")));
         }
+        self.invalidate_enabled_cache();
         Ok(())
     }
 

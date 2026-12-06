@@ -14,15 +14,20 @@ pub mod settings;
 pub mod token_saver;
 pub mod usage;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
-use tesie_core::{Result, TesRouteError};
+use tesie_core::{
+    ComboRecord, GatewaySettings, MultimodalBridgeConfig, ProviderConfig, Result, TesRouteError,
+    TokenSaverConfig,
+};
 
 pub use connections::{CreateConnectionInput, UpdateConnectionInput};
 pub use model_overrides::UpsertModelOverrideInput;
@@ -45,9 +50,55 @@ use usage::UsageRepo;
 
 const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
 
+#[derive(Debug, Default)]
+pub struct StoreRuntimeCache {
+    pub(crate) settings: RwLock<Option<GatewaySettings>>,
+    pub(crate) has_admin_password: RwLock<Option<bool>>,
+    pub(crate) verified_admin_hash: RwLock<Option<(String, [u8; 32])>>,
+    pub(crate) token_saver_config: RwLock<Option<TokenSaverConfig>>,
+    pub(crate) has_enabled_keys: RwLock<Option<bool>>,
+    pub(crate) provider_configs: RwLock<HashMap<String, ProviderConfig>>,
+    pub(crate) bridge_config: RwLock<Option<MultimodalBridgeConfig>>,
+    pub(crate) combos_by_lower_name: RwLock<Option<HashMap<String, ComboRecord>>>,
+    pub(crate) last_quota_refresh_ms: AtomicI64,
+    pub(crate) last_ovh_refresh_ms: AtomicI64,
+}
+
+impl StoreRuntimeCache {
+    pub fn invalidate_all(&self) {
+        if let Ok(mut g) = self.settings.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.has_admin_password.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.verified_admin_hash.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.token_saver_config.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.has_enabled_keys.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.provider_configs.write() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.bridge_config.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.combos_by_lower_name.write() {
+            *g = None;
+        }
+        self.last_quota_refresh_ms.store(0, Ordering::Relaxed);
+        self.last_ovh_refresh_ms.store(0, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Store {
     pool: SqlitePool,
+    runtime_cache: Arc<StoreRuntimeCache>,
 }
 
 impl Store {
@@ -64,6 +115,9 @@ impl Store {
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
+            .pragma("cache_size", "-32000")
+            .pragma("temp_store", "MEMORY")
+            .pragma("mmap_size", "134217728")
             .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
@@ -71,7 +125,10 @@ impl Store {
             .connect_with(opts)
             .await
             .map_err(map_sqlx_err)?;
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            runtime_cache: Arc::new(StoreRuntimeCache::default()),
+        };
         store.migrate().await?;
         Ok(store)
     }
@@ -88,7 +145,14 @@ impl Store {
         if !is_memory {
             opts = opts
                 .journal_mode(SqliteJournalMode::Wal)
-                .synchronous(SqliteSynchronous::Normal);
+                .synchronous(SqliteSynchronous::Normal)
+                .pragma("cache_size", "-32000")
+                .pragma("temp_store", "MEMORY")
+                .pragma("mmap_size", "134217728");
+        } else {
+            opts = opts
+                .pragma("cache_size", "-16000")
+                .pragma("temp_store", "MEMORY");
         }
         let pool = SqlitePoolOptions::new()
             .max_connections(if is_memory { 1 } else { 8 })
@@ -96,7 +160,10 @@ impl Store {
             .connect_with(opts)
             .await
             .map_err(map_sqlx_err)?;
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            runtime_cache: Arc::new(StoreRuntimeCache::default()),
+        };
         store.migrate().await?;
         Ok(store)
     }
@@ -129,7 +196,22 @@ impl Store {
         self.ensure_custom_providers_table().await?;
         self.ensure_model_overrides_table().await?;
         self.ensure_response_cache_table().await?;
+        self.ensure_usage_composite_indexes().await?;
         self.sanitize_outlier_tps_records().await?;
+        Ok(())
+    }
+
+    async fn ensure_usage_composite_indexes(&self) -> Result<()> {
+        for ddl in [
+            "CREATE INDEX IF NOT EXISTS idx_usage_logs_created_provider ON usage_logs(created_at DESC, provider_id)",
+            "CREATE INDEX IF NOT EXISTS idx_usage_logs_created_model ON usage_logs(created_at DESC, model)",
+            "CREATE INDEX IF NOT EXISTS idx_usage_logs_status_created ON usage_logs(status_code, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_usage_logs_proxy_created ON usage_logs(proxy_name, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_provider_connections_provider ON provider_connections(provider_id)",
+            "CREATE INDEX IF NOT EXISTS idx_ip_quotas_provider_status ON ip_quotas(provider_id, status)",
+        ] {
+            let _ = sqlx::query(ddl).execute(&self.pool).await;
+        }
         Ok(())
     }
 
@@ -745,7 +827,7 @@ impl Store {
     }
 
     pub fn quotas(&self) -> QuotasRepo {
-        QuotasRepo::new(self.pool.clone())
+        QuotasRepo::with_cache(self.pool.clone(), self.runtime_cache.clone())
     }
 
     pub fn connections(&self) -> ConnectionsRepo {
@@ -753,7 +835,7 @@ impl Store {
     }
 
     pub fn keys(&self) -> KeysRepo {
-        KeysRepo::new(self.pool.clone())
+        KeysRepo::with_cache(self.pool.clone(), self.runtime_cache.clone())
     }
 
     pub fn usage(&self) -> UsageRepo {
@@ -761,19 +843,19 @@ impl Store {
     }
 
     pub fn settings(&self) -> SettingsRepo {
-        SettingsRepo::new(self.pool.clone())
+        SettingsRepo::with_cache(self.pool.clone(), self.runtime_cache.clone())
     }
 
     pub fn provider_configs(&self) -> ProviderConfigsRepo {
-        ProviderConfigsRepo::new(self.pool.clone())
+        ProviderConfigsRepo::with_cache(self.pool.clone(), self.runtime_cache.clone())
     }
 
     pub fn combos(&self) -> CombosRepo {
-        CombosRepo::new(self.pool.clone())
+        CombosRepo::with_cache(self.pool.clone(), self.runtime_cache.clone())
     }
 
     pub fn token_saver(&self) -> TokenSaverRepo {
-        TokenSaverRepo::new(self.pool.clone())
+        TokenSaverRepo::with_cache(self.pool.clone(), self.runtime_cache.clone())
     }
 
     pub fn custom_providers(&self) -> CustomProvidersRepo {
@@ -781,7 +863,7 @@ impl Store {
     }
 
     pub fn bridge(&self) -> BridgeRepo {
-        BridgeRepo::new(self.pool.clone())
+        BridgeRepo::with_cache(self.pool.clone(), self.runtime_cache.clone())
     }
 
     pub fn mitm(&self) -> MitmRepo {
@@ -789,7 +871,7 @@ impl Store {
     }
 
     pub fn backup(&self) -> BackupRepo {
-        BackupRepo::new(self.pool.clone())
+        BackupRepo::with_cache(self.pool.clone(), self.runtime_cache.clone())
     }
 
     pub fn response_cache(&self) -> ResponseCacheRepo {
@@ -844,6 +926,7 @@ impl Store {
         tx.commit().await.map_err(map_sqlx_err)?;
 
         self.seed_provider_configs().await?;
+        self.runtime_cache.invalidate_all();
 
         Ok(summary)
     }

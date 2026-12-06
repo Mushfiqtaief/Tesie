@@ -47,6 +47,8 @@ import type {
   SettingsFullResponse,
   StartedOAuthFlow,
   StatusResponse,
+  SystemLogQueryParams,
+  SystemLogsResponse,
   TokenSaverConfig,
   TokenSaverStateResponse,
   TokenSaverTestResponse,
@@ -210,6 +212,7 @@ export const api = {
         cooling: 0,
       },
       test_interval_sec: res.test_interval_sec ?? 15,
+      test_url: res.test_url,
       last_auto_test_at: res.last_auto_test_at ?? null,
       state_warning: res.state_warning ?? null,
     };
@@ -220,6 +223,7 @@ export const api = {
     return {
       proxies: res.proxies || [],
       test_interval_sec: res.test_interval_sec ?? 15,
+      test_url: res.test_url,
       last_auto_test_at: res.last_auto_test_at ?? null,
     };
   },
@@ -590,6 +594,21 @@ export const api = {
 
   clearLogs: async (): Promise<{ deleted: number }> => {
     return requestJson<{ deleted: number }>("/api/admin/logs", { method: "DELETE" });
+  },
+
+  getSystemLogs: async (params: SystemLogQueryParams = {}): Promise<SystemLogsResponse> => {
+    const sp = new URLSearchParams();
+    if (params.limit) sp.set("limit", String(params.limit));
+    if (params.level) sp.set("level", params.level);
+    if (params.source) sp.set("source", params.source);
+    if (params.trigger) sp.set("trigger", params.trigger);
+    if (params.q) sp.set("q", params.q);
+    const qs = sp.toString();
+    return requestJson<SystemLogsResponse>(`/api/admin/system-logs${qs ? `?${qs}` : ""}`);
+  },
+
+  clearSystemLogs: async (): Promise<{ deleted: number }> => {
+    return requestJson<{ deleted: number }>("/api/admin/system-logs", { method: "DELETE" });
   },
 
   getModels: async (): Promise<OpenAiModelEntry[]> => {

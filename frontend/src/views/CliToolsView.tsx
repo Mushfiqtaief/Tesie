@@ -33,6 +33,7 @@ import {
   INPUT_CLASS,
   Modal,
   StatusPill,
+  SwitchPanel,
 } from "../components/UiPrimitives";
 import type {
   AntigravityMitmConfig,
@@ -791,6 +792,7 @@ default_subagent_model = "${sub}"`;
 
       {/* 4. Active Tool Workspace */}
       <div className="tr-surface-card rounded-2xl p-5 sm:p-6">
+        <SwitchPanel transitionKey={activeTab}>
         {/* ========================================================================= */}
         {/* TAB 1: OPENCODE CLI */}
         {/* ========================================================================= */}
@@ -1478,7 +1480,7 @@ default_subagent_model = "${sub}"`;
               <button
                 type="button"
                 onClick={() => setMitmMode("cloudcode")}
-                className={`flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all ${
+                className={`flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-[background-color,color,border-color] duration-150 ${
                   mitmMode === "cloudcode"
                     ? "bg-[var(--accent)] text-white shadow-md ring-1 ring-[var(--accent)]/50"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
@@ -1500,7 +1502,7 @@ default_subagent_model = "${sub}"`;
               <button
                 type="button"
                 onClick={() => setMitmMode("hosts")}
-                className={`flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all ${
+                className={`flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-[background-color,color,border-color] duration-150 ${
                   mitmMode === "hosts"
                     ? "bg-[var(--accent)] text-white shadow-md ring-1 ring-[var(--accent)]/50"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
@@ -1522,7 +1524,7 @@ default_subagent_model = "${sub}"`;
               <button
                 type="button"
                 onClick={() => setMitmMode("proxy")}
-                className={`flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all ${
+                className={`flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-[background-color,color,border-color] duration-150 ${
                   mitmMode === "proxy"
                     ? "bg-[var(--accent)] text-white shadow-md ring-1 ring-[var(--accent)]/50"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
@@ -1544,7 +1546,7 @@ default_subagent_model = "${sub}"`;
               <button
                 type="button"
                 onClick={() => setMitmMode("vscode")}
-                className={`flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all ${
+                className={`flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-[background-color,color,border-color] duration-150 ${
                   mitmMode === "vscode"
                     ? "bg-[var(--accent)] text-white shadow-md ring-1 ring-[var(--accent)]/50"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
@@ -1566,7 +1568,7 @@ default_subagent_model = "${sub}"`;
               <button
                 type="button"
                 onClick={() => setMitmMode("endpoints")}
-                className={`flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all ${
+                className={`flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-[background-color,color,border-color] duration-150 ${
                   mitmMode === "endpoints"
                     ? "bg-[var(--accent)] text-white shadow-md ring-1 ring-[var(--accent)]/50"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
@@ -1588,7 +1590,7 @@ default_subagent_model = "${sub}"`;
               <button
                 type="button"
                 onClick={() => setMitmMode("rollback")}
-                className={`flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all ${
+                className={`flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-[background-color,color,border-color] duration-150 ${
                   mitmMode === "rollback"
                     ? "bg-rose-600 text-white shadow-md ring-1 ring-rose-400/50"
                     : "text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 border border-rose-500/25"
@@ -2458,7 +2460,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                     return (
                       <div
                         key={m.id}
-                        className={`rounded-xl p-3 flex flex-col justify-between gap-2.5 transition-all ${
+                        className={`rounded-xl p-3 flex flex-col justify-between gap-2.5 transition-[background-color,border-color] duration-150 ${
                           isOverridden
                             ? "border border-purple-500/40 bg-purple-500/[0.05]"
                             : "bg-[var(--bg-elevated)]/45 hover:bg-[var(--bg-elevated)]/75"
@@ -2683,6 +2685,7 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
             </div>
           </div>
         )}
+        </SwitchPanel>
       </div>
 
       {/* Config Preview Modal */}

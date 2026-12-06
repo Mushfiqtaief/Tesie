@@ -1,6 +1,16 @@
-import { useEffect, type ButtonHTMLAttributes, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ButtonHTMLAttributes,
+  type ReactNode,
+} from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
+import { useLiveClock } from "../hooks/useLiveClock";
 import { formatCompactNumber, formatCountdown } from "../utils/format";
 
 let activeBodyScrollLocks = 0;
@@ -152,45 +162,207 @@ export function Button({
   );
 }
 
+export interface SegmentedOption<T extends string> {
+  value: T;
+  label: ReactNode;
+  icon?: ReactNode;
+  badge?: ReactNode;
+  disabled?: boolean;
+  title?: string;
+}
+
 export function SegmentedControl<T extends string>({
   options,
   value,
   onChange,
   size = "md",
+  surface = "elevated",
+  wrap = false,
+  ariaLabel,
   className = "",
 }: {
-  options: Array<{ value: T; label: string; icon?: ReactNode }>;
+  options: Array<SegmentedOption<T>>;
   value: T;
   onChange: (value: T) => void;
-  size?: "sm" | "md";
+  size?: "xs" | "sm" | "md";
+  surface?: "elevated" | "surface";
+  wrap?: boolean;
+  ariaLabel?: string;
   className?: string;
 }) {
-  const pad = size === "sm" ? "px-3 py-1.5 text-[12.5px]" : "px-3.5 py-2 text-sm";
+  const pad =
+    size === "xs"
+      ? "px-2.5 py-1 text-xs"
+      : size === "sm"
+        ? "px-3 py-1.5 text-[12.5px]"
+        : "px-3.5 py-2 text-sm";
+  const trackBg = surface === "surface" ? "bg-[var(--bg-surface)]" : "bg-[var(--bg-elevated)]";
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const itemRefs = useRef<Map<T, HTMLButtonElement | null>>(new Map());
+  const [clip, setClip] = useState<string | null>(null);
+  const [ready, setReady] = useState(false);
+
+  const measureClip = useCallback(() => {
+    const container = containerRef.current;
+    const activeBtn = itemRefs.current.get(value);
+    if (!container || !activeBtn) return;
+
+    const totalW = container.clientWidth;
+    const totalH = container.clientHeight;
+    if (totalW <= 0 || totalH <= 0) return;
+
+    const left = activeBtn.offsetLeft;
+    const top = activeBtn.offsetTop;
+    const right = Math.max(0, totalW - (left + activeBtn.offsetWidth));
+    const bottom = Math.max(0, totalH - (top + activeBtn.offsetHeight));
+
+    setClip(`inset(${top}px ${right}px ${bottom}px ${left}px round 9999px)`);
+  }, [value]);
+
+  const optionValuesKey = options.map((o) => o.value).join("\0");
+
+  useLayoutEffect(() => {
+    measureClip();
+
+    let rafId: number | undefined;
+    if (!ready) {
+      rafId = window.requestAnimationFrame(() => setReady(true));
+    }
+
+    const ro =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => measureClip()) : null;
+    if (ro) {
+      if (containerRef.current) ro.observe(containerRef.current);
+      const activeBtn = itemRefs.current.get(value);
+      if (activeBtn) ro.observe(activeBtn);
+    }
+
+    return () => {
+      if (rafId !== undefined) window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
+  }, [measureClip, optionValuesKey, ready, value]);
+
+  const renderBadge = (badge: ReactNode, activeOverlay: boolean) => {
+    if (badge === undefined || badge === null) return null;
+    if (typeof badge === "string" || typeof badge === "number") {
+      return (
+        <span
+          className={`font-mono text-[11px] tabular-nums ${
+            activeOverlay ? "opacity-75" : "text-[var(--text-muted)]"
+          }`}
+        >
+          {badge}
+        </span>
+      );
+    }
+    return badge;
+  };
+
   return (
     <div
+      ref={containerRef}
       role="tablist"
-      className={`inline-flex items-center gap-1 rounded-full bg-[var(--bg-elevated)] p-1 ${className}`}
+      aria-label={ariaLabel}
+      className={`relative inline-flex ${wrap ? "flex-wrap " : ""}items-center gap-1 rounded-full ${trackBg} p-1 ${className}`.trim()}
     >
       {options.map((opt) => {
         const active = opt.value === value;
         return (
           <button
             key={opt.value}
+            ref={(el) => {
+              itemRefs.current.set(opt.value, el);
+            }}
             type="button"
             role="tab"
             aria-selected={active}
+            disabled={opt.disabled}
+            title={opt.title}
             onClick={() => onChange(opt.value)}
-            className={`inline-flex items-center gap-1.5 ${pad} rounded-full font-medium whitespace-nowrap transition-[background-color,color,transform] duration-150 [transition-timing-function:var(--ease-out)] active:scale-[0.97] ${
-              active
+            className={`tr-seg-btn inline-flex items-center gap-1.5 ${pad} rounded-full font-medium whitespace-nowrap transition-[color,background-color,transform] duration-150 [transition-timing-function:var(--ease-out)] active:scale-[0.97] disabled:opacity-45 ${
+              active && !clip
                 ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                : "text-[var(--text-secondary)]"
             }`}
           >
             {opt.icon}
-            {opt.label}
+            <span>{opt.label}</span>
+            {renderBadge(opt.badge, false)}
           </button>
         );
       })}
+
+      {/* GPU-composited sliding active indicator using clip-path active copy */}
+      {clip && (
+        <div
+          aria-hidden="true"
+          className={`tr-seg-active-layer ${ready ? "tr-seg-ready" : ""} pointer-events-none select-none absolute inset-0 flex ${wrap ? "flex-wrap " : ""}items-center gap-1 rounded-full bg-[var(--text-primary)] p-1 text-[var(--bg-canvas)] shadow-2xs`}
+          style={{ clipPath: clip }}
+        >
+          {options.map((opt) => (
+            <span
+              key={opt.value}
+              className={`inline-flex items-center gap-1.5 ${pad} rounded-full font-medium whitespace-nowrap ${
+                opt.disabled ? "opacity-45" : ""
+              }`}
+            >
+              {opt.icon}
+              <span>{opt.label}</span>
+              {renderBadge(opt.badge, true)}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function SwitchPanel({
+  transitionKey,
+  className = "",
+  children,
+}: {
+  transitionKey: string | number;
+  className?: string;
+  children: ReactNode;
+}) {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const lastKeyRef = useRef<string | number>(transitionKey);
+
+  useLayoutEffect(() => {
+    if (lastKeyRef.current === transitionKey) return;
+    lastKeyRef.current = transitionKey;
+
+    const el = panelRef.current;
+    if (!el || typeof el.animate !== "function") return;
+    const reduced =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+    for (const anim of el.getAnimations()) {
+      anim.cancel();
+    }
+
+    el.animate(
+      reduced
+        ? [{ opacity: 0.01 }, { opacity: 1 }]
+        : [
+            { opacity: 0.01, transform: "translateY(4px) scale(0.994)" },
+            { opacity: 1, transform: "translateY(0) scale(1)" },
+          ],
+      {
+        duration: reduced ? 120 : 180,
+        easing: reduced ? "ease" : "cubic-bezier(0.23, 1, 0.32, 1)",
+        fill: "none",
+      },
+    );
+  }, [transitionKey]);
+
+  return (
+    <div ref={panelRef} className={className}>
+      {children}
     </div>
   );
 }
@@ -235,6 +407,29 @@ export function StatusPill({
   );
 }
 
+export const LiveCountdown = memo(function LiveCountdown({
+  targetMs,
+  fallbackNowMs,
+  fallback = "",
+}: {
+  targetMs: number | null | undefined;
+  fallbackNowMs?: number;
+  fallback?: string;
+}) {
+  const initialNow = fallbackNowMs ?? Date.now();
+  const shouldTick =
+    typeof targetMs === "number" && targetMs > initialNow && targetMs - initialNow < 95_000;
+  const tickNow = useLiveClock(1000, shouldTick);
+  if (typeof targetMs !== "number" || targetMs <= 0) {
+    return <>{fallback}</>;
+  }
+  const effectiveNow = shouldTick ? tickNow : initialNow;
+  if (targetMs <= effectiveNow) {
+    return <>{fallback}</>;
+  }
+  return <>{formatCountdown(targetMs, effectiveNow)}</>;
+});
+
 export function QuotaStatusBadge({
   status,
   cooldownUntil,
@@ -248,7 +443,7 @@ export function QuotaStatusBadge({
   if (cooling) {
     return (
       <StatusPill tone="warning" dot pulse>
-        Cooldown ({formatCountdown(cooldownUntil, nowMs)})
+        Cooldown (<LiveCountdown targetMs={cooldownUntil} fallbackNowMs={nowMs} />)
       </StatusPill>
     );
   }
@@ -291,10 +486,10 @@ export function MeterBar({
       </div>
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
         <div
-          className="h-full rounded-full transition-[width] duration-300"
+          className="h-full w-full origin-left rounded-full transition-transform duration-300 [transition-timing-function:var(--ease-out)]"
           style={{
             backgroundColor: fillVar,
-            width: hasCap ? `${pct}%` : used > 0 ? "18%" : "0%",
+            transform: `scaleX(${hasCap ? pct / 100 : used > 0 ? 0.18 : 0})`,
             opacity: hasCap ? 1 : 0.45,
           }}
         />

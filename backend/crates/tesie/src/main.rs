@@ -571,11 +571,19 @@ async fn main() -> Result<()> {
         }
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,tower_http=info")),
-        )
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,tower_http=info"));
+    let log_file = tesie_core::LogFile::new();
+    let file_writer = tesie_core::LogFileWriter::new(log_file.clone());
+
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(file_writer))
+        .with(tesie_core::SystemLogLayer::new())
         .init();
 
     let data_dir = resolve_data_dir(cli.data_dir);
@@ -587,22 +595,12 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("connect sqlite store: {e}"))?;
 
-    // Configure file logging from settings (hot-reloadable path stored in DB).
+    // Configure file logging from settings without double-initializing tracing_subscriber.
     let settings = store.settings().get_settings().await.unwrap_or_default();
-    if !settings.log_file_path.is_empty() {
-        let log_file = tesie_core::LogFile::new();
-        if let Err(e) = log_file.apply(&settings.log_file_path) {
-            eprintln!("failed to open log file {}: {e}", settings.log_file_path);
-        } else {
-            let writer = tesie_core::LogFileWriter::new(log_file);
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| EnvFilter::new("info,tower_http=info")),
-                )
-                .with_writer(writer)
-                .init();
-        }
+    if !settings.log_file_path.is_empty()
+        && let Err(e) = log_file.apply(&settings.log_file_path)
+    {
+        tracing::warn!(path = %settings.log_file_path, error = %e, "failed to open configured log file");
     }
 
     if let Some(raw_urls) = cli.import_proxies_only {
@@ -708,11 +706,32 @@ async fn main() -> Result<()> {
         tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
         loop {
             if let Ok(settings) = prune_store.settings().get_settings().await {
-                let _ = prune_store
+                let logs_pruned = match prune_store
                     .usage()
                     .prune_logs(settings.log_retention_days, settings.log_max_entries)
-                    .await;
-                let _ = prune_store.response_cache().prune_expired().await;
+                    .await
+                {
+                    Ok(n) => n,
+                    Err(err) => {
+                        tracing::warn!(target: "tesie::maintenance", error = %err, "automatic log pruning failed");
+                        0
+                    }
+                };
+                let cache_pruned = match prune_store.response_cache().prune_expired().await {
+                    Ok(n) => n,
+                    Err(err) => {
+                        tracing::warn!(target: "tesie::maintenance", error = %err, "automatic cache pruning failed");
+                        0
+                    }
+                };
+                if logs_pruned > 0 || cache_pruned > 0 {
+                    info!(
+                        target: "tesie::maintenance",
+                        logs_pruned,
+                        cache_pruned,
+                        "Automatic log and cache retention cleanup completed"
+                    );
+                }
             }
             tokio::time::sleep(tokio::time::Duration::from_secs(1800)).await;
         }

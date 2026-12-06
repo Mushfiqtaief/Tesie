@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+
+static AUTOSTART_CACHE: Mutex<Option<bool>> = Mutex::new(None);
 
 pub fn default_production_home_dir() -> PathBuf {
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
@@ -42,6 +45,20 @@ const RUN_KEY_PATH: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
 const RUN_VALUE_NAME: &str = "Tesie";
 
 pub fn is_autostart_enabled() -> bool {
+    if let Ok(guard) = AUTOSTART_CACHE.lock()
+        && let Some(cached) = *guard
+    {
+        return cached;
+    }
+
+    let enabled = probe_autostart_enabled();
+    if let Ok(mut guard) = AUTOSTART_CACHE.lock() {
+        *guard = Some(enabled);
+    }
+    enabled
+}
+
+fn probe_autostart_enabled() -> bool {
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -121,6 +138,14 @@ fn linux_desktop_autostart_path() -> Option<PathBuf> {
 }
 
 pub fn set_autostart_enabled(enabled: bool, daemon_exe: &Path) -> Result<bool, String> {
+    let result = set_autostart_enabled_inner(enabled, daemon_exe)?;
+    if let Ok(mut guard) = AUTOSTART_CACHE.lock() {
+        *guard = Some(result);
+    }
+    Ok(result)
+}
+
+fn set_autostart_enabled_inner(enabled: bool, daemon_exe: &Path) -> Result<bool, String> {
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

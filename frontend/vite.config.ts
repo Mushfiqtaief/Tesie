@@ -9,9 +9,21 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          "vendor-react": ["react", "react-dom"],
-          "vendor-icons": ["lucide-react"],
+        manualChunks(id) {
+          const norm = id.replace(/\\/g, "/");
+          if (
+            norm.includes("/node_modules/react/") ||
+            norm.includes("/node_modules/react-dom/") ||
+            norm.includes("/node_modules/scheduler/")
+          ) {
+            return "vendor-react";
+          }
+          if (norm.includes("/node_modules/lucide-react/")) {
+            return "vendor-icons";
+          }
+          if (norm.includes("/node_modules/@fluentui/react-icons/")) {
+            return "vendor-fluent";
+          }
         },
       },
     },

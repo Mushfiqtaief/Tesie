@@ -1150,3 +1150,37 @@ export interface UpdateMitmConfigPayload {
   model_aliases?: Record<string, string>;
 }
 
+export interface SystemLogEntry {
+  id: number;
+  timestamp: number;
+  level: "error" | "warn" | "info" | "debug" | string;
+  source: "tesie_core" | "action" | "proxy" | "provider" | "updater" | "gateway" | "system" | string;
+  trigger: "manual" | "auto" | "core" | "system" | string;
+  target: string;
+  message: string;
+  fields?: Record<string, unknown> | null;
+}
+
+export interface SystemLogSummary {
+  total: number;
+  error: number;
+  warn: number;
+  info: number;
+  tesie_core: number;
+  manual: number;
+  auto: number;
+}
+
+export interface SystemLogsResponse {
+  logs: SystemLogEntry[];
+  summary: SystemLogSummary;
+}
+
+export interface SystemLogQueryParams {
+  limit?: number;
+  level?: string;
+  source?: string;
+  trigger?: string;
+  q?: string;
+}
+

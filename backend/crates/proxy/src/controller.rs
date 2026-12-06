@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tesie_core::{Result, TesRouteError};
 use tesie_store::{now_ms, Store};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
+use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 use crate::config_gen::{
@@ -77,11 +79,34 @@ pub struct MihomoController {
     reload_lock: tokio::sync::Mutex<()>,
     test_lock: tokio::sync::Mutex<()>,
     last_auto_test_at: AtomicI64,
+    auto_test_interval_sec: AtomicU64,
+    auto_test_notify: Arc<Notify>,
     stopped: AtomicBool,
     /// Cached `/proxies` state map. With a large pool the TesieCore payload is
     /// megabytes, and the dashboard polls it every few seconds from several
     /// endpoints at once; one shared fetch per TTL replaces all of them.
-    states_cache: tokio::sync::Mutex<Option<(i64, Arc<HashMap<String, MihomoProxyState>>)>>,
+    states_cache: tokio::sync::RwLock<Option<(i64, Arc<HashMap<String, MihomoProxyState>>)>>,
+    states_refresh_lock: tokio::sync::Mutex<()>,
+    health_cache: tokio::sync::RwLock<Option<(i64, MihomoHealth)>>,
+}
+
+fn spawn_core_log_readers(child: &mut Child) {
+    if let Some(stdout) = child.stdout.take() {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tesie_core::record_core_log_line("stdout", &line);
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tesie_core::record_core_log_line("stderr", &line);
+            }
+        });
+    }
 }
 
 /// How long a `/proxies` state snapshot stays reusable. Short enough that
@@ -89,6 +114,7 @@ pub struct MihomoController {
 /// dashboard polls share one fetch. Dashboard routes poll at 5-10s, so a 2s TTL
 /// almost always missed and every poll re-parsed the whole payload.
 const STATES_CACHE_TTL_MS: i64 = 5_000;
+const HEALTH_CACHE_TTL_MS: i64 = 2_500;
 
 impl MihomoController {
     pub fn connect_external(
@@ -123,8 +149,12 @@ impl MihomoController {
             reload_lock: tokio::sync::Mutex::new(()),
             test_lock: tokio::sync::Mutex::new(()),
             last_auto_test_at: AtomicI64::new(0),
+            auto_test_interval_sec: AtomicU64::new(15),
+            auto_test_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
-            states_cache: tokio::sync::Mutex::new(None),
+            states_cache: tokio::sync::RwLock::new(None),
+            states_refresh_lock: tokio::sync::Mutex::new(()),
+            health_cache: tokio::sync::RwLock::new(None),
         })
     }
 
@@ -173,8 +203,8 @@ impl MihomoController {
             .arg("-f")
             .arg(&config_path)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(windows)]
         {
@@ -182,12 +212,13 @@ impl MihomoController {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             TesRouteError::ProxyRelay(format!(
                 "failed to spawn TesieCore at {}: {e}",
                 cfg.bin_path.display()
             ))
         })?;
+        spawn_core_log_readers(&mut child);
 
         let base_url = format!("http://{}", cfg.ctl_addr);
         let controller = Arc::new(Self {
@@ -208,8 +239,12 @@ impl MihomoController {
             reload_lock: tokio::sync::Mutex::new(()),
             test_lock: tokio::sync::Mutex::new(()),
             last_auto_test_at: AtomicI64::new(0),
+            auto_test_interval_sec: AtomicU64::new(15),
+            auto_test_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
-            states_cache: tokio::sync::Mutex::new(None),
+            states_cache: tokio::sync::RwLock::new(None),
+            states_refresh_lock: tokio::sync::Mutex::new(()),
+            health_cache: tokio::sync::RwLock::new(None),
         });
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -256,9 +291,19 @@ impl MihomoController {
 
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        self.auto_test_notify.notify_one();
+        if let Ok(mut guard) = self.health_cache.try_write() {
+            *guard = None;
+        }
         if let Some(mut child) = self.child.lock().unwrap().take() {
             let _ = child.start_kill();
         }
+    }
+
+    pub fn set_auto_test_interval_sec(&self, secs: u64) {
+        let clamped = secs.clamp(5, 3600);
+        self.auto_test_interval_sec.store(clamped, Ordering::Relaxed);
+        self.auto_test_notify.notify_one();
     }
 
     pub fn work_dir(&self) -> &Path {
@@ -318,8 +363,8 @@ impl MihomoController {
                 .arg("-f")
                 .arg(&config_path)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .kill_on_drop(true);
             #[cfg(windows)]
             {
@@ -328,12 +373,14 @@ impl MihomoController {
             }
 
             match cmd.spawn() {
-                Ok(child) => {
+                Ok(mut child) => {
+                    spawn_core_log_readers(&mut child);
                     {
                         let mut guard = self.child.lock().unwrap();
                         *guard = Some(child);
                     }
                     info!("respawned TesieCore process successfully");
+                    *self.health_cache.write().await = None;
                     tokio::time::sleep(Duration::from_millis(600)).await;
                 }
                 Err(err) => {
@@ -363,6 +410,16 @@ impl MihomoController {
     }
 
     pub async fn health(&self) -> Result<MihomoHealth> {
+        let now = now_ms();
+        {
+            let guard = self.health_cache.read().await;
+            if let Some((fetched_at, cached)) = guard.as_ref()
+                && now.saturating_sub(*fetched_at) < HEALTH_CACHE_TTL_MS
+            {
+                return Ok(cached.clone());
+            }
+        }
+
         let mut req = self.http.get(format!("{}/tesie/health", self.base_url));
         if !self.ctl_secret.is_empty() {
             req = req.bearer_auth(&self.ctl_secret);
@@ -378,9 +435,12 @@ impl MihomoController {
                 "TesieCore health status {status}: {text}"
             )));
         }
-        resp.json::<MihomoHealth>()
+        let health = resp
+            .json::<MihomoHealth>()
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("parse health JSON: {e}")))
+            .map_err(|e| TesRouteError::ProxyRelay(format!("parse health JSON: {e}")))?;
+        *self.health_cache.write().await = Some((now_ms(), health.clone()));
+        Ok(health)
     }
 
     /// Reads Mihomo's authoritative live proxy health & delay state via `GET /proxies`,
@@ -388,7 +448,19 @@ impl MihomoController {
     pub async fn fetch_proxy_states(&self) -> Result<Arc<HashMap<String, MihomoProxyState>>> {
         let now = now_ms();
         {
-            let guard = self.states_cache.lock().await;
+            let guard = self.states_cache.read().await;
+            if let Some((fetched_at, states)) = guard.as_ref()
+                && now.saturating_sub(*fetched_at) < STATES_CACHE_TTL_MS
+            {
+                return Ok(Arc::clone(states));
+            }
+        }
+
+        // Singleflight refresh: only one task fetches/parses `/proxies` on TTL expiry.
+        let _refresh_guard = self.states_refresh_lock.lock().await;
+        let now = now_ms();
+        {
+            let guard = self.states_cache.read().await;
             if let Some((fetched_at, states)) = guard.as_ref()
                 && now.saturating_sub(*fetched_at) < STATES_CACHE_TTL_MS
             {
@@ -397,14 +469,14 @@ impl MihomoController {
         }
 
         let states = Arc::new(self.fetch_proxy_states_internal(true).await?);
-        *self.states_cache.lock().await = Some((now, Arc::clone(&states)));
+        *self.states_cache.write().await = Some((now_ms(), Arc::clone(&states)));
         Ok(states)
     }
 
     /// Drops the cached snapshot, so the next read reflects a pool change
     /// immediately instead of waiting out the TTL.
     pub async fn invalidate_proxy_states_cache(&self) {
-        *self.states_cache.lock().await = None;
+        *self.states_cache.write().await = None;
     }
 
     async fn fetch_proxy_states_internal(
@@ -578,7 +650,7 @@ impl MihomoController {
         // back: this is the authoritative liveness sweep, so priming the cache
         // here means the dashboard polls reuse it rather than competing with it.
         let fetched = Arc::new(self.fetch_proxy_states_internal(false).await?);
-        *self.states_cache.lock().await = Some((now_ms(), Arc::clone(&fetched)));
+        *self.states_cache.write().await = Some((now_ms(), Arc::clone(&fetched)));
         let states_map = fetched;
         let tested_at = now_ms();
         self.last_auto_test_at.store(tested_at, Ordering::Relaxed);
@@ -613,6 +685,7 @@ impl MihomoController {
             .await?;
 
         // Resolve real egress IP once for newly added healthy proxies that do not have an IP yet
+        let mut resolved_count = 0usize;
         if !need_egress_resolution.is_empty() {
             let mut egress_stream = stream::iter(need_egress_resolution)
                 .map(|node| async move {
@@ -629,52 +702,70 @@ impl MihomoController {
                     .unwrap_or(probe.delay_ms);
                 resolved.push((node.id.clone(), node.name.clone(), probe.egress_ip, current_delay));
             }
+            resolved_count = resolved.len();
             store
                 .proxies()
                 .apply_probe_results_bulk(&resolved, tested_at)
                 .await?;
         }
 
+        info!(
+            target: "tesie_proxy::sweep",
+            test_url = %url,
+            total = out.len(),
+            healthy = alive_updates.len(),
+            timeout = dead_updates.len(),
+            resolved_ips = resolved_count,
+            "TesieCore proxy delay sweep completed"
+        );
+
         Ok(out)
     }
 
     /// Starts the background automatic Mihomo proxy pool latency tester.
-    /// Reads `proxy_test_interval_sec` (default 15s) dynamically so interval updates take effect live.
+    /// Wakes cleanly on `auto_test_notify` when `proxy_test_interval_sec` changes.
     pub fn start_auto_test_loop(self: &Arc<Self>, store: Store) {
         let ctl = Arc::clone(self);
         tokio::spawn(async move {
+            if let Ok(settings) = store.settings().get_settings().await {
+                ctl.auto_test_interval_sec
+                    .store(settings.proxy_test_interval_sec.clamp(5, 3600), Ordering::Relaxed);
+            }
+
             // Initial test right after startup
             if let Err(err) = ctl.test_all_delays(&store, None).await {
                 warn!(error = %err, "initial mihomo pool delay test failed");
             }
-
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ctl.last_auto_test_at.store(now_ms(), Ordering::Relaxed);
 
             loop {
-                ticker.tick().await;
                 if ctl.stopped.load(Ordering::Relaxed) {
                     break;
                 }
 
-                let interval_sec = store
-                    .settings()
-                    .get_settings()
-                    .await
-                    .map(|s| s.proxy_test_interval_sec)
-                    .unwrap_or(15)
+                let interval_sec = ctl
+                    .auto_test_interval_sec
+                    .load(Ordering::Relaxed)
                     .clamp(5, 3600);
                 let interval_ms = (interval_sec as i64) * 1000;
                 let last_ts = ctl.last_auto_test_at.load(Ordering::Relaxed);
                 let now = now_ms();
+                let elapsed_ms = now.saturating_sub(last_ts);
 
-                if now.saturating_sub(last_ts) >= interval_ms {
+                if elapsed_ms >= interval_ms {
                     debug!(interval_sec, "running scheduled mihomo proxy pool latency test");
                     ctl.last_auto_test_at.store(now, Ordering::Relaxed);
                     if let Err(err) = ctl.test_all_delays(&store, None).await {
                         warn!(error = %err, "scheduled mihomo pool delay test failed");
                         let _ = ctl.ensure_child_running(&store).await;
                     }
+                    continue;
+                }
+
+                let wait_ms = (interval_ms - elapsed_ms).max(100) as u64;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                    _ = ctl.auto_test_notify.notified() => {}
                 }
             }
         });
@@ -728,6 +819,13 @@ impl MihomoController {
                 "mihomo /configs reload returned {status}: {body}"
             )));
         }
+        *self.health_cache.write().await = None;
+        info!(
+            target: "tesie_proxy::reload",
+            proxies = nodes.len(),
+            test_url = %configured_url.as_deref().unwrap_or(DEFAULT_MIHOMO_TEST_URL),
+            "Reloaded TesieCore configuration"
+        );
         Ok(())
     }
 

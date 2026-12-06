@@ -109,22 +109,36 @@ const MultimodalBridgeView = lazy(() =>
 
 type ThemeMode = "light" | "dark";
 
-const JSON_SIG_CACHE = new WeakMap<object, string>();
-function getJsonSig(val: unknown): string {
-  if (val === null || val === undefined || typeof val !== "object") {
-    return String(val);
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
   }
-  let cached = JSON_SIG_CACHE.get(val);
-  if (cached === undefined) {
-    cached = JSON.stringify(val);
-    JSON_SIG_CACHE.set(val, cached);
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
   }
-  return cached;
+  if (Array.isArray(b)) return false;
+
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
+    if (!deepEqual(objA[key], objB[key])) return false;
+  }
+  return true;
 }
 
 function setIfChanged<S, T extends S>(setter: Dispatch<SetStateAction<S>>, next: T) {
-  const nextSig = getJsonSig(next);
-  setter((prev) => (getJsonSig(prev) === nextSig ? prev : next));
+  setter((prev) => (deepEqual(prev, next) ? prev : next));
 }
 
 const THEME_STORAGE_KEY = "tesie_theme";
@@ -182,6 +196,8 @@ export function App() {
   const [route, setRoute] = useState<RoutePath>(() =>
     normalizeRoutePath(window.location.pathname),
   );
+  const routeRef = useRef<RoutePath>(route);
+  routeRef.current = route;
   const [theme, setTheme] = useState<ThemeMode>(() => readInitialTheme());
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     readInitialSidebarCollapsed(),
@@ -203,6 +219,7 @@ export function App() {
   const [logsRefreshSignal, setLogsRefreshSignal] = useState(0);
   const pollInFlightRef = useRef(false);
   const initialBootRef = useRef(false);
+  const briefLoadedRef = useRef(false);
   const lastRoutePollRef = useRef<Record<string, number>>({});
   // Polls run every few seconds; without throttling a persistently failing
   // backend would notify on every tick.
@@ -211,6 +228,8 @@ export function App() {
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [topology, setTopology] = useState<TopologyResponse | null>(null);
   const [providersCatalog, setProvidersCatalog] = useState<ProviderCatalogItem[]>([]);
+  const providersCatalogRef = useRef<ProviderCatalogItem[]>(providersCatalog);
+  providersCatalogRef.current = providersCatalog;
   const [antigravityAccounts, setAntigravityAccounts] = useState<AntigravityAccountView[]>([]);
   const [codexAccounts, setCodexAccounts] = useState<CodexAccountView[]>([]);
   const [combos, setCombos] = useState<ComboRecord[]>([]);
@@ -504,13 +523,14 @@ export function App() {
       pollInFlightRef.current = true;
       lastRoutePollRef.current[targetRoute] = Date.now();
       try {
-        if (targetRoute === "/") {
+          if (targetRoute === "/") {
           const [st, topo, usg, pxMeta] = await Promise.all([
             api.getStatus(),
             api.getTopology(),
             api.getUsage(period, 50),
             api.getProxiesBrief(),
           ]);
+          briefLoadedRef.current = true;
           setIfChanged(setStatus, st);
           setIfChanged(setTopology, topo);
           setIfChanged(setUsage, usg);
@@ -519,11 +539,21 @@ export function App() {
           setLastAutoTestAt(pxMeta.last_auto_test_at);
         } else if (targetRoute === "/proxies") {
           // The pool table paginates and polls itself; loading the pool here
-          // only duplicated a large request on every tick.
-          const st = await api.getStatus();
-          setIfChanged(setStatus, st);
+          // only duplicated a large request on every tick, so fetch brief metadata once on boot.
+          if (!briefLoadedRef.current) {
+            briefLoadedRef.current = true;
+            const [st, pxMeta] = await Promise.all([api.getStatus(), api.getProxiesBrief()]);
+            setIfChanged(setStatus, st);
+            setIfChanged(setProxies, pxMeta.proxies);
+            setProxyTestIntervalSec(pxMeta.test_interval_sec);
+            setLastAutoTestAt(pxMeta.last_auto_test_at);
+          } else {
+            const st = await api.getStatus();
+            setIfChanged(setStatus, st);
+          }
         } else if (targetRoute === "/logs") {
           const [st, pxMeta] = await Promise.all([api.getStatus(), api.getProxiesBrief()]);
+          briefLoadedRef.current = true;
           setIfChanged(setStatus, st);
           setIfChanged(setProxies, pxMeta.proxies);
           setProxyTestIntervalSec(pxMeta.test_interval_sec);
@@ -536,6 +566,7 @@ export function App() {
             api.getProviderQuotasWithAccounts(),
             api.getProviders(),
           ]);
+          briefLoadedRef.current = true;
           setIfChanged(setStatus, st);
           setIfChanged(setProxies, pxMeta.proxies);
           setProxyTestIntervalSec(pxMeta.test_interval_sec);
@@ -543,7 +574,6 @@ export function App() {
           setIfChanged(setIpQuotas, ipRes.ip_quotas);
           setIfChanged(setProviderQuotas, pqRes.providers);
           setIfChanged(setAntigravityAccounts, pqRes.antigravity_accounts);
-          setIfChanged(setCodexAccounts, pqRes.codex_accounts);
           setIfChanged(setCodexAccounts, pqRes.codex_accounts);
           setIfChanged(setProvidersCatalog, provCat);
           if (ipRes.probe_status) {
@@ -561,6 +591,7 @@ export function App() {
             api.getProviderQuotasWithAccounts(),
             api.getModels(),
           ]);
+          briefLoadedRef.current = true;
           setIfChanged(setStatus, st);
           setIfChanged(setProxies, pxMeta.proxies);
           setProxyTestIntervalSec(pxMeta.test_interval_sec);
@@ -619,6 +650,10 @@ export function App() {
           setIfChanged(setStatus, st);
           setIfChanged(setModels, mdls);
           setIfChanged(setKeys, ks);
+        } else if (targetRoute === "/bridge") {
+          const [st, mdls] = await Promise.all([api.getStatus(), api.getModels()]);
+          setIfChanged(setStatus, st);
+          setIfChanged(setModels, mdls);
         } else {
           const st = await api.getStatus();
           setIfChanged(setStatus, st);
@@ -644,12 +679,13 @@ export function App() {
     [authModalOpen, notify, period],
   );
 
-  // Initial full bootstrap load
+  // Initial route-scoped bootstrap load (other routes fetch lazily on visit)
   useEffect(() => {
     if (!initialBootRef.current) {
-      void loadAll({ silent: true });
+      initialBootRef.current = true;
+      void pollForRoute(routeRef.current).finally(() => setLoading(false));
     }
-  }, [loadAll]);
+  }, [pollForRoute]);
 
   // Check once per new tab load for an upstream release, respecting daily dismissal
   useEffect(() => {
@@ -715,10 +751,10 @@ export function App() {
     };
   }, [authModalOpen, pollForRoute, route]);
 
-  // Dedicated 30-second live per-IP quota check loop (only on quota-bearing routes while visible)
+  // Dedicated 30-second live per-IP quota check loop (only on Overview; /providers & /quotas poll every 10s)
   useEffect(() => {
     if (authModalOpen) return;
-    if (route !== "/" && route !== "/providers" && route !== "/quotas") return;
+    if (route !== "/") return;
 
     const quotaId = window.setInterval(() => {
       if (!document.hidden) {
@@ -728,76 +764,98 @@ export function App() {
     return () => window.clearInterval(quotaId);
   }, [authModalOpen, refreshLiveQuotas, route]);
 
-  function handleChangePeriod(next: UsagePeriod) {
-    setPeriod(next);
-    void (async () => {
-      try {
-        const nextUsage = await api.getUsage(next, 50);
-        setUsage(nextUsage);
-      } catch (err) {
-        notify(err instanceof Error ? err.message : "Failed to switch period", true);
-      }
-    })();
-  }
+  const refreshActiveRoute = useCallback(async () => {
+    await pollForRoute(routeRef.current);
+  }, [pollForRoute]);
+
+  const handleChangePeriod = useCallback(
+    (next: UsagePeriod) => {
+      setPeriod(next);
+      void (async () => {
+        try {
+          const nextUsage = await api.getUsage(next, 50);
+          setUsage(nextUsage);
+        } catch (err) {
+          notify(err instanceof Error ? err.message : "Failed to switch period", true);
+        }
+      })();
+    },
+    [notify],
+  );
 
   // Proxy pool actions (TesieCore built-in latency test, edit, batch delete & NODE - N naming)
-  async function handleCreateProxy(payload: CreateProxyPayload) {
-    try {
-      const created = await api.createProxy(payload);
-      notify(`Added "${created.name}" to TesieCore pool`);
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to add proxy", true);
-      throw err;
-    }
-  }
+  const handleCreateProxy = useCallback(
+    async (payload: CreateProxyPayload) => {
+      try {
+        const created = await api.createProxy(payload);
+        notify(`Added "${created.name}" to TesieCore pool`);
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to add proxy", true);
+        throw err;
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleUpdateProxy(id: string, payload: UpdateProxyPayload) {
-    try {
-      const updated = await api.updateProxy(id, payload);
-      notify(`Updated proxy "${updated.name}"`);
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to update proxy", true);
-      throw err;
-    }
-  }
+  const handleUpdateProxy = useCallback(
+    async (id: string, payload: UpdateProxyPayload) => {
+      try {
+        const updated = await api.updateProxy(id, payload);
+        notify(`Updated proxy "${updated.name}"`);
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to update proxy", true);
+        throw err;
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleImportProxies(urlsText: string) {
-    try {
-      const res = await api.importProxies(urlsText);
-      notify(`Imported ${res.imported} proxies with sequential NODE naming`);
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Bulk import failed", true);
-      throw err;
-    }
-  }
+  const handleImportProxies = useCallback(
+    async (urlsText: string) => {
+      try {
+        const res = await api.importProxies(urlsText);
+        notify(`Imported ${res.imported} proxies with sequential NODE naming`);
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Bulk import failed", true);
+        throw err;
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleDeleteProxy(id: string, name: string) {
-    if (!window.confirm(`Remove "${name}" from the global proxy pool?`)) return;
-    try {
-      await api.deleteProxy(id);
-      notify(`Removed "${name}" from pool`);
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to delete proxy", true);
-    }
-  }
+  const handleDeleteProxy = useCallback(
+    async (id: string, name: string) => {
+      if (!window.confirm(`Remove "${name}" from the global proxy pool?`)) return;
+      try {
+        await api.deleteProxy(id);
+        notify(`Removed "${name}" from pool`);
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to delete proxy", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleBatchDeleteProxies(ids: string[]) {
-    if (ids.length === 0) return;
-    try {
-      const res = await api.batchDeleteProxies(ids);
-      notify(`Deleted ${res.deleted} selected ${res.deleted === 1 ? "proxy" : "proxies"}`);
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Batch delete failed", true);
-      throw err;
-    }
-  }
+  const handleBatchDeleteProxies = useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0) return;
+      try {
+        const res = await api.batchDeleteProxies(ids);
+        notify(`Deleted ${res.deleted} selected ${res.deleted === 1 ? "proxy" : "proxies"}`);
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Batch delete failed", true);
+        throw err;
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleNormalizeProxyNames() {
+  const handleNormalizeProxyNames = useCallback(async () => {
     try {
       const res = await api.normalizeProxyNames();
       notify(
@@ -805,83 +863,92 @@ export function App() {
           ? `Standardized ${res.renamed} proxies to NODE - 1..N`
           : "All proxies already follow NODE - 1..N naming",
       );
-      await loadAll({ silent: true });
+      await refreshActiveRoute();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to normalize proxy names", true);
     }
-  }
+  }, [notify, refreshActiveRoute]);
 
-  async function handleTestAllProxies() {
+  const handleTestAllProxies = useCallback(async () => {
     setTestingAllProxies(true);
     try {
       const res = await api.testAllProxies();
       const healthy = res.tested.filter((t) => t.alive).length;
       notify(`TesieCore tested ${res.tested.length} proxies (${healthy} healthy)`);
-      await loadAll({ silent: true });
+      await refreshActiveRoute();
     } catch (err) {
       notify(err instanceof Error ? err.message : "TesieCore delay test failed", true);
     } finally {
       setTestingAllProxies(false);
     }
-  }
+  }, [notify, refreshActiveRoute]);
 
-  async function handleTestSingleProxy(id: string) {
-    try {
-      const res = await api.testSingleProxy(id);
-      if (res.alive && res.latency_ms !== null) {
-        notify(`${res.proxy.name}: ${res.latency_ms}ms (healthy)`);
-      } else {
-        notify(`${res.proxy.name}: timed out in TesieCore`, true);
+  const handleTestSingleProxy = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.testSingleProxy(id);
+        if (res.alive && res.latency_ms !== null) {
+          notify(`${res.proxy.name}: ${res.latency_ms}ms (healthy)`);
+        } else {
+          notify(`${res.proxy.name}: timed out in TesieCore`, true);
+        }
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Proxy test failed", true);
+        throw err;
       }
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Proxy test failed", true);
-      throw err;
-    }
-  }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleUpdateTestInterval(seconds: number) {
-    try {
-      const res = await api.updateProxyTestInterval(seconds);
-      setProxyTestIntervalSec(res.test_interval_sec);
-      notify(`TesieCore auto-test interval set to ${res.test_interval_sec}s`);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to update test interval", true);
-      throw err;
-    }
-  }
+  const handleUpdateTestInterval = useCallback(
+    async (seconds: number) => {
+      try {
+        const res = await api.updateProxyTestInterval(seconds);
+        setProxyTestIntervalSec(res.test_interval_sec);
+        notify(`TesieCore auto-test interval set to ${res.test_interval_sec}s`);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to update test interval", true);
+        throw err;
+      }
+    },
+    [notify],
+  );
 
-  async function handleUpdateTestConfig(payload: {
-    test_interval_sec?: number;
-    test_url?: string;
-  }) {
-    try {
-      const res = await api.updateProxyTestConfig(payload);
-      setProxyTestIntervalSec(res.test_interval_sec);
-      notify(
-        res.test_url
-          ? `Pool test settings updated (${res.test_interval_sec}s)`
-          : `TesieCore auto-test interval set to ${res.test_interval_sec}s`,
-      );
-      return res;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to update pool test settings", true);
-      throw err;
-    }
-  }
+  const handleUpdateTestConfig = useCallback(
+    async (payload: { test_interval_sec?: number; test_url?: string }) => {
+      try {
+        const res = await api.updateProxyTestConfig(payload);
+        setProxyTestIntervalSec(res.test_interval_sec);
+        notify(
+          res.test_url
+            ? `Pool test settings updated (${res.test_interval_sec}s)`
+            : `TesieCore auto-test interval set to ${res.test_interval_sec}s`,
+        );
+        return res;
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to update pool test settings", true);
+        throw err;
+      }
+    },
+    [notify],
+  );
 
   // Quota actions — live-verified upstream availability check before clearing cooldown
-  async function handleResetIpQuota(ipKey: string) {
-    try {
-      const res = await api.resetIpQuota(ipKey);
-      notify(res.message, !res.reset);
-      await refreshLiveQuotas();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to verify & reset IP quota", true);
-    }
-  }
+  const handleResetIpQuota = useCallback(
+    async (ipKey: string) => {
+      try {
+        const res = await api.resetIpQuota(ipKey);
+        notify(res.message, !res.reset);
+        await refreshLiveQuotas();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to verify & reset IP quota", true);
+      }
+    },
+    [notify, refreshLiveQuotas],
+  );
 
-  async function handleResetAllCoolingQuotas() {
+  const handleResetAllCoolingQuotas = useCallback(async () => {
     try {
       const res = await api.resetAllCoolingIpQuotas();
       if (res.reset > 0) {
@@ -896,13 +963,13 @@ export function App() {
           true,
         );
       }
-      await loadAll({ silent: true });
+      await refreshActiveRoute();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to verify cooling IPs", true);
     }
-  }
+  }, [notify, refreshActiveRoute]);
 
-  async function handleProbeQuotasNow() {
+  const handleProbeQuotasNow = useCallback(async () => {
     setProbingQuotas(true);
     try {
       const res = await api.probeIpQuotasNow();
@@ -912,427 +979,494 @@ export function App() {
       notify(
         `Probed ${res.summary.checked} IPs via minimal OpenCode request (${res.summary.ready} ready, ${res.summary.cooling} cooling)`,
       );
-      await loadAll({ silent: true });
+      await refreshActiveRoute();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Live quota probe failed", true);
     } finally {
       setProbingQuotas(false);
     }
-  }
+  }, [notify, refreshActiveRoute]);
 
-  async function handleUpdateIpQuotaLimits(ipKey: string, payload: UpdateIpQuotaLimitsPayload) {
-    try {
-      await api.updateIpQuotaLimits(ipKey, payload);
-      notify(`Saved limits for ${ipKey}`);
-      await refreshLiveQuotas();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to save IP limits", true);
-      throw err;
-    }
-  }
+  const handleUpdateIpQuotaLimits = useCallback(
+    async (ipKey: string, payload: UpdateIpQuotaLimitsPayload) => {
+      try {
+        await api.updateIpQuotaLimits(ipKey, payload);
+        notify(`Saved limits for ${ipKey}`);
+        await refreshLiveQuotas();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to save IP limits", true);
+        throw err;
+      }
+    },
+    [notify, refreshLiveQuotas],
+  );
 
   // Provider config & test actions
-  async function handleUpdateProviderConfig(id: string, payload: UpdateProviderConfigPayload) {
-    const provLabel =
-      providersCatalog.find((p) => p.id === id)?.name ||
-      (id === "antigravity" ? "Antigravity" : id === "opencode" ? "OpenCode" : id);
-    try {
-      await api.updateProviderConfig(id, payload);
-      if (payload.enabled !== undefined) {
-        notify(payload.enabled ? `Enabled ${provLabel}` : `Disabled ${provLabel}`);
-      } else if (payload.thinking_level !== undefined) {
-        notify(`OpenCode thinking level set to ${payload.thinking_level}`);
-      } else if (payload.routing_strategy !== undefined) {
-        notify(`Set ${provLabel} routing strategy to ${payload.routing_strategy}`);
-      } else if (payload.probe_interval_sec !== undefined) {
-        notify(`Auto-saved ${provLabel} probe interval (${payload.probe_interval_sec}s)`);
-      } else if (payload.probe_enabled !== undefined) {
-        notify(
-          payload.probe_enabled
-            ? `Enabled ${provLabel} quota probes`
-            : `Disabled ${provLabel} quota probes`,
-        );
-      } else {
-        notify(`Saved ${provLabel} proxy & routing settings`);
+  const handleUpdateProviderConfig = useCallback(
+    async (id: string, payload: UpdateProviderConfigPayload) => {
+      const provLabel =
+        providersCatalogRef.current.find((p) => p.id === id)?.name ||
+        (id === "antigravity" ? "Antigravity" : id === "opencode" ? "OpenCode" : id);
+      try {
+        await api.updateProviderConfig(id, payload);
+        if (payload.enabled !== undefined) {
+          notify(payload.enabled ? `Enabled ${provLabel}` : `Disabled ${provLabel}`);
+        } else if (payload.thinking_level !== undefined) {
+          notify(`OpenCode thinking level set to ${payload.thinking_level}`);
+        } else if (payload.routing_strategy !== undefined) {
+          notify(`Set ${provLabel} routing strategy to ${payload.routing_strategy}`);
+        } else if (payload.probe_interval_sec !== undefined) {
+          notify(`Auto-saved ${provLabel} probe interval (${payload.probe_interval_sec}s)`);
+        } else if (payload.probe_enabled !== undefined) {
+          notify(
+            payload.probe_enabled
+              ? `Enabled ${provLabel} quota probes`
+              : `Disabled ${provLabel} quota probes`,
+          );
+        } else {
+          notify(`Saved ${provLabel} proxy & routing settings`);
+        }
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to update provider settings", true);
+        throw err;
       }
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to update provider settings", true);
-      throw err;
-    }
-  }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleCreateCustomProvider(
-    payload: CreateCustomProviderPayload,
-  ): Promise<string> {
-    try {
-      const created = await api.createCustomProvider(payload);
-      notify(`Created custom provider "${created.name}" (${created.prefix}/*)`);
-      await loadAll({ silent: true });
-      return created.id;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to create custom provider", true);
-      throw err;
-    }
-  }
-
-  async function handleUpdateCustomProvider(
-    id: string,
-    payload: UpdateCustomProviderPayload,
-  ) {
-    try {
-      const updated = await api.updateCustomProvider(id, payload);
-      notify(`Saved custom provider "${updated.name}"`);
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to update custom provider", true);
-      throw err;
-    }
-  }
-
-  async function handleDeleteCustomProvider(id: string, name: string) {
-    try {
-      await api.deleteCustomProvider(id);
-      notify(`Removed custom provider "${name}"`);
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to delete custom provider", true);
-      throw err;
-    }
-  }
-
-  async function handleRefreshCustomFavicon(id: string) {
-    try {
-      const res = await api.refreshCustomProviderFavicon(id);
-      notify(
-        res.favicon_url
-          ? `Refreshed website icon for ${res.custom_provider.name}`
-          : `No website icon found on ${res.custom_provider.base_url}`,
-        !res.favicon_url,
-      );
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to refresh favicon", true);
-    }
-  }
-
-  async function handleFetchCustomModels(id: string) {
-    try {
-      if (id === "opencode" || id === "ovh") {
-        const res = await api.fetchProviderModels(id);
-        notify(
-          `Synced ${res.count ?? 0} live model(s) from ${res.name || id}`,
-        );
-        await loadAll({ silent: true });
-      } else {
-        const res = await api.fetchCustomProviderModels(id, true);
-        notify(
-          `Synced ${res.models.length} model(s) from ${res.custom_provider.name}`,
-        );
-        await loadAll({ silent: true });
+  const handleCreateCustomProvider = useCallback(
+    async (payload: CreateCustomProviderPayload): Promise<string> => {
+      try {
+        const created = await api.createCustomProvider(payload);
+        notify(`Created custom provider "${created.name}" (${created.prefix}/*)`);
+        await refreshActiveRoute();
+        return created.id;
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to create custom provider", true);
+        throw err;
       }
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to fetch upstream /models", true);
-    }
-  }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleTestProvider(id: string): Promise<ProviderTestResult> {
-    const res = await api.testProvider(id);
-    if (res.ok) {
-      notify(`${id}: ${res.message}`);
-    } else {
-      notify(`${id}: ${res.message}`, true);
-    }
-    return res;
-  }
+  const handleUpdateCustomProvider = useCallback(
+    async (id: string, payload: UpdateCustomProviderPayload) => {
+      try {
+        const updated = await api.updateCustomProvider(id, payload);
+        notify(`Saved custom provider "${updated.name}"`);
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to update custom provider", true);
+        throw err;
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
+
+  const handleDeleteCustomProvider = useCallback(
+    async (id: string, name: string) => {
+      try {
+        await api.deleteCustomProvider(id);
+        notify(`Removed custom provider "${name}"`);
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to delete custom provider", true);
+        throw err;
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
+
+  const handleRefreshCustomFavicon = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.refreshCustomProviderFavicon(id);
+        notify(
+          res.favicon_url
+            ? `Refreshed website icon for ${res.custom_provider.name}`
+            : `No website icon found on ${res.custom_provider.base_url}`,
+          !res.favicon_url,
+        );
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to refresh favicon", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
+
+  const handleFetchCustomModels = useCallback(
+    async (id: string) => {
+      try {
+        if (id === "opencode" || id === "ovh") {
+          const res = await api.fetchProviderModels(id);
+          notify(`Synced ${res.count ?? 0} live model(s) from ${res.name || id}`);
+          await refreshActiveRoute();
+        } else {
+          const res = await api.fetchCustomProviderModels(id, true);
+          notify(
+            `Synced ${res.models.length} model(s) from ${res.custom_provider.name}`,
+          );
+          await refreshActiveRoute();
+        }
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to fetch upstream /models", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
+
+  const handleTestProvider = useCallback(
+    async (id: string): Promise<ProviderTestResult> => {
+      const res = await api.testProvider(id);
+      if (res.ok) {
+        notify(`${id}: ${res.message}`);
+      } else {
+        notify(`${id}: ${res.message}`, true);
+      }
+      return res;
+    },
+    [notify],
+  );
 
   // Antigravity OAuth & Account Management actions
-  async function handleStartAntigravityOAuth(): Promise<StartedOAuthFlow> {
+  const handleStartAntigravityOAuth = useCallback((): Promise<StartedOAuthFlow> => {
     return api.startAntigravityOAuth();
-  }
+  }, []);
 
   const handlePollAntigravityOAuth = useCallback(
     async (state: string): Promise<OAuthSessionPollStatus> => {
       const res = await api.pollAntigravityOAuth(state);
       if (res.status === "completed") {
         notify(`Connected Antigravity Google account ${res.email || ""}`.trim());
-        await loadAll({ silent: true });
+        await refreshActiveRoute();
       }
       return res;
     },
-    [loadAll, notify],
+    [notify, refreshActiveRoute],
   );
 
-  async function handleCompleteAntigravityOAuth(payload: {
-    callback_url: string;
-    redirect_uri?: string;
-  }) {
-    const res = await api.completeAntigravityOAuth(payload);
-    setAntigravityAccounts(res.accounts);
-    notify("Connected Antigravity Google account");
-    await loadAll({ silent: true });
-  }
+  const handleCompleteAntigravityOAuth = useCallback(
+    async (payload: { callback_url: string; redirect_uri?: string }) => {
+      const res = await api.completeAntigravityOAuth(payload);
+      setAntigravityAccounts(res.accounts);
+      notify("Connected Antigravity Google account");
+      await refreshActiveRoute();
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleImportAntigravityAccount(payload: {
-    name?: string;
-    email?: string;
-    refresh_token: string;
-    project_id?: string;
-  }) {
-    const res = await api.importAntigravityAccount(payload);
-    setAntigravityAccounts(res.accounts);
-    notify("Imported Antigravity Google account & synced Cloud Code quotas");
-    await loadAll({ silent: true });
-  }
+  const handleImportAntigravityAccount = useCallback(
+    async (payload: {
+      name?: string;
+      email?: string;
+      refresh_token: string;
+      project_id?: string;
+    }) => {
+      const res = await api.importAntigravityAccount(payload);
+      setAntigravityAccounts(res.accounts);
+      notify("Imported Antigravity Google account & synced Cloud Code quotas");
+      await refreshActiveRoute();
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleRefreshAntigravityQuotas() {
+  const handleRefreshAntigravityQuotas = useCallback(async () => {
     try {
       const res = await api.refreshAntigravityQuotas();
       setAntigravityAccounts(res.accounts);
       notify(`Refreshed Cloud Code quotas for ${res.refreshed} Antigravity account(s)`);
-      await loadAll({ silent: true });
+      await refreshActiveRoute();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to refresh Antigravity quotas", true);
     }
-  }
+  }, [notify, refreshActiveRoute]);
 
-  async function handleRefreshSingleAntigravityQuota(id: string) {
-    try {
-      const res = await api.refreshSingleAntigravityQuota(id);
-      setAntigravityAccounts(res.accounts);
-      notify("Synced Cloud Code model quotas");
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to sync account quota", true);
-    }
-  }
+  const handleRefreshSingleAntigravityQuota = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.refreshSingleAntigravityQuota(id);
+        setAntigravityAccounts(res.accounts);
+        notify("Synced Cloud Code model quotas");
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to sync account quota", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleCompleteCodexOAuth(payload: {
-    callback_url: string;
-    redirect_uri?: string;
-    code_verifier?: string;
-  }) {
-    const res = await api.completeCodexOAuth(payload);
-    setCodexAccounts(res.accounts);
-    notify("Connected OpenAI Codex account & synced rolling quotas");
-    await loadAll({ silent: true });
-  }
+  const handleCompleteCodexOAuth = useCallback(
+    async (payload: {
+      callback_url: string;
+      redirect_uri?: string;
+      code_verifier?: string;
+    }) => {
+      const res = await api.completeCodexOAuth(payload);
+      setCodexAccounts(res.accounts);
+      notify("Connected OpenAI Codex account & synced rolling quotas");
+      await refreshActiveRoute();
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleImportCodexAccount(payload: {
-    label?: string;
-    email_hint?: string;
-    refresh_token: string;
-  }) {
-    const res = await api.importCodexAccount(payload);
-    setCodexAccounts(res.accounts);
-    notify("Imported OpenAI Codex account & synced rolling quotas");
-    await loadAll({ silent: true });
-  }
+  const handleImportCodexAccount = useCallback(
+    async (payload: { label?: string; email_hint?: string; refresh_token: string }) => {
+      const res = await api.importCodexAccount(payload);
+      setCodexAccounts(res.accounts);
+      notify("Imported OpenAI Codex account & synced rolling quotas");
+      await refreshActiveRoute();
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleRefreshCodexQuotas() {
+  const handleRefreshCodexQuotas = useCallback(async () => {
     try {
       const res = await api.refreshCodexQuotas();
       setCodexAccounts(res.accounts);
       notify(`Refreshed rolling quotas for ${res.refreshed} OpenAI Codex account(s)`);
-      await loadAll({ silent: true });
+      await refreshActiveRoute();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to refresh Codex quotas", true);
     }
-  }
+  }, [notify, refreshActiveRoute]);
 
-  async function handleRefreshSingleCodexQuota(id: string) {
-    try {
-      const res = await api.refreshSingleCodexQuota(id);
-      setCodexAccounts(res.accounts);
-      notify("Synced OpenAI Codex rolling limits");
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to sync Codex quota", true);
-    }
-  }
+  const handleRefreshSingleCodexQuota = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.refreshSingleCodexQuota(id);
+        setCodexAccounts(res.accounts);
+        notify("Synced OpenAI Codex rolling limits");
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to sync Codex quota", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleRedeemCodexCredit(id: string) {
-    try {
-      const res = await api.redeemCodexResetCredit(id);
-      setCodexAccounts(res.accounts);
-      notify("Successfully redeemed 1 reset credit! Cooldown cleared.");
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to redeem reset credit", true);
-    }
-  }
+  const handleRedeemCodexCredit = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.redeemCodexResetCredit(id);
+        setCodexAccounts(res.accounts);
+        notify("Successfully redeemed 1 reset credit! Cooldown cleared.");
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to redeem reset credit", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleUpdateAccountConnection(
-    id: string,
-    payload: { name?: string; enabled?: boolean; reset_cooldown?: boolean },
-  ) {
-    try {
-      await api.updateConnection(id, payload);
-      notify("Updated account connection");
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to update account", true);
-    }
-  }
+  const handleUpdateAccountConnection = useCallback(
+    async (id: string, payload: { name?: string; enabled?: boolean; reset_cooldown?: boolean }) => {
+      try {
+        await api.updateConnection(id, payload);
+        notify("Updated account connection");
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to update account", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleDeleteAccountConnection(id: string, label: string) {
-    if (!window.confirm(`Disconnect Antigravity account "${label}"?`)) return;
-    try {
-      await api.deleteConnection(id);
-      notify(`Disconnected "${label}"`);
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to delete account", true);
-    }
-  }
+  const handleDeleteAccountConnection = useCallback(
+    async (id: string, label: string) => {
+      if (!window.confirm(`Disconnect Antigravity account "${label}"?`)) return;
+      try {
+        await api.deleteConnection(id);
+        notify(`Disconnected "${label}"`);
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to delete account", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
   // Combo actions
-  async function handleCreateCombo(payload: CreateComboPayload) {
-    try {
-      const created = await api.createCombo(payload);
-      notify(`Created combo "${created.name}"`);
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to create combo", true);
-      throw err;
-    }
-  }
+  const handleCreateCombo = useCallback(
+    async (payload: CreateComboPayload) => {
+      try {
+        const created = await api.createCombo(payload);
+        notify(`Created combo "${created.name}"`);
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to create combo", true);
+        throw err;
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleUpdateCombo(id: string, payload: UpdateComboPayload) {
-    try {
-      await api.updateCombo(id, payload);
-      notify("Updated combo");
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to update combo", true);
-      throw err;
-    }
-  }
+  const handleUpdateCombo = useCallback(
+    async (id: string, payload: UpdateComboPayload) => {
+      try {
+        await api.updateCombo(id, payload);
+        notify("Updated combo");
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to update combo", true);
+        throw err;
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleDeleteCombo(id: string, name: string) {
-    if (!window.confirm(`Delete combo "${name}"?`)) return;
-    try {
-      await api.deleteCombo(id);
-      notify(`Deleted combo "${name}"`);
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to delete combo", true);
-    }
-  }
+  const handleDeleteCombo = useCallback(
+    async (id: string, name: string) => {
+      if (!window.confirm(`Delete combo "${name}"?`)) return;
+      try {
+        await api.deleteCombo(id);
+        notify(`Deleted combo "${name}"`);
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to delete combo", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
   // CLI Tools actions
-  async function handleApplyOpenCode(payload: ApplyOpenCodeCliPayload) {
-    try {
-      await api.applyOpenCodeCli(payload);
-      notify("Configured OpenCode CLI (~/.config/opencode/opencode.json)");
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to configure OpenCode", true);
-      throw err;
-    }
-  }
+  const handleApplyOpenCode = useCallback(
+    async (payload: ApplyOpenCodeCliPayload) => {
+      try {
+        await api.applyOpenCodeCli(payload);
+        notify("Configured OpenCode CLI (~/.config/opencode/opencode.json)");
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to configure OpenCode", true);
+        throw err;
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleResetOpenCode() {
+  const handleResetOpenCode = useCallback(async () => {
     try {
       await api.resetOpenCodeCli();
       notify("Removed Tesie from OpenCode config");
-      await loadAll({ silent: true });
+      await refreshActiveRoute();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to reset OpenCode", true);
     }
-  }
+  }, [notify, refreshActiveRoute]);
 
-  async function handleApplyClaude(payload: ApplyClaudeCliPayload) {
-    try {
-      await api.applyClaudeCli(payload);
-      notify("Configured Claude Code CLI (~/.claude/settings.json)");
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to configure Claude Code", true);
-      throw err;
-    }
-  }
+  const handleApplyClaude = useCallback(
+    async (payload: ApplyClaudeCliPayload) => {
+      try {
+        await api.applyClaudeCli(payload);
+        notify("Configured Claude Code CLI (~/.claude/settings.json)");
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to configure Claude Code", true);
+        throw err;
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleResetClaude() {
+  const handleResetClaude = useCallback(async () => {
     try {
       await api.resetClaudeCli();
       notify("Reset Claude Code settings");
-      await loadAll({ silent: true });
+      await refreshActiveRoute();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to reset Claude Code", true);
     }
-  }
+  }, [notify, refreshActiveRoute]);
 
-  async function handleApplyCodex(payload: ApplyCodexCliPayload) {
-    try {
-      await api.applyCodexCli(payload);
-      notify("Configured Codex CLI (~/.codex/config.toml)");
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to configure Codex", true);
-      throw err;
-    }
-  }
+  const handleApplyCodex = useCallback(
+    async (payload: ApplyCodexCliPayload) => {
+      try {
+        await api.applyCodexCli(payload);
+        notify("Configured Codex CLI (~/.codex/config.toml)");
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to configure Codex", true);
+        throw err;
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleResetCodex() {
+  const handleResetCodex = useCallback(async () => {
     try {
       await api.resetCodexCli();
       notify("Reset Codex CLI config");
-      await loadAll({ silent: true });
+      await refreshActiveRoute();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to reset Codex", true);
     }
-  }
+  }, [notify, refreshActiveRoute]);
 
   // API key actions
-  async function handleCreateKey(payload: CreateApiKeyPayload): Promise<CreatedApiKeyResponse> {
-    try {
-      const created = await api.createKey(payload);
-      notify(`Created API key "${created.name}"`);
-      await loadAll({ silent: true });
-      return created;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to create API key", true);
-      throw err;
-    }
-  }
+  const handleCreateKey = useCallback(
+    async (payload: CreateApiKeyPayload): Promise<CreatedApiKeyResponse> => {
+      try {
+        const created = await api.createKey(payload);
+        notify(`Created API key "${created.name}"`);
+        await refreshActiveRoute();
+        return created;
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to create API key", true);
+        throw err;
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleUpdateKey(id: string, payload: UpdateApiKeyPayload) {
-    try {
-      await api.updateKey(id, payload);
-      notify("Updated client API key");
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to update API key", true);
-    }
-  }
+  const handleUpdateKey = useCallback(
+    async (id: string, payload: UpdateApiKeyPayload) => {
+      try {
+        await api.updateKey(id, payload);
+        notify("Updated client API key");
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to update API key", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  async function handleDeleteKey(id: string, name: string) {
-    if (!window.confirm(`Delete client API key "${name}"?`)) return;
-    try {
-      await api.deleteKey(id);
-      notify(`Deleted API key "${name}"`);
-      await loadAll({ silent: true });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to delete API key", true);
-    }
-  }
+  const handleDeleteKey = useCallback(
+    async (id: string, name: string) => {
+      if (!window.confirm(`Delete client API key "${name}"?`)) return;
+      try {
+        await api.deleteKey(id);
+        notify(`Deleted API key "${name}"`);
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to delete API key", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
 
-  function handleTestModel(modelId: string) {
-    setPlaygroundModel(modelId);
-    navigate("/playground");
-  }
+  const handleTestModel = useCallback(
+    (modelId: string) => {
+      setPlaygroundModel(modelId);
+      navigate("/playground");
+    },
+    [navigate],
+  );
 
   const handleModelsChanged = useCallback(async () => {
-    await loadAll({ silent: true });
-  }, [loadAll]);
+    await refreshActiveRoute();
+  }, [refreshActiveRoute]);
 
-  function handleSaveAdminToken(e: React.FormEvent) {
-    e.preventDefault();
-    setStoredAdminToken(adminTokenInput);
-    setAuthModalOpen(false);
-    void loadAll();
-  }
+  const handleSaveAdminToken = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      setStoredAdminToken(adminTokenInput);
+      setAuthModalOpen(false);
+      void loadAll();
+    },
+    [adminTokenInput, loadAll],
+  );
 
   const allNavItems = useMemo(() => NAV_GROUPS.flatMap((g) => g.items), []);
   const currentMeta = useMemo(
@@ -1395,8 +1529,8 @@ export function App() {
   );
   const handlePlaygroundCompleted = useCallback(() => {
     setLogsRefreshSignal((n) => n + 1);
-    void loadAll({ silent: true });
-  }, [loadAll]);
+    void refreshActiveRoute();
+  }, [refreshActiveRoute]);
   const handleSettingsReloadAll = useCallback(async () => {
     await loadAll({ silent: true });
   }, [loadAll]);
@@ -1405,6 +1539,9 @@ export function App() {
   }, []);
 
   const handleCloseMobileNav = useCallback(() => setMobileNavOpen(false), []);
+  const handleOpenMobileNav = useCallback(() => setMobileNavOpen(true), []);
+  const handleCloseUpdatePrompt = useCallback(() => setUpdatePromptInfo(null), []);
+  const handleCloseAuthModal = useCallback(() => setAuthModalOpen(false), []);
 
   return (
     <div className="flex min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -1433,7 +1570,7 @@ export function App() {
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
-              onClick={() => setMobileNavOpen(true)}
+              onClick={handleOpenMobileNav}
               className="rounded-lg border border-[var(--border-subtle)] p-2 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] lg:hidden"
               aria-label="Open navigation"
             >
@@ -1666,7 +1803,7 @@ export function App() {
       {/* Daily Update Available Prompt (shown once per local day on new tab open) */}
       <UpdatePromptModal
         info={updatePromptInfo}
-        onClose={() => setUpdatePromptInfo(null)}
+        onClose={handleCloseUpdatePrompt}
         onNotify={notify}
       />
 
@@ -1674,7 +1811,7 @@ export function App() {
       <Modal
         open={authModalOpen}
         title="Unlock Tesie Dashboard"
-        onClose={() => setAuthModalOpen(false)}
+        onClose={handleCloseAuthModal}
       >
         <form onSubmit={handleSaveAdminToken} className="space-y-4">
           <p className="text-xs leading-relaxed text-[var(--text-muted)]">

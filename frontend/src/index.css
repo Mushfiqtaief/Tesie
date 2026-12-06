@@ -2,58 +2,6 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Registered palette colors so non-ViewTransition browsers and cross-tab sync smoothly ease themes */
-@property --bg-canvas {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
-}
-@property --bg-sidebar {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
-}
-@property --bg-surface {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
-}
-@property --bg-elevated {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
-}
-@property --bg-hover {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
-}
-@property --border-subtle {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
-}
-@property --border-strong {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
-}
-@property --text-primary {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
-}
-@property --text-secondary {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
-}
-@property --text-muted {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
-}
-
 @theme {
   --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-display: "Space Grotesk", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
@@ -99,6 +47,7 @@
   --card-shadow: 0 1px 2px rgba(18, 18, 20, 0.05), 0 0 0 1px rgba(18, 18, 20, 0.045);
   --shadow-float: 0 12px 28px -6px rgba(24, 24, 27, 0.10), 0 4px 10px -4px rgba(24, 24, 27, 0.05);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
   color-scheme: light dark;
@@ -157,6 +106,7 @@
 @layer base {
   html {
     font-size: 16.5px;
+    scrollbar-gutter: stable;
   }
 
   @media (min-width: 1024px) {
@@ -279,20 +229,6 @@
   .smooth-scroll {
     scroll-behavior: smooth;
   }
-
-  :root:not(.theme-transitioning) {
-    transition:
-      --bg-canvas 0.45s var(--ease-out),
-      --bg-sidebar 0.45s var(--ease-out),
-      --bg-surface 0.45s var(--ease-out),
-      --bg-elevated 0.45s var(--ease-out),
-      --bg-hover 0.45s var(--ease-out),
-      --border-subtle 0.45s var(--ease-out),
-      --border-strong 0.45s var(--ease-out),
-      --text-primary 0.45s var(--ease-out),
-      --text-secondary 0.45s var(--ease-out),
-      --text-muted 0.45s var(--ease-out);
-  }
 }
 
 /* Whole-UI circular theme View Transition reveal */
@@ -384,11 +320,20 @@
 @keyframes tr-tab-switch {
   from {
     opacity: 0;
-    transform: translateY(3px);
+    transform: translateY(4px) scale(0.994);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes tr-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
   }
 }
 
@@ -416,7 +361,22 @@
 }
 
 .animate-tab-switch {
-  animation: tr-tab-switch 150ms var(--ease-out) both;
+  animation: tr-tab-switch 180ms var(--ease-out) both;
+}
+
+.tr-seg-active-layer {
+  will-change: clip-path;
+}
+
+.tr-seg-active-layer.tr-seg-ready {
+  transition: clip-path 220ms var(--ease-in-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tr-seg-btn:not(:disabled):hover {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .animate-toast-in {
@@ -457,21 +417,32 @@
   animation: tr-dash-flow 0.72s linear infinite;
 }
 
-.topology-node-interactive {
-  transform: translate(-50%, -50%);
+.topology-board-3d {
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+.topology-board-animate {
+  transition: transform 320ms var(--ease-out);
+}
+
+.topology-prism {
+  transform-style: preserve-3d;
+}
+
+.topology-prism-body {
+  transform-style: preserve-3d;
+  transition: transform 240ms var(--ease-out);
+}
+
+.topology-prism-top {
   transition-property: transform, border-color, background-color, opacity;
-  transition-duration: 160ms;
+  transition-duration: 240ms, 160ms, 160ms, 160ms;
   transition-timing-function: var(--ease-out);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .topology-node-interactive:hover {
-    transform: translate(-50%, -50%) scale(1.018);
-  }
-}
-
-.topology-node-interactive:active {
-  transform: translate(-50%, -50%) scale(0.985);
+.topology-prism-slice {
+  transition: transform 280ms var(--ease-out), opacity 200ms ease;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -484,15 +455,26 @@
   .animate-modal-in,
   .animate-drawer-in,
   .animate-view-enter,
-  .animate-tab-switch,
   .animate-toast-in,
   .topology-active-edge {
     animation: none !important;
   }
 
+  .animate-tab-switch {
+    animation: tr-fade-in 120ms ease both !important;
+  }
+
+  .tr-seg-active-layer,
+  .tr-seg-active-layer.tr-seg-ready {
+    transition: none !important;
+  }
+
   .tr-row-interactive,
   .tr-card-interactive,
-  .topology-node-interactive {
+  .topology-board-animate,
+  .topology-prism-body,
+  .topology-prism-top,
+  .topology-prism-slice {
     transition: none !important;
   }
 

@@ -6,8 +6,9 @@ use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -171,6 +172,10 @@ pub fn admin_router(state: AdminState) -> Router {
         .route("/keys/{id}", patch(update_key).delete(delete_key))
         .route("/usage", get(get_usage))
         .route("/logs", get(query_logs).delete(clear_logs))
+        .route(
+            "/system-logs",
+            get(query_system_logs).delete(clear_system_logs),
+        )
         .route("/settings", get(get_settings).put(update_settings))
         .route("/backup/export", get(export_backup))
         .route("/backup/import", post(import_backup))
@@ -209,8 +214,97 @@ pub fn admin_router(state: AdminState) -> Router {
         )
         .route("/update/check", get(check_update))
         .route("/update/apply", post(apply_update))
+        .layer(middleware::from_fn(audit_admin_mutations))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin_auth))
         .with_state(state)
+}
+
+fn classify_admin_mutation(method: &Method, path: &str) -> (&'static str, String) {
+    let clean = path.strip_prefix("/api/admin").unwrap_or(path);
+    let source = if clean.starts_with("/update") {
+        "updater"
+    } else if clean.starts_with("/proxies") {
+        "proxy"
+    } else if clean.starts_with("/providers")
+        || clean.starts_with("/antigravity")
+        || clean.starts_with("/codex")
+        || clean.starts_with("/custom-providers")
+        || clean.starts_with("/quotas")
+    {
+        "provider"
+    } else {
+        "action"
+    };
+
+    let summary = match (method.as_str(), clean) {
+        ("PUT", "/proxies/test-config") => "Updated proxy pool test settings".to_string(),
+        ("POST", "/proxies/test") => "Triggered manual test of all proxies".to_string(),
+        ("POST", "/proxies/probe") => "Triggered manual egress IP probe of all proxies".to_string(),
+        ("POST", "/proxies/import") => "Imported proxy nodes".to_string(),
+        ("POST", "/proxies/batch-delete") => "Deleted selected proxy nodes".to_string(),
+        ("POST", "/proxies/normalize-names") => "Renumbered proxy nodes sequentially".to_string(),
+        ("POST", "/proxies") => "Added new proxy node".to_string(),
+        ("POST", "/update/apply") => "Triggered in-app self-update".to_string(),
+        ("PUT", "/settings") => "Updated gateway settings".to_string(),
+        ("POST", "/maintenance/reset-cooldowns") => "Reset all cooldowns".to_string(),
+        ("POST", "/maintenance/prune-logs") => "Manually pruned request logs".to_string(),
+        ("POST", "/maintenance/factory-reset") => "Executed factory reset".to_string(),
+        ("DELETE", "/logs") => "Cleared AI routing logs".to_string(),
+        _ => format!("{method} {clean}"),
+    };
+
+    (source, summary)
+}
+
+async fn audit_admin_mutations(req: Request<Body>, next: Next) -> Response {
+    let method = req.method().clone();
+    if !matches!(
+        method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        return next.run(req).await;
+    }
+
+    let raw_path = req.uri().path().to_string();
+    let clean_path = raw_path
+        .strip_prefix("/api/admin")
+        .unwrap_or(raw_path.as_str())
+        .to_string();
+
+    if method == Method::DELETE && clean_path == "/system-logs" {
+        return next.run(req).await;
+    }
+
+    let started = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    let (source, label) = classify_admin_mutation(&method, &clean_path);
+    let level = if status >= 500 {
+        "error"
+    } else if status >= 400 {
+        "warn"
+    } else {
+        "info"
+    };
+
+    let mut fields = serde_json::Map::new();
+    fields.insert("method".into(), Value::String(method.to_string()));
+    fields.insert("path".into(), Value::String(clean_path));
+    fields.insert("status".into(), Value::from(status));
+    fields.insert("elapsed_ms".into(), Value::from(elapsed_ms));
+
+    tesie_core::record_system_log(
+        level,
+        source,
+        "manual",
+        "tesie_admin::action",
+        format!("{label} ({status})"),
+        Some(fields),
+    );
+
+    resp
 }
 
 fn extract_provided_token(headers: &HeaderMap) -> Option<&str> {
@@ -489,7 +583,9 @@ async fn get_status(State(state): State<AdminState>) -> std::result::Result<Json
         .unwrap_or_else(|| state.mihomo.work_dir())
         .to_string_lossy()
         .to_string();
-    let auto_start_enabled = system::is_autostart_enabled();
+    let auto_start_enabled = tokio::task::spawn_blocking(system::is_autostart_enabled)
+        .await
+        .unwrap_or(false);
 
     Ok(Json(json!({
         "status": "ok",
@@ -522,8 +618,14 @@ async fn update_system_autostart(
         .parent()
         .unwrap_or_else(|| state.mihomo.work_dir());
     let daemon_exe = system::resolve_daemon_exe_path(data_dir);
-    let enabled = system::set_autostart_enabled(input.enabled, &daemon_exe)
-        .map_err(|msg| err_resp(TesRouteError::Internal(msg)))?;
+    let daemon_exe_for_set = daemon_exe.clone();
+    let enabled_flag = input.enabled;
+    let enabled = tokio::task::spawn_blocking(move || {
+        system::set_autostart_enabled(enabled_flag, &daemon_exe_for_set)
+    })
+    .await
+    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|msg| err_resp(TesRouteError::Internal(msg)))?;
     Ok(Json(json!({
         "auto_start_enabled": enabled,
         "daemon_path": daemon_exe.to_string_lossy(),
@@ -592,21 +694,17 @@ async fn list_proxies(
     State(state): State<AdminState>,
     Query(query): Query<ProxyListQuery>,
 ) -> std::result::Result<Json<Value>, Response> {
-    let settings = state
-        .store
-        .settings()
-        .get_settings()
-        .await
-        .map_err(err_resp)?;
-    let mut proxies = state
-        .store
-        .proxies()
-        .list_proxies_lean()
-        .await
-        .map_err(err_resp)?;
+    let (settings_res, proxies_res, mihomo_states_res, cooling_res) = tokio::join!(
+        async { state.store.settings().get_settings().await },
+        async { state.store.proxies().list_proxies_lean().await },
+        state.mihomo.fetch_proxy_states(),
+        async { state.store.quotas().count_ip_quotas_by_status("cooldown").await },
+    );
+    let settings = settings_res.map_err(err_resp)?;
+    let mut proxies = proxies_res.map_err(err_resp)?;
     // Mihomo state is best-effort enrichment: report the failure instead of silently
     // rendering every proxy as not-alive.
-    let mihomo_states = state.mihomo.fetch_proxy_states().await.ok();
+    let mihomo_states = mihomo_states_res.ok();
     let mihomo_states_error = if mihomo_states.is_none() {
         Some("TesieCore proxy state unavailable; alive flags may be stale")
     } else {
@@ -649,12 +747,7 @@ async fn list_proxies(
             distinct_ips.insert(ip);
         }
     }
-    let cooling_count = state
-        .store
-        .quotas()
-        .count_ip_quotas_by_status("cooldown")
-        .await
-        .unwrap_or(0);
+    let cooling_count = cooling_res.unwrap_or(0);
 
     let q_lower = query
         .q
@@ -900,6 +993,7 @@ async fn update_proxy_test_config(
     State(state): State<AdminState>,
     Json(req): Json<UpdateProxyTestConfigRequest>,
 ) -> std::result::Result<Json<Value>, Response> {
+    let interval_changed = req.test_interval_sec.is_some();
     let url_changed = req.test_url.is_some();
     let settings = state
         .store
@@ -911,9 +1005,28 @@ async fn update_proxy_test_config(
         })
         .await
         .map_err(err_resp)?;
-    if url_changed {
-        let _ = state.mihomo.reload_from_store(&state.store).await;
+    if interval_changed {
+        state
+            .mihomo
+            .set_auto_test_interval_sec(settings.proxy_test_interval_sec);
     }
+    if url_changed {
+        if let Err(err) = state.mihomo.reload_from_store(&state.store).await {
+            tracing::warn!(
+                target: "tesie_proxy::reload",
+                error = %err,
+                "failed to reload TesieCore after updating proxy_test_url"
+            );
+        }
+    }
+    tracing::info!(
+        target: "tesie_admin::proxy",
+        log_source = "proxy",
+        log_trigger = "manual",
+        interval_sec = settings.proxy_test_interval_sec,
+        test_url = %settings.proxy_test_url,
+        "Updated proxy pool test configuration"
+    );
     Ok(Json(json!({
         "test_interval_sec": settings.proxy_test_interval_sec,
         "test_url": settings.proxy_test_url,
@@ -1176,56 +1289,47 @@ async fn list_ip_quotas(
     Query(query): Query<QuotaListQuery>,
 ) -> std::result::Result<Json<Value>, Response> {
     let now = now_ms();
-    let oc_cfg = state
-        .store
-        .provider_configs()
-        .get_or_default("opencode")
-        .await
-        .map_err(err_resp)?;
-    let ovh_cfg = state
-        .store
-        .provider_configs()
-        .get_or_default("ovh")
-        .await
-        .unwrap_or_else(|_| tesie_core::ProviderConfig {
-            provider_id: "ovh".into(),
-            enabled: true,
-            proxy_mode: "all".into(),
-            selected_proxy_ids: Vec::new(),
-            window_duration_ms: 60_000,
-            max_requests_per_window: Some(2),
-            max_tokens_per_window: None,
-            session_ttl_ms: 14_400_000,
-            thinking_level: "auto".into(),
-            max_attempts: Some(5),
-            probe_enabled: false,
-            probe_interval_sec: 60,
-            routing_strategy: "round-robin".into(),
-            updated_at: now,
-        });
+    let default_ovh = || tesie_core::ProviderConfig {
+        provider_id: "ovh".into(),
+        enabled: true,
+        proxy_mode: "all".into(),
+        selected_proxy_ids: Vec::new(),
+        window_duration_ms: 60_000,
+        max_requests_per_window: Some(2),
+        max_tokens_per_window: None,
+        session_ttl_ms: 14_400_000,
+        thinking_level: "auto".into(),
+        max_attempts: Some(5),
+        probe_enabled: false,
+        probe_interval_sec: 60,
+        routing_strategy: "round-robin".into(),
+        updated_at: now,
+    };
 
-    // Load the pool once and derive both provider views from it. Previously this
-    // ran the full quota pipeline twice, each scanning and re-inserting 12k rows.
-    let pool = state
-        .store
-        .proxies()
-        .list_for_provider_config(&oc_cfg)
-        .await
-        .map_err(err_resp)?;
-    let pool_for_ovh = pool.clone();
+    let (oc_cfg_res, ovh_cfg_res, full_pool_res) = tokio::join!(
+        async { state.store.provider_configs().get_or_default("opencode").await },
+        async { state.store.provider_configs().get_or_default("ovh").await },
+        async { state.store.proxies().list_proxies_lean().await },
+    );
+    let oc_cfg = oc_cfg_res.map_err(err_resp)?;
+    let ovh_cfg = ovh_cfg_res.unwrap_or_else(|_| default_ovh());
+    let full_pool = full_pool_res.map_err(err_resp)?;
+
+    let oc_pool = proxies_for_cfg(&full_pool, &oc_cfg);
+    let ovh_pool = proxies_for_cfg(&full_pool, &ovh_cfg);
     let (oc_quotas_res, ovh_quotas_res) = tokio::join!(
         async {
             state
                 .store
                 .quotas()
-                .list_ip_quotas_for_config_with_proxies(&oc_cfg, pool, now)
+                .list_ip_quotas_for_config_with_proxies(&oc_cfg, oc_pool, now)
                 .await
         },
         async {
             state
                 .store
                 .quotas()
-                .list_ip_quotas_for_config_with_proxies(&ovh_cfg, pool_for_ovh, now)
+                .list_ip_quotas_for_config_with_proxies(&ovh_cfg, ovh_pool, now)
                 .await
         },
     );
@@ -1974,8 +2078,9 @@ async fn get_topology(
     let combos = combos_res.unwrap_or_default();
     let custom_providers = custom_providers_res.unwrap_or_default();
 
-    // Reuse the pool already loaded above instead of scanning 12k rows again.
+    // Reuse the pool already loaded above instead of scanning all proxies again.
     let oc_pool = proxies_for_cfg(&proxies, &oc_cfg);
+    let ovh_pool = proxies_for_cfg(&proxies, &ovh_cfg);
     let (quotas_res, ovh_cands_res) = tokio::join!(
         async {
             state
@@ -1988,7 +2093,7 @@ async fn get_topology(
             state
                 .store
                 .quotas()
-                .select_healthy_ovh_candidates(now_ts, &ovh_cfg, |p| {
+                .select_healthy_ovh_candidates_with_proxies(now_ts, &ovh_cfg, ovh_pool, |p| {
                     mihomo_states
                         .as_ref()
                         .and_then(|m| m.get(&p.name))
@@ -2231,30 +2336,76 @@ async fn get_provider_quotas(
     State(state): State<AdminState>,
 ) -> std::result::Result<Json<Value>, Response> {
     let now = now_ms();
-    let oc_cfg = state
-        .store
-        .provider_configs()
-        .get_or_default("opencode")
-        .await
-        .map_err(err_resp)?;
-    let ag_cfg = state
-        .store
-        .provider_configs()
-        .get_or_default("antigravity")
-        .await
-        .map_err(err_resp)?;
-    let quotas = state
-        .store
-        .quotas()
-        .list_ip_quotas_for_config(&oc_cfg)
-        .await
-        .map_err(err_resp)?;
-    let ag_accounts = state
-        .engine
-        .antigravity()
-        .list_accounts_with_partitions()
-        .await
-        .unwrap_or_default();
+    let default_ovh = || tesie_core::ProviderConfig {
+        provider_id: "ovh".into(),
+        enabled: true,
+        proxy_mode: "all".into(),
+        selected_proxy_ids: Vec::new(),
+        window_duration_ms: 60_000,
+        max_requests_per_window: Some(2),
+        max_tokens_per_window: None,
+        session_ttl_ms: 14_400_000,
+        thinking_level: "auto".into(),
+        max_attempts: Some(5),
+        probe_enabled: false,
+        probe_interval_sec: 60,
+        routing_strategy: "round-robin".into(),
+        updated_at: now,
+    };
+
+    let (
+        oc_cfg_res,
+        ag_cfg_res,
+        ovh_cfg_res,
+        codex_cfg_res,
+        full_pool_res,
+        ag_accounts_res,
+        codex_accounts_res,
+        oc_probe,
+        ag_probe,
+        _,
+    ) = tokio::join!(
+        async { state.store.provider_configs().get_or_default("opencode").await },
+        async { state.store.provider_configs().get_or_default("antigravity").await },
+        async { state.store.provider_configs().get_or_default("ovh").await },
+        async { state.store.provider_configs().get_or_default("codex").await },
+        async { state.store.proxies().list_proxies_lean().await },
+        state.engine.antigravity().list_accounts_with_partitions(),
+        state.engine.codex().list_accounts(),
+        state.engine.quota_probe_status(),
+        state.engine.antigravity().probe_status(),
+        async { state.store.quotas().refresh_windows_and_cooldowns(now).await },
+    );
+
+    let oc_cfg = oc_cfg_res.map_err(err_resp)?;
+    let ag_cfg = ag_cfg_res.map_err(err_resp)?;
+    let ovh_cfg = ovh_cfg_res.unwrap_or_else(|_| default_ovh());
+    let full_pool = full_pool_res.map_err(err_resp)?;
+    let ag_accounts = ag_accounts_res.unwrap_or_default();
+    let codex_accounts = codex_accounts_res.unwrap_or_default();
+
+    let oc_proxies = proxies_for_cfg(&full_pool, &oc_cfg);
+    let ovh_proxies = proxies_for_cfg(&full_pool, &ovh_cfg);
+    let ovh_total = ovh_proxies.len();
+
+    let (quotas_res, ovh_cands_res) = tokio::join!(
+        async {
+            state
+                .store
+                .quotas()
+                .list_ip_quotas_for_config_with_proxies(&oc_cfg, oc_proxies, now)
+                .await
+        },
+        async {
+            state
+                .store
+                .quotas()
+                .select_healthy_ovh_candidates_with_proxies(now, &ovh_cfg, ovh_proxies, |_| true)
+                .await
+        },
+    );
+    let quotas = quotas_res.map_err(err_resp)?;
+    let ovh_cands = ovh_cands_res.unwrap_or_default();
 
     let oc_active = quotas
         .iter()
@@ -2277,9 +2428,6 @@ async fn get_provider_quotas(
         .iter()
         .filter(|a| a.enabled && a.status == "cooldown")
         .count();
-
-    let oc_probe = state.engine.quota_probe_status().await;
-    let ag_probe = state.engine.antigravity().probe_status().await;
 
     let oc_strategy = normalize_routing_strategy(
         &oc_cfg.routing_strategy,
@@ -2336,45 +2484,11 @@ async fn get_provider_quotas(
         }));
     }
 
-    let ovh_cfg = state
-        .store
-        .provider_configs()
-        .get_or_default("ovh")
-        .await
-        .unwrap_or_else(|_| tesie_core::ProviderConfig {
-            provider_id: "ovh".into(),
-            enabled: true,
-            proxy_mode: "all".into(),
-            selected_proxy_ids: Vec::new(),
-            window_duration_ms: 60_000,
-            max_requests_per_window: Some(2),
-            max_tokens_per_window: None,
-            session_ttl_ms: 14_400_000,
-            thinking_level: "auto".into(),
-            max_attempts: Some(5),
-            probe_enabled: false,
-            probe_interval_sec: 60,
-            routing_strategy: "round-robin".into(),
-            updated_at: now,
-        });
     let ovh_strategy = normalize_routing_strategy(
         &ovh_cfg.routing_strategy,
         default_routing_strategy_for("ovh"),
     );
-    let ovh_cands = state
-        .store
-        .quotas()
-        .select_healthy_ovh_candidates(now, &ovh_cfg, |_| true)
-        .await
-        .unwrap_or_default();
     let ovh_active = ovh_cands.len();
-    let ovh_proxies = state
-        .store
-        .proxies()
-        .list_for_provider_config(&ovh_cfg)
-        .await
-        .unwrap_or_default();
-    let ovh_total = ovh_proxies.len();
     let ovh_cooling = ovh_total.saturating_sub(ovh_active);
 
     providers.push(json!({
@@ -2400,20 +2514,8 @@ async fn get_provider_quotas(
         "refreshed_at": now
     }));
 
-    let codex_accounts = state
-        .engine
-        .codex()
-        .list_accounts()
-        .await
-        .unwrap_or_default();
-
     if !codex_accounts.is_empty() {
-        let codex_cfg = state
-            .store
-            .provider_configs()
-            .get_or_default("codex")
-            .await
-            .unwrap_or_else(|_| tesie_core::ProviderConfig {
+        let codex_cfg = codex_cfg_res.unwrap_or_else(|_| tesie_core::ProviderConfig {
                 provider_id: "codex".into(),
                 enabled: true,
                 proxy_mode: "all".into(),
@@ -3547,6 +3649,37 @@ async fn clear_logs(State(state): State<AdminState>) -> std::result::Result<Json
     Ok(Json(json!({ "deleted": deleted })))
 }
 
+#[derive(Deserialize, Default)]
+struct SystemLogsQuery {
+    limit: Option<usize>,
+    level: Option<String>,
+    source: Option<String>,
+    trigger: Option<String>,
+    q: Option<String>,
+}
+
+async fn query_system_logs(
+    Query(q): Query<SystemLogsQuery>,
+) -> std::result::Result<Json<Value>, Response> {
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let (logs, summary) = tesie_core::global_system_logs().query(
+        q.level.as_deref(),
+        q.source.as_deref(),
+        q.trigger.as_deref(),
+        q.q.as_deref(),
+        limit,
+    );
+    Ok(Json(json!({
+        "logs": logs,
+        "summary": summary,
+    })))
+}
+
+async fn clear_system_logs() -> std::result::Result<Json<Value>, Response> {
+    let deleted = tesie_core::global_system_logs().clear();
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
 #[derive(Deserialize)]
 struct FaviconQuery {
     base_url: String,
@@ -3858,7 +3991,15 @@ async fn build_settings_payload(state: &AdminState) -> std::result::Result<Value
         .unwrap_or(false);
     let data_dir = data_dir_from_state(state);
     let db_path = data_dir.join("tesie.db");
-    let db_size_bytes = compute_db_size_bytes(&data_dir);
+    let data_dir_fs = data_dir.clone();
+    let (db_size_bytes, auto_start_enabled) = tokio::task::spawn_blocking(move || {
+        (
+            compute_db_size_bytes(&data_dir_fs),
+            system::is_autostart_enabled(),
+        )
+    })
+    .await
+    .unwrap_or((0, false));
     let core_health = state.mihomo.health().await.ok();
     let tray_active = std::env::var("TESIE_TRAY_ACTIVE")
         .ok()
@@ -3873,7 +4014,7 @@ async fn build_settings_payload(state: &AdminState) -> std::result::Result<Value
             "db_path": db_path.to_string_lossy(),
             "db_size_bytes": db_size_bytes,
             "db_log_count": state.store.usage().count_logs().await.unwrap_or(0),
-            "auto_start_enabled": system::is_autostart_enabled(),
+            "auto_start_enabled": auto_start_enabled,
             "daemon_path": system::resolve_daemon_exe_path(&data_dir).to_string_lossy(),
             "tray_active": tray_active,
             "core_healthy": core_health.is_some(),
@@ -3924,6 +4065,7 @@ async fn update_settings(
     Json(body): Json<UpdateSettingsBody>,
 ) -> std::result::Result<Json<Value>, Response> {
     let proxy_url_changed = body.proxy_test_url.is_some();
+    let proxy_interval_changed = body.proxy_test_interval_sec.is_some();
     let input = UpdateSettingsInput {
         strict_proxy_mode: body.strict_proxy_mode,
         default_free_ip_window_ms: body.default_free_ip_window_ms,
@@ -3942,12 +4084,17 @@ async fn update_settings(
         strip_free_suffix: body.strip_free_suffix,
         log_file_path: body.log_file_path,
     };
-    state
+    let updated_settings = state
         .store
         .settings()
         .update_settings(input)
         .await
         .map_err(err_resp)?;
+    if proxy_interval_changed {
+        state
+            .mihomo
+            .set_auto_test_interval_sec(updated_settings.proxy_test_interval_sec);
+    }
 
     if body.clear_admin_password.unwrap_or(false) {
         state
@@ -4583,9 +4730,46 @@ fn extract_release_assets(release_json: &Value) -> (Option<ResolvedReleaseAsset>
     (resolved, checksums_url)
 }
 
+fn updater_user_agent() -> String {
+    format!("Tesie-Gateway/{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn updater_api_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(updater_user_agent())
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("build updater api reqwest client")
+    })
+}
+
+fn updater_no_redirect_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(updater_user_agent())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("build updater no-redirect reqwest client")
+    })
+}
+
+fn updater_download_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(updater_user_agent())
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .expect("build updater download reqwest client")
+    })
+}
+
 async fn fetch_latest_upstream_release(
     client: &reqwest::Client,
-    user_agent: &str,
 ) -> std::result::Result<UpstreamReleaseInfo, String> {
     let api_error = match client.get(GITHUB_API_LATEST_RELEASE_URL).send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
@@ -4634,12 +4818,7 @@ async fn fetch_latest_upstream_release(
     };
 
     // Fallback to the unthrottled github.com /releases/latest 302 redirect + direct asset HEAD check
-    let no_redirect_client = reqwest::Client::builder()
-        .user_agent(user_agent)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("{api_error}; fallback client build failed: {e}"))?;
+    let no_redirect_client = updater_no_redirect_client();
 
     let redirect_resp = no_redirect_client
         .get(GITHUB_WEB_LATEST_RELEASE_URL)
@@ -4710,12 +4889,7 @@ async fn check_update(
     State(_state): State<AdminState>,
 ) -> std::result::Result<Json<Value>, Response> {
     let current_version = env!("CARGO_PKG_VERSION");
-    let user_agent = format!("Tesie-Gateway/{}", current_version);
-    let client = reqwest::Client::builder()
-        .user_agent(&user_agent)
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+    let client = updater_api_client();
 
     let upstream_repo = UPSTREAM_REPO_URL;
     let mut latest_version = current_version.to_string();
@@ -4727,7 +4901,7 @@ async fn check_update(
     let mut resolved_asset: Option<ResolvedReleaseAsset> = None;
 
     // 1. Check latest GitHub release (API primary, web redirect fallback when API is rate-limited)
-    if let Ok(info) = fetch_latest_upstream_release(&client, &user_agent).await
+    if let Ok(info) = fetch_latest_upstream_release(client).await
         && is_newer_version(&info.clean_version, current_version)
     {
         latest_version = info.clean_version;
@@ -4839,20 +5013,15 @@ async fn apply_update(
     };
 
     let current_version = env!("CARGO_PKG_VERSION");
-    let user_agent = format!("Tesie-Gateway/{}", current_version);
     let mut log_output = Vec::new();
 
-    let api_client = reqwest::Client::builder()
-        .user_agent(&user_agent)
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+    let api_client = updater_api_client();
 
     log_output.push(format!(
         "Checking latest GitHub release ({GITHUB_API_LATEST_RELEASE_URL})…"
     ));
 
-    let release_info = match fetch_latest_upstream_release(&api_client, &user_agent).await {
+    let release_info = match fetch_latest_upstream_release(api_client).await {
         Ok(info) => info,
         Err(err_msg) => {
             return Ok(update_error_response(
@@ -4903,11 +5072,7 @@ async fn apply_update(
         resolved.asset_name, target_version
     ));
 
-    let dl_client = reqwest::Client::builder()
-        .user_agent(format!("Tesie-Gateway/{}", current_version))
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+    let dl_client = updater_download_client();
 
     let archive_resp = match dl_client.get(&resolved.asset_download_url).send().await {
         Ok(r) if r.status().is_success() => r,
@@ -5264,6 +5429,15 @@ echo "[$(date -Iseconds)] Update applied cleanly."
         install_dir.display(),
         target_version
     ));
+    tracing::info!(
+        target: "tesie_admin::updater",
+        log_source = "updater",
+        log_trigger = "manual",
+        target_version = %target_version,
+        asset = %resolved.asset_name,
+        install_dir = %install_dir.display(),
+        "Downloaded & verified release; scheduled Tesie restart to apply update"
+    );
 
     Ok(Json(json!({
         "status": "success",

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import type { ComponentType, FocusEvent, MouseEvent } from "react";
 import {
   Briefcase24Filled,
@@ -350,7 +350,7 @@ function SidebarContent({
                     >
                       <span
                         aria-hidden="true"
-                        className={`sidebar-active-pill pointer-events-none absolute left-[3px] top-1/2 h-[20px] w-[3px] -translate-y-1/2 rounded-full bg-[var(--sidebar-indicator)] transition-all duration-150 motion-reduce:transition-none ${
+                        className={`sidebar-active-pill pointer-events-none absolute left-[3px] top-1/2 h-[20px] w-[3px] -translate-y-1/2 rounded-full bg-[var(--sidebar-indicator)] transition-[transform,opacity] duration-150 motion-reduce:transition-none ${
                           active ? "scale-y-100 opacity-100" : "scale-y-0 opacity-0"
                         }`}
                       />
@@ -399,7 +399,7 @@ function SidebarContent({
   );
 }
 
-export function Sidebar(props: SidebarProps) {
+export const Sidebar = memo(function Sidebar(props: SidebarProps) {
   const { collapsed, mobileOpen, onCloseMobile } = props;
 
   return (
@@ -429,4 +429,4 @@ export function Sidebar(props: SidebarProps) {
       )}
     </>
   );
-}
+});

@@ -64,9 +64,11 @@ import {
   Card,
   EmptyState,
   INPUT_CLASS,
+  LiveCountdown,
   Modal,
   SegmentedControl,
   StatusPill,
+  SwitchPanel,
   ToggleSwitch,
 } from "../components/UiPrimitives";
 import type {
@@ -896,26 +898,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
     );
   }, [models, activeProvider]);
 
-  const hasShortCountdown = useMemo(() => {
-    const refNow = Date.now();
-    const withinWindow = (ts?: number | null) =>
-      typeof ts === "number" && ts > refNow && ts - refNow < 90_000;
-    for (const q of ipQuotas) {
-      if (q.status === "cooldown" && withinWindow(q.cooldown_until)) return true;
-    }
-    for (const acct of antigravityAccounts) {
-      if (withinWindow(acct.cooldown_until)) return true;
-      for (const mq of acct.quota?.models ?? []) {
-        if (withinWindow(mq.session_reset_at)) return true;
-      }
-    }
-    return false;
-  }, [ipQuotas, antigravityAccounts]);
-
-  const internalNowMs = useLiveClock(
-    hasShortCountdown ? 1000 : 15_000,
-    nowMsProp === undefined,
-  );
+  const internalNowMs = useLiveClock(15_000, nowMsProp === undefined);
   const nowMs = nowMsProp ?? internalNowMs;
 
   const currentThinkingLevel = (
@@ -2417,7 +2400,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                     ) : cooling ? (
                       <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-amber-400 shadow-sm">
                         <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                        <span>Cooldown ({formatCountdown(acct.cooldown_until, nowMs)})</span>
+                        <span>Cooldown (<LiveCountdown targetMs={acct.cooldown_until} fallbackNowMs={nowMs} />)</span>
                       </div>
                     ) : !acct.enabled ? (
                       acct.last_error && /license|gemini code assist/i.test(acct.last_error) ? (
@@ -2611,7 +2594,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                                 <div className="flex items-center gap-1.5 shrink-0 font-mono text-[11px] tabular-nums">
                                   {modelCooling && (
                                     <span className="text-amber-400">
-                                      ({failCount}f · {formatCountdown(coolUntil, nowMs)})
+                                      ({failCount}f · <LiveCountdown targetMs={coolUntil} fallbackNowMs={nowMs} />)
                                     </span>
                                   )}
                                   {is5hExhausted ? (
@@ -2621,7 +2604,13 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                                     >
                                       <span>0%</span>
                                       <span className="text-[10px] text-amber-400 font-normal">
-                                        ({mq.session_reset_at && mq.session_reset_at > nowMs ? formatCountdown(mq.session_reset_at, nowMs) : "5h limit"})
+                                        (
+                                        <LiveCountdown
+                                          targetMs={mq.session_reset_at}
+                                          fallbackNowMs={nowMs}
+                                          fallback="5h limit"
+                                        />
+                                        )
                                       </span>
                                     </span>
                                   ) : (
@@ -2754,7 +2743,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                     {cooling ? (
                       <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-amber-400 shadow-sm">
                         <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                        <span>Cooldown ({formatCountdown(acct.cooldown_until, nowMs)})</span>
+                        <span>Cooldown (<LiveCountdown targetMs={acct.cooldown_until} fallbackNowMs={nowMs} />)</span>
                       </div>
                     ) : !acct.enabled ? (
                       <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-zinc-500/35 bg-zinc-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-zinc-400 shadow-sm">
@@ -2924,7 +2913,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                     {cooling ? (
                       <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-amber-400 shadow-sm">
                         <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                        <span>Cooldown ({formatCountdown(conn.cooldown_until, nowMs)})</span>
+                        <span>Cooldown (<LiveCountdown targetMs={conn.cooldown_until} fallbackNowMs={nowMs} />)</span>
                       </div>
                     ) : !conn.enabled ? (
                       <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-zinc-500/35 bg-zinc-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-zinc-400 shadow-sm">
@@ -3220,41 +3209,30 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               />
             </div>
 
-            <div
-              className="inline-flex rounded-full bg-[var(--bg-elevated)] p-0.5"
-              role="group"
-              aria-label="Models layout view"
-            >
-              <button
-                type="button"
-                onClick={() => handleChangeModelsView("table")}
-                title="Table view (Compact single-line rows)"
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
-                  modelsViewMode === "table"
-                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <Table className="h-4 w-4" />
-                Table
-              </button>
-              <button
-                type="button"
-                onClick={() => handleChangeModelsView("card")}
-                title="Card view (Grid cards)"
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
-                  modelsViewMode === "card"
-                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <LayoutGrid className="h-4 w-4" />
-                Cards
-              </button>
-            </div>
+            <SegmentedControl<"table" | "card">
+              size="sm"
+              ariaLabel="Models layout view"
+              value={modelsViewMode}
+              onChange={handleChangeModelsView}
+              options={[
+                {
+                  value: "table",
+                  label: "Table",
+                  icon: <Table className="h-4 w-4" />,
+                  title: "Table view (Compact single-line rows)",
+                },
+                {
+                  value: "card",
+                  label: "Cards",
+                  icon: <LayoutGrid className="h-4 w-4" />,
+                  title: "Card view (Grid cards)",
+                },
+              ]}
+            />
           </div>
         }
       >
+        <SwitchPanel transitionKey={modelsViewMode}>
         {filteredModels.length === 0 ? (
           <div className="bg-[var(--bg-elevated)]/25 p-8 text-center text-xs text-[var(--text-muted)] italic">
             No models match &ldquo;{search}&rdquo;
@@ -3495,6 +3473,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
             </div>
           </div>
         )}
+        </SwitchPanel>
       </Card>
 
       {/* Connect Antigravity Google Account Modal */}

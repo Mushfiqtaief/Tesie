@@ -30,7 +30,9 @@ import {
   EmptyState,
   INPUT_CLASS,
   Modal,
+  SegmentedControl,
   StatusPill,
+  SwitchPanel,
 } from "../components/UiPrimitives";
 import type {
   CreateProxyPayload,
@@ -40,6 +42,17 @@ import type {
 } from "../types";
 import { api } from "../api";
 import { formatTimeAgo, maskProxyUrl } from "../utils/format";
+
+function buildProxyPageSignature(res: ProxiesListResponse): string {
+  const s = res.summary;
+  const rowsSig = res.proxies
+    .map(
+      (p) =>
+        `${p.id}:${p.name}:${p.proxy_type}:${p.alive ? 1 : 0}:${p.latency_ms ?? ""}:${p.enabled ? 1 : 0}:${p.ip ?? ""}:${p.egress_ip ?? ""}:${p.quota_status ?? ""}:${p.cooldown_until ?? ""}:${p.requests_in_window}:${p.tokens_in_window}:${p.total_requests}`,
+    )
+    .join("|");
+  return `${res.total}|${res.offset}|${res.test_interval_sec}|${res.test_url ?? ""}|${res.last_auto_test_at ?? ""}|${s.total}:${s.healthy}:${s.timeout}:${s.cooling}:${s.avg_delay_ms ?? ""}|${rowsSig}`;
+}
 
 type ProxyFilter = "all" | "healthy" | "timeout";
 
@@ -213,10 +226,12 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   const [pageError, setPageError] = useState<string | null>(null);
   const [rowsLoading, setRowsLoading] = useState(true);
   const [reloadToken, setReloadToken] = useState(0);
+  const lastPageSigRef = useRef("");
   const reloadRows = useCallback(() => setReloadToken((n) => n + 1), []);
 
   useEffect(() => {
     let cancelled = false;
+    lastPageSigRef.current = "";
     const load = async (silent: boolean) => {
       if (!silent) setRowsLoading(true);
       try {
@@ -227,7 +242,11 @@ export const ProxyPoolView = memo(function ProxyPoolView({
           status: filter,
         });
         if (!cancelled) {
-          setPageData(res);
+          const nextSig = buildProxyPageSignature(res);
+          if (!silent || nextSig !== lastPageSigRef.current) {
+            lastPageSigRef.current = nextSig;
+            setPageData(res);
+          }
           setPageError(null);
         }
       } catch (err) {
@@ -269,12 +288,16 @@ export const ProxyPoolView = memo(function ProxyPoolView({
   const [savingInterval, setSavingInterval] = useState(false);
 
   useEffect(() => {
-    setIntervalInput(String(testIntervalSec || 15));
-  }, [testIntervalSec]);
+    if (!testSettingsOpen) {
+      setIntervalInput(String(testIntervalSec || 15));
+    }
+  }, [testIntervalSec, testSettingsOpen]);
 
   useEffect(() => {
-    setTestUrlInput(serverTestUrl);
-  }, [serverTestUrl]);
+    if (!testSettingsOpen) {
+      setTestUrlInput(serverTestUrl);
+    }
+  }, [serverTestUrl, testSettingsOpen]);
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -507,10 +530,20 @@ export const ProxyPoolView = memo(function ProxyPoolView({
     setSavingInterval(true);
     try {
       if (onUpdateTestConfig) {
-        await onUpdateTestConfig({
+        const updated = await onUpdateTestConfig({
           test_interval_sec: clampedInterval,
           test_url: cleanUrl,
         });
+        setPageData((prev) =>
+          prev
+            ? {
+                ...prev,
+                test_interval_sec: updated.test_interval_sec,
+                test_url: updated.test_url ?? cleanUrl,
+                last_auto_test_at: updated.last_auto_test_at ?? prev.last_auto_test_at,
+              }
+            : prev,
+        );
       } else {
         await onUpdateTestInterval(clampedInterval);
       }
@@ -838,31 +871,21 @@ export const ProxyPoolView = memo(function ProxyPoolView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-full bg-[var(--bg-surface)] p-0.5">
-              {(
-                [
-                  { id: "all", label: `All (${summary?.total ?? 0})` },
-                  { id: "healthy", label: `Healthy (${healthyCount})` },
-                  { id: "timeout", label: `Timeout (${timeoutCount})` },
-                ] as Array<{ id: ProxyFilter; label: string }>
-              ).map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => {
-                    setFilter(f.id);
-                    setPage(0);
-                  }}
-                  className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                    filter === f.id
-                      ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  {f.label}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl<ProxyFilter>
+              surface="surface"
+              size="xs"
+              ariaLabel="Proxy health filter"
+              value={filter}
+              onChange={(next) => {
+                setFilter(next);
+                setPage(0);
+              }}
+              options={[
+                { value: "all", label: `All (${summary?.total ?? 0})` },
+                { value: "healthy", label: `Healthy (${healthyCount})` },
+                { value: "timeout", label: `Timeout (${timeoutCount})` },
+              ]}
+            />
 
             <button
               type="button"
@@ -883,36 +906,27 @@ export const ProxyPoolView = memo(function ProxyPoolView({
               )}
             </button>
 
-            <div className="inline-flex rounded-full bg-[var(--bg-surface)] p-0.5">
-              <button
-                type="button"
-                onClick={() => handleChangeViewMode("list")}
-                aria-pressed={viewMode === "list"}
-                title="List view (Compact table rows)"
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                  viewMode === "list"
-                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <List className="h-3.5 w-3.5" />
-                List
-              </button>
-              <button
-                type="button"
-                onClick={() => handleChangeViewMode("card")}
-                aria-pressed={viewMode === "card"}
-                title="Card view (Compact node cards)"
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                  viewMode === "card"
-                    ? "bg-[var(--text-primary)] text-[var(--bg-canvas)] shadow-2xs"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <LayoutGrid className="h-3.5 w-3.5" />
-                Cards
-              </button>
-            </div>
+            <SegmentedControl<"list" | "card">
+              surface="surface"
+              size="xs"
+              ariaLabel="Proxy pool view layout"
+              value={viewMode}
+              onChange={handleChangeViewMode}
+              options={[
+                {
+                  value: "list",
+                  label: "List",
+                  icon: <List className="h-3.5 w-3.5" />,
+                  title: "List view (Compact table rows)",
+                },
+                {
+                  value: "card",
+                  label: "Cards",
+                  icon: <LayoutGrid className="h-3.5 w-3.5" />,
+                  title: "Card view (Compact node cards)",
+                },
+              ]}
+            />
           </div>
         </div>
 
@@ -955,6 +969,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
           </div>
         )}
 
+        <SwitchPanel transitionKey={`${filter}-${viewMode}`}>
         {visible.length === 0 ? (
           <div className="p-6">
             <EmptyState
@@ -969,10 +984,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
             />
           </div>
         ) : (
-          <div
-            key={`${filter}-${viewMode}`}
-            className="animate-tab-switch px-4 pb-4"
-          >
+          <div className="px-4 pb-4">
             {viewMode === "list" ? (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -1263,6 +1275,7 @@ export const ProxyPoolView = memo(function ProxyPoolView({
             )}
           </div>
         )}
+        </SwitchPanel>
       </Card>
 
       {/* Add Proxy Modal */}
@@ -1683,7 +1696,9 @@ export const ProxyPoolView = memo(function ProxyPoolView({
             </label>
             <input
               id="pool-test-url-input"
-              type="url"
+              type="text"
+              inputMode="url"
+              spellCheck={false}
               placeholder={DEFAULT_PROXY_TEST_URL}
               value={testUrlInput}
               onChange={(e) => setTestUrlInput(e.target.value)}

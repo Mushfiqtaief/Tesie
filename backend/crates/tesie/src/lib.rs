@@ -7,8 +7,8 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::Path as AxumPath;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderValue, Method, Request, StatusCode, Uri};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -20,6 +20,8 @@ use tesie_gateway::{gateway_router, GatewayState};
 use tesie_providers::{ModelCatalogCache, OpenCodeEngine};
 use tesie_proxy::MihomoController;
 use tesie_store::Store;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
@@ -92,12 +94,15 @@ pub fn build_app_router(
         let root = Arc::new(dir);
         router = router.fallback(move |req: Request<Body>| {
             let root = root.clone();
-            async move { serve_spa_asset(&root, req.method(), req.uri()).await }
+            async move { serve_spa_asset(&root, req.method(), req.uri(), req.headers()).await }
         });
     }
 
+    let compression_predicate = DefaultPredicate::new().and(NotForContentType::new("text/event-stream"));
+
     router
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(CompressionLayer::new().compress_when(compression_predicate))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
 }
@@ -106,7 +111,12 @@ pub fn build_app_router(
 /// before the upstream ever saw them.
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
-async fn serve_spa_asset(root: &Path, method: &Method, uri: &Uri) -> Response {
+async fn serve_spa_asset(
+    root: &Path,
+    method: &Method,
+    uri: &Uri,
+    req_headers: &HeaderMap,
+) -> Response {
     // API-shaped paths must never reach the static file server. Check the path before the
     // method so unmatched endpoints answer 404 instead of 405 (a 405 with an empty body is
     // indistinguishable from a broken upstream to clients like Antigravity).
@@ -136,30 +146,56 @@ async fn serve_spa_asset(root: &Path, method: &Method, uri: &Uri) -> Response {
         }
     }
 
-    let candidate = if trimmed.is_empty() {
-        root.join("index.html")
+    let (candidate, mut meta_opt) = if trimmed.is_empty() {
+        (root.join("index.html"), None)
     } else {
         let joined = root.join(rel_path);
-        if joined.is_file() {
-            joined
-        } else if rel_path.extension().is_none() {
-            // Client-side SPA route fallback to index.html
-            root.join("index.html")
-        } else {
-            return StatusCode::NOT_FOUND.into_response();
+        match tokio::fs::metadata(&joined).await {
+            Ok(meta) if meta.is_file() => (joined, Some(meta)),
+            _ if rel_path.extension().is_none() => (root.join("index.html"), None),
+            _ => return StatusCode::NOT_FOUND.into_response(),
         }
     };
+
+    if meta_opt.is_none() {
+        meta_opt = tokio::fs::metadata(&candidate).await.ok();
+    }
+    let etag_val = meta_opt.and_then(|meta| {
+        meta.modified().ok().and_then(|mtime| {
+            mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|dur| format!("W/\"{}-{}\"", meta.len(), dur.as_nanos()))
+        })
+    });
+
+    let cache_ctl = if raw_path.starts_with("/assets/") {
+        "public, max-age=31536000, immutable"
+    } else if raw_path.starts_with("/providers/") || raw_path == "/favicon.svg" {
+        "public, max-age=3600"
+    } else {
+        "no-cache"
+    };
+
+    if let Some(ref etag) = etag_val
+        && let Some(if_none_match) = req_headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+        && if_none_match
+            .split(',')
+            .any(|tag| tag.trim() == etag.as_str() || tag.trim() == "*")
+    {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static(cache_ctl));
+        if let Ok(hv) = HeaderValue::from_str(etag) {
+            resp.headers_mut().insert(ETAG, hv);
+        }
+        return resp;
+    }
 
     match tokio::fs::read(&candidate).await {
         Ok(bytes) => {
             let mime = content_type_for_path(&candidate);
-            let cache_ctl = if raw_path.starts_with("/assets/") {
-                "public, max-age=31536000, immutable"
-            } else if raw_path.starts_with("/providers/") || raw_path == "/favicon.svg" {
-                "public, max-age=3600"
-            } else {
-                "no-cache"
-            };
             let is_head = method == Method::HEAD;
             let body = if is_head {
                 Body::empty()
@@ -172,6 +208,11 @@ async fn serve_spa_asset(root: &Path, method: &Method, uri: &Uri) -> Response {
                 .insert(CONTENT_TYPE, HeaderValue::from_static(mime));
             resp.headers_mut()
                 .insert(CACHE_CONTROL, HeaderValue::from_static(cache_ctl));
+            if let Some(ref etag) = etag_val
+                && let Ok(hv) = HeaderValue::from_str(etag)
+            {
+                resp.headers_mut().insert(ETAG, hv);
+            }
             resp
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),

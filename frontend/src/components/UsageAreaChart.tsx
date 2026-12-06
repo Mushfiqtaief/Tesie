@@ -269,6 +269,7 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
   useEffect(() => {
     const el = svgHostRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
+    let rafId: number | null = null;
     const measure = () => {
       const rect = el.getBoundingClientRect();
       const nextW = Math.round(rect.width);
@@ -280,9 +281,18 @@ export const UsageAreaChart = memo(function UsageAreaChart({ buckets }: { bucket
       }
     };
     measure();
-    const ro = new ResizeObserver(() => measure());
+    const ro = new ResizeObserver(() => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        measure();
+      });
+    });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   }, [anyNonZero, data.length]);
 
   const clipId = `tr-chart-clip-${uid}`;
