@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "tesie"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "tesie-admin"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "axum",
  "bytes",
@@ -2168,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "tesie-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "tesie-gateway"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "axum",
  "bytes",
@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "tesie-providers"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "tesie-proxy"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "tesie-store"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "argon2",
  "base64 0.22.1",
