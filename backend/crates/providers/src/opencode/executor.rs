@@ -216,6 +216,7 @@ pub struct OpenCodeEngine {
     kilocode: Arc<KiloCodeEngine>,
     openai: Arc<OpenAiEngine>,
     codex: Arc<CodexEngine>,
+    freebuff: Arc<crate::freebuff::FreebuffEngine>,
     config: OpenCodeConfig,
     conv_sessions: Mutex<HashMap<String, (String, i64)>>,
     active_requests: Arc<Mutex<HashMap<String, ActiveRequestInfo>>>,
@@ -242,6 +243,7 @@ impl OpenCodeEngine {
         let kilocode = Arc::new(KiloCodeEngine::new(store.clone(), mihomo.clone()));
         let openai = Arc::new(OpenAiEngine::new(store.clone(), mihomo.clone()));
         let codex = Arc::new(CodexEngine::new(store.clone(), mihomo.clone()));
+        let freebuff = Arc::new(crate::freebuff::FreebuffEngine::new(store.clone(), mihomo.clone()));
         Self {
             store,
             mihomo,
@@ -252,6 +254,7 @@ impl OpenCodeEngine {
             kilocode,
             openai,
             codex,
+            freebuff,
             config,
             conv_sessions: Mutex::new(HashMap::new()),
             active_requests: Arc::new(Mutex::new(HashMap::new())),
@@ -319,6 +322,10 @@ impl OpenCodeEngine {
 
     pub fn codex(&self) -> &Arc<CodexEngine> {
         &self.codex
+    }
+
+    pub fn freebuff(&self) -> &Arc<crate::freebuff::FreebuffEngine> {
+        &self.freebuff
     }
 
     pub fn config(&self) -> &OpenCodeConfig {
@@ -1000,6 +1007,7 @@ impl OpenCodeEngine {
         out.extend(self.kilocode.active_requests_snapshot());
         out.extend(self.openai.active_requests_snapshot());
         out.extend(self.codex.active_requests_snapshot());
+        out.extend(self.freebuff.active_requests_snapshot());
         out
     }
 
@@ -1018,6 +1026,7 @@ impl OpenCodeEngine {
         let (kilo_last, kilo_err) = self.kilocode.recent_signals();
         let (oa_last, oa_err) = self.openai.recent_signals();
         let (cx_last, cx_err) = self.codex.recent_signals();
+        let (fb_last, fb_err) = self.freebuff.recent_signals();
 
         let pick_latest = |items: Vec<(String, i64)>| -> Option<String> {
             items.into_iter().max_by_key(|(_, ts)| *ts).map(|(p, _)| p)
@@ -1045,6 +1054,9 @@ impl OpenCodeEngine {
         if let Some(x) = cx_last {
             last_candidates.push(x);
         }
+        if let Some(x) = fb_last {
+            last_candidates.push(x);
+        }
 
         let mut err_candidates = Vec::new();
         if let Some(x) = oc_err {
@@ -1066,6 +1078,9 @@ impl OpenCodeEngine {
             err_candidates.push(x);
         }
         if let Some(x) = cx_err {
+            err_candidates.push(x);
+        }
+        if let Some(x) = fb_err {
             err_candidates.push(x);
         }
 
@@ -1099,6 +1114,9 @@ impl OpenCodeEngine {
         }
         if provider == ProviderKind::Codex {
             return self.codex.execute_chat(req, parsed).await;
+        }
+        if provider == ProviderKind::Freebuff {
+            return self.freebuff.execute_chat(req, parsed).await;
         }
         let provider_cfg = self
             .store

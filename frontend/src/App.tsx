@@ -21,6 +21,7 @@ import type {
   ApplyOpenCodeCliPayload,
   CliToolsStatusMap,
   CodexAccountView,
+  FreebuffAccountView,
   ComboRecord,
   CreateApiKeyPayload,
   CreateComboPayload,
@@ -237,6 +238,7 @@ export function App() {
   providersCatalogRef.current = providersCatalog;
   const [antigravityAccounts, setAntigravityAccounts] = useState<AntigravityAccountView[]>([]);
   const [codexAccounts, setCodexAccounts] = useState<CodexAccountView[]>([]);
+  const [freebuffAccounts, setFreebuffAccounts] = useState<FreebuffAccountView[]>([]);
   const [combos, setCombos] = useState<ComboRecord[]>([]);
   const [cliStatus, setCliStatus] = useState<CliToolsStatusMap | null>(null);
   const [proxies, setProxies] = useState<ProxyBrief[]>([]);
@@ -455,6 +457,7 @@ export function App() {
       setIfChanged(setProviderQuotas, pqRes.providers);
       setIfChanged(setAntigravityAccounts, pqRes.antigravity_accounts);
       setIfChanged(setCodexAccounts, pqRes.codex_accounts);
+      setIfChanged(setFreebuffAccounts, pqRes.freebuff_accounts);
       setIfChanged(setProvidersCatalog, provCat);
       if (ipRes.probe_status) {
         setIfChanged(setQuotaProbeStatus, ipRes.probe_status);
@@ -506,6 +509,7 @@ export function App() {
         setIfChanged(setProviderQuotas, pqWithAccounts.providers);
         setIfChanged(setAntigravityAccounts, pqWithAccounts.antigravity_accounts);
         setIfChanged(setCodexAccounts, pqWithAccounts.codex_accounts);
+        setIfChanged(setFreebuffAccounts, pqWithAccounts.freebuff_accounts);
         setIfChanged(setUsage, usg);
         setIfChanged(setKeys, ks);
         setIfChanged(setModels, mdls);
@@ -583,6 +587,7 @@ export function App() {
           setIfChanged(setProviderQuotas, pqRes.providers);
           setIfChanged(setAntigravityAccounts, pqRes.antigravity_accounts);
           setIfChanged(setCodexAccounts, pqRes.codex_accounts);
+          setIfChanged(setFreebuffAccounts, pqRes.freebuff_accounts);
           setIfChanged(setProvidersCatalog, provCat);
           if (ipRes.probe_status) {
             setIfChanged(setQuotaProbeStatus, ipRes.probe_status);
@@ -1258,6 +1263,41 @@ export function App() {
     [notify, refreshActiveRoute],
   );
 
+  const handleImportFreebuffAccount = useCallback(
+    async (payload: { label?: string; email_hint?: string; auth_token: string }) => {
+      const res = await api.importFreebuffAccount(payload);
+      setFreebuffAccounts(res.accounts);
+      notify("Imported Freebuff account");
+      await refreshActiveRoute();
+    },
+    [notify, refreshActiveRoute],
+  );
+
+  const handleRefreshFreebuffQuotas = useCallback(async () => {
+    try {
+      const res = await api.refreshFreebuffQuotas();
+      setFreebuffAccounts(res.accounts);
+      notify(`Refreshed quota snapshots for ${res.refreshed} Freebuff account(s)`);
+      await refreshActiveRoute();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to refresh Freebuff quotas", true);
+    }
+  }, [notify, refreshActiveRoute]);
+
+  const handleRefreshSingleFreebuffQuota = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.refreshSingleFreebuffQuota(id);
+        setFreebuffAccounts(res.accounts);
+        notify("Refreshed Freebuff account quota");
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to refresh Freebuff quota", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
+
   const handleRedeemCodexCredit = useCallback(
     async (id: string) => {
       try {
@@ -1637,6 +1677,7 @@ export function App() {
                 ipQuotas={ipQuotas}
                 antigravityAccounts={antigravityAccounts}
                 codexAccounts={codexAccounts}
+                freebuffAccounts={freebuffAccounts}
                 initialProviderId={selectedProviderId}
                 onSelectProvider={handleSelectProvider}
                 lastQuotaSyncAt={lastQuotaSyncAt}
@@ -1663,6 +1704,11 @@ export function App() {
                 onRefreshCodexQuotas={handleRefreshCodexQuotas}
                 onRefreshSingleCodexQuota={handleRefreshSingleCodexQuota}
                 onRedeemCodexCredit={handleRedeemCodexCredit}
+                onStartFreebuffOAuth={api.startFreebuffOAuth}
+                onPollFreebuffOAuth={api.pollFreebuffOAuth}
+                onImportFreebuffAccount={handleImportFreebuffAccount}
+                onRefreshFreebuffQuotas={handleRefreshFreebuffQuotas}
+                onRefreshSingleFreebuffQuota={handleRefreshSingleFreebuffQuota}
                 onUpdateAccountConnection={handleUpdateAccountConnection}
                 onDeleteAccountConnection={handleDeleteAccountConnection}
                 onCreateCustomProvider={handleCreateCustomProvider}
@@ -1703,6 +1749,7 @@ export function App() {
                 proxies={proxies}
                 antigravityAccounts={antigravityAccounts}
                 codexAccounts={codexAccounts}
+                freebuffAccounts={freebuffAccounts}
                 initialProviderId={selectedQuotaProviderId}
                 lastQuotaSyncAt={lastQuotaSyncAt}
                 quotaProbeStatus={quotaProbeStatus}
@@ -1721,6 +1768,8 @@ export function App() {
                 onRefreshCodexQuotas={handleRefreshCodexQuotas}
                 onRefreshSingleCodexQuota={handleRefreshSingleCodexQuota}
                 onRedeemCodexCredit={handleRedeemCodexCredit}
+                onRefreshFreebuffQuotas={handleRefreshFreebuffQuotas}
+                onRefreshSingleFreebuffQuota={handleRefreshSingleFreebuffQuota}
                 onUpdateAccountConnection={handleUpdateAccountConnection}
               />
             )}

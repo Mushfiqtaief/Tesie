@@ -269,6 +269,13 @@ impl OpenAiEngine {
                 ("Content-Type".into(), "application/json".into()),
                 ("Accept".into(), "text/event-stream".into()),
             ];
+            if base_url != DEFAULT_OPENAI_BASE_URL {
+                headers.extend(crate::custom::resolve_coding_client_headers(
+                    &std::collections::BTreeMap::new(),
+                    &req.headers,
+                    target_format,
+                ));
+            }
             if let Some(ref org) = auth_data.organization {
                 if !org.trim().is_empty() {
                     headers.push(("OpenAI-Organization".into(), org.trim().to_string()));
@@ -287,7 +294,7 @@ impl OpenAiEngine {
                     proxy_name: proxy_node.name.clone(),
                     method: "POST".to_string(),
                     fingerprint: "standard".to_string(),
-                    timeout_ms: 30_000,
+                    timeout_ms: 300_000,
                     upstream_authorization: Some(format!("Bearer {api_key}")),
                     headers,
                     body: body_bytes.clone(),

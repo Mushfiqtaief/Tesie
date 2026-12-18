@@ -36,6 +36,8 @@ pub enum ProviderKind {
     OpenAi,
     #[serde(rename = "codex")]
     Codex,
+    #[serde(rename = "freebuff")]
+    Freebuff,
 }
 
 impl ProviderKind {
@@ -47,6 +49,7 @@ impl ProviderKind {
             ProviderKind::KiloCode => "kilocode",
             ProviderKind::OpenAi => "openai",
             ProviderKind::Codex => "codex",
+            ProviderKind::Freebuff => "freebuff",
         }
     }
 
@@ -58,6 +61,7 @@ impl ProviderKind {
             "kilocode" | "kilo" | "kc" => Some(ProviderKind::KiloCode),
             "openai" | "oa" => Some(ProviderKind::OpenAi),
             "codex" | "cx" | "chatgpt" => Some(ProviderKind::Codex),
+            "freebuff" | "fb" => Some(ProviderKind::Freebuff),
             _ => None,
         }
     }
@@ -322,6 +326,34 @@ pub struct CodexQuotaSnapshot {
     pub fetched_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FreebuffQuotaSnapshot {
+    #[serde(default)]
+    pub access_tier: Option<String>,
+    #[serde(default)]
+    pub limited_sessions_used_today: u32,
+    #[serde(default = "default_freebuff_session_limit")]
+    pub limited_sessions_total: u32,
+    #[serde(default)]
+    pub active_session: Option<FreebuffActiveSession>,
+    #[serde(default)]
+    pub limit_reached: bool,
+    pub fetched_at: i64,
+}
+
+fn default_freebuff_session_limit() -> u32 {
+    5
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FreebuffActiveSession {
+    pub instance_id: String,
+    pub model: String,
+    pub expires_at: Option<i64>,
+    pub remaining_seconds: Option<i64>,
+    pub access_tier: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeyRecord {
     pub id: String,
@@ -525,6 +557,7 @@ pub fn default_routing_strategy_for(provider_id: &str) -> &'static str {
         || provider_id.eq_ignore_ascii_case("kilocode")
         || provider_id.eq_ignore_ascii_case("openai")
         || provider_id.eq_ignore_ascii_case("codex")
+        || provider_id.eq_ignore_ascii_case("freebuff")
     {
         "round-robin"
     } else {

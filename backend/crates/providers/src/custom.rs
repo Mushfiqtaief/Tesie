@@ -18,13 +18,14 @@ use tesie_core::{
 };
 use tesie_proxy::{MihomoController, RelayRequest};
 use tesie_store::{now_ms, Store};
-use tracing::debug;
+use tracing::{debug, warn};
 use url::Url;
 
 use crate::opencode::executor::{ActiveRequestInfo, ProviderRequest, ProviderStreamResponse};
 use crate::opencode::fingerprint::{
     apply_forced_thinking_level, apply_thinking_level, encode_opencode_body, ToolRenameMap,
 };
+use crate::opencode::session::{header_ci, OPENCODE_V2_UA};
 use crate::translator::sse::{pre_commit_sse_response, SsePreCommit};
 use crate::translator::{translate_request, StreamTranslator};
 
@@ -63,6 +64,145 @@ impl Drop for CustomStreamGuard {
             g.remove(&self.key);
         }
     }
+}
+
+fn has_header_ci(map: &std::collections::BTreeMap<String, String>, name: &str) -> bool {
+    map.keys().any(|k| k.eq_ignore_ascii_case(name))
+}
+
+fn has_pair_ci(pairs: &[(String, String)], name: &str) -> bool {
+    pairs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+}
+
+/// Returns `true` when a downstream `User-Agent` identifies a supported coding agent/IDE
+/// rather than a generic HTTP library, SDK, or web browser.
+pub(crate) fn is_allowed_coding_client_ua(ua: &str) -> bool {
+    let lower = ua.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const PREFIX_OR_SPACED: &[&str] = &[
+        "claude-cli",
+        "claude-code",
+        "opencode/",
+        "codex_cli",
+        "codex/",
+        "cursor",
+        "cline",
+        "roo-code",
+        "roo/",
+        "kilo-code",
+        "kilo/",
+        "trae",
+        "copilot",
+        "qoder",
+        "grok",
+        "hermes",
+        "zcode",
+        "minis",
+        "workbuddy",
+        "omp/",
+        "pi/",
+        "deepseek-harness",
+    ];
+    PREFIX_OR_SPACED.iter().any(|pat| {
+        if pat.ends_with('/') && pat.len() <= 5 {
+            lower.starts_with(pat) || lower.contains(&format!(" {pat}"))
+        } else {
+            lower.contains(pat)
+        }
+    })
+}
+
+pub(crate) fn resolve_coding_client_headers(
+    custom_headers: &std::collections::BTreeMap<String, String>,
+    downstream_headers: &[(String, String)],
+    target_format: WireFormat,
+) -> Vec<(String, String)> {
+    if has_header_ci(custom_headers, "user-agent") {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    if let Some(ua) = header_ci(downstream_headers, "user-agent")
+        .map(str::trim)
+        .filter(|ua| is_allowed_coding_client_ua(ua))
+    {
+        out.push(("User-Agent".into(), ua.to_string()));
+        for companion in ["x-app", "originator", "x-opencode-client"] {
+            if !has_header_ci(custom_headers, companion)
+                && let Some(val) = header_ci(downstream_headers, companion)
+            {
+                out.push((companion.into(), val.to_string()));
+            }
+        }
+        return out;
+    }
+
+    if target_format == WireFormat::OpenAiResponses {
+        out.push((
+            "User-Agent".into(),
+            format!("codex_cli_rs/{}", crate::codex::oauth::CODEX_CLI_VERSION),
+        ));
+        if !has_header_ci(custom_headers, "originator") {
+            out.push(("originator".into(), "codex_cli_rs".into()));
+        }
+    } else {
+        out.push(("User-Agent".into(), OPENCODE_V2_UA.to_string()));
+        if !has_header_ci(custom_headers, "x-opencode-client") {
+            out.push(("x-opencode-client".into(), "cli".into()));
+        }
+    }
+    out
+}
+
+fn build_custom_upstream_headers(
+    cp: &CustomProvider,
+    target_format: WireFormat,
+    api_key: Option<&str>,
+    downstream_headers: &[(String, String)],
+    is_chat: bool,
+) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if is_chat {
+        headers.push(("Content-Type".into(), "application/json".into()));
+        if !has_header_ci(&cp.custom_headers, "accept") {
+            headers.push(("Accept".into(), "text/event-stream".into()));
+        }
+    } else if !has_header_ci(&cp.custom_headers, "accept") {
+        headers.push(("Accept".into(), "application/json".into()));
+    }
+
+    if target_format == WireFormat::AnthropicMessages {
+        if !has_header_ci(&cp.custom_headers, "anthropic-version") {
+            headers.push(("anthropic-version".into(), "2023-06-01".into()));
+        }
+        if !has_header_ci(&cp.custom_headers, "anthropic-beta")
+            && let Some(beta) = header_ci(downstream_headers, "anthropic-beta")
+        {
+            headers.push(("anthropic-beta".into(), beta.to_string()));
+        }
+        if let Some(k) = api_key {
+            headers.push(("x-api-key".into(), k.to_string()));
+        }
+    }
+
+    for (hk, hv) in resolve_coding_client_headers(&cp.custom_headers, downstream_headers, target_format) {
+        if !has_pair_ci(&headers, &hk) {
+            headers.push((hk, hv));
+        }
+    }
+
+    for (hk, hv) in &cp.custom_headers {
+        if hk.eq_ignore_ascii_case("authorization")
+            || (is_chat && hk.eq_ignore_ascii_case("content-type"))
+            || hk.eq_ignore_ascii_case("x-api-key")
+        {
+            continue;
+        }
+        headers.push((hk.clone(), hv.clone()));
+    }
+    headers
 }
 
 pub struct CustomProviderEngine {
@@ -185,6 +325,26 @@ impl CustomProviderEngine {
 
         let target_url = build_custom_endpoint_url(&cp.base_url, target_format)?;
         let body_bytes = encode_opencode_body(&upstream_body, target_format)?;
+        let req_shape = format!(
+            "instr_bytes={}, tools={}, input_items={}, body_bytes={}, max_out={}",
+            upstream_body
+                .get("instructions")
+                .and_then(Value::as_str)
+                .map_or(0, str::len),
+            upstream_body
+                .get("tools")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            upstream_body
+                .get("input")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            body_bytes.len(),
+            upstream_body
+                .get("max_output_tokens")
+                .and_then(Value::as_i64)
+                .map_or_else(|| "none".to_string(), |v| v.to_string()),
+        );
 
         let proxies = self
             .store
@@ -250,23 +410,13 @@ impl CustomProviderEngine {
                 format!("{prefix}***")
             });
 
-            let mut headers = Vec::new();
-            headers.push(("Content-Type".into(), "application/json".into()));
-            if target_format == WireFormat::AnthropicMessages {
-                headers.push(("anthropic-version".into(), "2023-06-01".into()));
-                if let Some(k) = key_opt.as_deref() {
-                    headers.push(("x-api-key".into(), k.to_string()));
-                }
-            }
-            for (hk, hv) in &cp.custom_headers {
-                if hk.eq_ignore_ascii_case("authorization")
-                    || hk.eq_ignore_ascii_case("content-type")
-                    || hk.eq_ignore_ascii_case("x-api-key")
-                {
-                    continue;
-                }
-                headers.push((hk.clone(), hv.clone()));
-            }
+            let headers = build_custom_upstream_headers(
+                &cp,
+                target_format,
+                key_opt.as_deref(),
+                &req.headers,
+                true,
+            );
             let upstream_auth = if let Some(k) = key_opt.as_deref()
                 && target_format != WireFormat::AnthropicMessages
             {
@@ -278,6 +428,14 @@ impl CustomProviderEngine {
                     .map(|(_, hv)| hv.clone())
             };
 
+            let effective_timeout_ms = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-tesie-timeout-ms"))
+                .and_then(|(_, v)| v.parse::<u64>().ok())
+                .unwrap_or(300_000)
+                .clamp(5_000, 600_000);
+
             let relay_resp = self
                 .mihomo
                 .relay(RelayRequest {
@@ -285,8 +443,8 @@ impl CustomProviderEngine {
                     proxy_name: proxy.name.clone(),
                     method: "POST".to_string(),
                     fingerprint: "standard".to_string(),
-                    // Fast failover timeout: 15s instead of 120s so dead/stalled proxy nodes fail over quickly
-                    timeout_ms: 15_000,
+                    // Total request + SSE stream budget (dialProxyRawConn already aborts dead proxies in 14s).
+                    timeout_ms: effective_timeout_ms,
                     upstream_authorization: upstream_auth,
                     headers,
                     body: body_bytes.clone(),
@@ -348,6 +506,7 @@ impl CustomProviderEngine {
                             key_hint,
                             attempt_legs,
                             attempt_start,
+                            req_shape.clone(),
                         ));
                     }
                     SsePreCommit::UpstreamError { raw_detail, .. } => {
@@ -456,6 +615,7 @@ impl CustomProviderEngine {
         key_hint: Option<String>,
         prior_legs: Vec<CustomAttemptLeg>,
         attempt_start: i64,
+        req_shape: String,
     ) -> ProviderStreamResponse
     where
         S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send + Unpin + 'static,
@@ -510,7 +670,10 @@ impl CustomProviderEngine {
             key_hint: Option<String>,
             prior_legs: Vec<CustomAttemptLeg>,
             attempt_start: i64,
+            req_shape: String,
             first_token_at: Option<i64>,
+            raw_bytes_seen: usize,
+            abort_error: Option<String>,
             _guard: CustomStreamGuard,
             last_signal: Arc<Mutex<Option<(String, i64)>>>,
         }
@@ -533,7 +696,10 @@ impl CustomProviderEngine {
             key_hint,
             prior_legs,
             attempt_start,
+            req_shape,
             first_token_at: None,
+            raw_bytes_seen: 0,
+            abort_error: None,
             _guard: guard,
             last_signal,
         };
@@ -549,13 +715,77 @@ impl CustomProviderEngine {
                         st.translator.usage.finalize_fallback();
                         let usage = st.translator.usage;
                         let now = now_ms();
-                        {
-                            if let Ok(mut g) = st.last_signal.lock() {
-                                *g = Some((st.provider_id.clone(), now));
-                            }
-                        }
                         let latency_ms = (now - st.attempt_start).max(1);
                         let ttft_ms = st.first_token_at.map(|t| (t - st.attempt_start).max(1));
+                        let stream_err = st.translator.stream_error.clone();
+                        let saw_incomplete = st
+                            .translator
+                            .seen_events
+                            .iter()
+                            .any(|e| e == "response.incomplete");
+                        let is_empty_stream = stream_err.is_none()
+                            && usage.total_tokens == 0
+                            && st.first_token_at.is_none();
+
+                        let (log_status, leg_phase, err_kind, err_detail) =
+                            if let Some(ref emsg) = stream_err {
+                                let diag = format!(
+                                    "{emsg} [req=({}), raw_bytes={}, events={}, last_event={}]",
+                                    st.req_shape,
+                                    st.raw_bytes_seen,
+                                    st.translator.seen_events.join(","),
+                                    st.translator.last_event_snippet.as_deref().unwrap_or("none")
+                                );
+                                warn!(
+                                    provider = %st.provider_id,
+                                    model = %st.model_id,
+                                    latency_ms,
+                                    raw_bytes = st.raw_bytes_seen,
+                                    events = ?st.translator.seen_events,
+                                    error = %diag,
+                                    "custom provider upstream stream failed"
+                                );
+                                (
+                                    502i64,
+                                    "upstream_stream_error".to_string(),
+                                    Some("upstream_stream_error".to_string()),
+                                    Some(diag.chars().take(1500).collect::<String>()),
+                                )
+                            } else if is_empty_stream || (saw_incomplete && usage.total_tokens == 0) {
+                                let kind = if saw_incomplete {
+                                    "incomplete_stream"
+                                } else {
+                                    "empty_stream"
+                                };
+                                let diag = format!(
+                                    "{kind} with 0 tokens (req=[{}], raw_bytes={}, events=[{}], last_event={})",
+                                    st.req_shape,
+                                    st.raw_bytes_seen,
+                                    st.translator.seen_events.join(","),
+                                    st.translator.last_event_snippet.as_deref().unwrap_or("none")
+                                );
+                                warn!(
+                                    provider = %st.provider_id,
+                                    model = %st.model_id,
+                                    latency_ms,
+                                    raw_bytes = st.raw_bytes_seen,
+                                    events = ?st.translator.seen_events,
+                                    detail = %diag,
+                                    "custom provider stream ended with 0 tokens"
+                                );
+                                (
+                                    200i64,
+                                    kind.to_string(),
+                                    Some(kind.to_string()),
+                                    Some(diag.chars().take(1500).collect::<String>()),
+                                )
+                            } else {
+                                if let Ok(mut g) = st.last_signal.lock() {
+                                    *g = Some((st.provider_id.clone(), now));
+                                }
+                                (200i64, "ok".to_string(), None, None)
+                            };
+
                         let tps = if usage.completion_tokens > 0 {
                             let win = match st.first_token_at {
                                 Some(t) if now - t >= 200 => now - t,
@@ -573,10 +803,10 @@ impl CustomProviderEngine {
                             proxy: st.proxy_name.clone(),
                             egress_ip: st.egress_ip.clone(),
                             key_hint: st.key_hint.clone(),
-                            status: 200,
+                            status: log_status as u16,
                             latency_ms,
-                            phase: "ok".into(),
-                            detail: None,
+                            phase: leg_phase,
+                            detail: err_detail.as_ref().map(|d| d.chars().take(220).collect()),
                         });
                         if let Some(kid) = &st.api_key_id
                             && usage.total_tokens > 0
@@ -593,7 +823,7 @@ impl CustomProviderEngine {
                                 model: st.model_id.clone(),
                                 proxy_name: st.proxy_name.clone(),
                                 egress_ip: st.egress_ip.clone(),
-                                status_code: 200,
+                                status_code: log_status,
                                 prompt_tokens: usage.prompt_tokens,
                                 cached_tokens: usage.cached_tokens,
                                 completion_tokens: usage.completion_tokens,
@@ -601,8 +831,8 @@ impl CustomProviderEngine {
                                 latency_ms,
                                 ttft_ms,
                                 tokens_per_sec: tps,
-                                error_kind: None,
-                                error_detail: None,
+                                error_kind: err_kind,
+                                error_detail: err_detail,
                                 upstream_url: Some(st.target_url.clone()),
                                 attempt_count: legs.len() as i64,
                                 attempt_trace: serde_json::to_string(&legs).ok(),
@@ -611,32 +841,62 @@ impl CustomProviderEngine {
                             })
                             .await;
                     }
+                    if let Some(msg) = st.abort_error.take() {
+                        return Some((Err(TesRouteError::ProxyRelay(msg)), st));
+                    }
                     return None;
                 }
 
                 match st.upstream.next().await {
                     Some(Ok(bytes)) => {
+                        st.raw_bytes_seen += bytes.len();
                         let frames = st.translator.push_bytes(&bytes);
                         if st.first_token_at.is_none()
-                            && frames.iter().any(|f| f.as_ref() != b"data: [DONE]\n\n")
+                            && frames.iter().any(|f| {
+                                if f.as_ref() == b"data: [DONE]\n\n" {
+                                    return false;
+                                }
+                                let s = String::from_utf8_lossy(f);
+                                s.contains("\"content\":")
+                                    || s.contains("\"reasoning_content\":")
+                                    || s.contains("\"tool_calls\":")
+                                    || s.contains("\"type\":\"response.output_text.delta\"")
+                                    || s.contains("\"type\":\"content_block_delta\"")
+                            })
                         {
                             st.first_token_at = Some(now_ms());
+                        }
+                        if let Some(err_msg) = st.translator.stream_error.clone()
+                            && st.first_token_at.is_none()
+                        {
+                            st.pending.clear();
+                            st.abort_error = Some(err_msg);
+                            st.finished = true;
+                            continue;
                         }
                         for f in frames {
                             st.pending.push_back(f);
                         }
                     }
                     Some(Err(err)) => {
+                        let msg = format!("custom provider upstream stream error: {err}");
+                        st.translator.stream_error = Some(msg.clone());
+                        st.pending.clear();
+                        st.abort_error = Some(msg);
                         st.finished = true;
-                        return Some((
-                            Err(TesRouteError::ProxyRelay(format!(
-                                "custom provider upstream stream error: {err}"
-                            ))),
-                            st,
-                        ));
+                        continue;
                     }
                     None => {
-                        for f in st.translator.finish() {
+                        let tail = st.translator.finish();
+                        if let Some(err_msg) = st.translator.stream_error.clone()
+                            && st.first_token_at.is_none()
+                        {
+                            st.pending.clear();
+                            st.abort_error = Some(err_msg);
+                            st.finished = true;
+                            continue;
+                        }
+                        for f in tail {
                             st.pending.push_back(f);
                         }
                         st.finished = true;
@@ -733,18 +993,14 @@ pub async fn fetch_custom_provider_models(
         .unwrap_or_else(|| "DIRECT".to_string());
 
     let key = cp.api_keys.first().map(String::as_str);
-    let mut headers = vec![("Accept".into(), "application/json".into())];
-    if cp.protocol.eq_ignore_ascii_case("anthropic") {
-        headers.push(("anthropic-version".into(), "2023-06-01".into()));
-        if let Some(k) = key {
-            headers.push(("x-api-key".into(), k.to_string()));
-        }
-    }
-    for (hk, hv) in &cp.custom_headers {
-        if !hk.eq_ignore_ascii_case("authorization") && !hk.eq_ignore_ascii_case("x-api-key") {
-            headers.push((hk.clone(), hv.clone()));
-        }
-    }
+    let target_format = if cp.protocol.eq_ignore_ascii_case("anthropic") {
+        WireFormat::AnthropicMessages
+    } else if cp.api_type.eq_ignore_ascii_case("responses") {
+        WireFormat::OpenAiResponses
+    } else {
+        WireFormat::OpenAiChat
+    };
+    let headers = build_custom_upstream_headers(cp, target_format, key, &[], false);
     let auth = key
         .filter(|_| !cp.protocol.eq_ignore_ascii_case("anthropic"))
         .map(|k| format!("Bearer {k}"));
@@ -1083,5 +1339,51 @@ mod tests {
         assert_eq!(urls.len(), 4);
         assert_eq!(urls[0], "https://logfare.ai/brand/mark.svg");
         assert_eq!(urls[1], "https://cdn.logfare.ai/icon-64.png");
+    }
+
+    #[test]
+    fn resolves_coding_client_headers_for_custom_providers() {
+        let mut custom = std::collections::BTreeMap::new();
+        let browser_headers = vec![(
+            "user-agent".to_string(),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0".to_string(),
+        )];
+        let fallback_chat = resolve_coding_client_headers(&custom, &browser_headers, WireFormat::OpenAiChat);
+        assert!(fallback_chat
+            .iter()
+            .any(|(k, v)| k == "User-Agent" && v == OPENCODE_V2_UA));
+        assert!(fallback_chat
+            .iter()
+            .any(|(k, v)| k == "x-opencode-client" && v == "cli"));
+
+        let fallback_resp =
+            resolve_coding_client_headers(&custom, &browser_headers, WireFormat::OpenAiResponses);
+        assert!(fallback_resp
+            .iter()
+            .any(|(k, v)| k == "User-Agent" && v.starts_with("codex_cli_rs/")));
+        assert!(fallback_resp
+            .iter()
+            .any(|(k, v)| k == "originator" && v == "codex_cli_rs"));
+
+        let claude_headers = vec![
+            ("User-Agent".to_string(), "claude-cli/2.1.76 (external, cli)".to_string()),
+            ("x-app".to_string(), "cli".to_string()),
+        ];
+        let preserved = resolve_coding_client_headers(
+            &custom,
+            &claude_headers,
+            WireFormat::AnthropicMessages,
+        );
+        assert!(preserved
+            .iter()
+            .any(|(k, v)| k == "User-Agent" && v == "claude-cli/2.1.76 (external, cli)"));
+        assert!(preserved.iter().any(|(k, v)| k == "x-app" && v == "cli"));
+
+        assert!(!is_allowed_coding_client_ua("myapi/1.0"));
+        assert!(is_allowed_coding_client_ua("pi/1.2.3"));
+        assert!(is_allowed_coding_client_ua("Cursor/0.48.0"));
+
+        custom.insert("User-Agent".into(), "custom-agent/9.9".into());
+        assert!(resolve_coding_client_headers(&custom, &claude_headers, WireFormat::OpenAiChat).is_empty());
     }
 }

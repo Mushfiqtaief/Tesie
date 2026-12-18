@@ -619,6 +619,14 @@ async fn handle_antigravity_fetch_available_models(
             format!("OpenAI: {}", m.name),
         );
     }
+    for m in tesie_core::curated_models_for_provider(tesie_core::ProviderKind::Freebuff) {
+        add(
+            &mut models_map,
+            &mut model_ids,
+            m.id.to_string(),
+            format!("Freebuff: {}", m.name),
+        );
+    }
 
     // Populate any configured MITM model aliases
     if let Ok(mitm_cfg) = state.store.mitm().get_config().await {

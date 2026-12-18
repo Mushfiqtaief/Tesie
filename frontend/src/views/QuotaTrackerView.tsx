@@ -24,6 +24,7 @@ import { QuotaPageSkeleton } from "../components/Skeleton";
 import { ModelCapabilityBadges } from "../components/ModelCapabilityBadges";
 import { AntigravityPoolsGauges } from "../components/AntigravityPoolsGauges";
 import { CodexPoolsGauges } from "../components/CodexPoolsGauges";
+import { FreebuffPoolsGauges } from "../components/FreebuffPoolsGauges";
 import { getModelCapabilities, getModelChipClasses } from "../utils/modelCapabilities";
 import {
   Button,
@@ -39,6 +40,7 @@ import {
 import type {
   AntigravityAccountView,
   CodexAccountView,
+  FreebuffAccountView,
   IpQuotaWithProxies,
   ProviderCatalogItem,
   ProviderQuotaSummary,
@@ -195,6 +197,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   proxies = [],
   antigravityAccounts,
   codexAccounts,
+  freebuffAccounts,
   initialProviderId,
   lastQuotaSyncAt,
   quotaProbeStatus,
@@ -214,6 +217,8 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   onRefreshCodexQuotas,
   onRefreshSingleCodexQuota,
   onRedeemCodexCredit,
+  onRefreshFreebuffQuotas,
+  onRefreshSingleFreebuffQuota,
   onUpdateAccountConnection,
 }: {
   providers?: ProviderCatalogItem[];
@@ -222,6 +227,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   proxies?: ProxyBrief[];
   antigravityAccounts?: AntigravityAccountView[];
   codexAccounts?: CodexAccountView[];
+  freebuffAccounts?: FreebuffAccountView[];
   initialProviderId?: string;
   lastQuotaSyncAt: number;
   quotaProbeStatus?: QuotaProbeStatus | null;
@@ -244,6 +250,8 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   onRefreshCodexQuotas?: () => Promise<void>;
   onRefreshSingleCodexQuota?: (id: string) => Promise<void>;
   onRedeemCodexCredit?: (id: string) => Promise<void>;
+  onRefreshFreebuffQuotas?: () => Promise<void>;
+  onRefreshSingleFreebuffQuota?: (id: string) => Promise<void>;
   onUpdateAccountConnection?: (
     id: string,
     payload: { name?: string; enabled?: boolean; reset_cooldown?: boolean },
@@ -268,6 +276,9 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   const [refreshingCodexAll, setRefreshingCodexAll] = useState(false);
   const [refreshingCodexOne, setRefreshingCodexOne] = useState<string | null>(null);
   const [togglingCodexId, setTogglingCodexId] = useState<string | null>(null);
+  const [refreshingFbAll, setRefreshingFbAll] = useState(false);
+  const [refreshingFbOne, setRefreshingFbOne] = useState<string | null>(null);
+  const [togglingFbId, setTogglingFbId] = useState<string | null>(null);
   const [expandedAccountIds, setExpandedAccountIds] = useState<Set<string>>(new Set());
   function toggleAccountExpanded(id: string) {
     setExpandedAccountIds((prev) => {
@@ -314,6 +325,8 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   const hasAntigravityAccounts = agAccounts.length > 0;
   const codexAccts = codexAccounts ?? [];
   const hasCodexAccounts = codexAccts.length > 0;
+  const fbAccts = freebuffAccounts ?? [];
+  const hasFreebuffAccounts = fbAccts.length > 0;
 
   const internalNowMs = useLiveClock(15_000, nowMsProp === undefined);
   const nowMs = nowMsProp ?? internalNowMs;
@@ -325,7 +338,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
     if (!hasCodexAccounts && selectedProviderId === "codex") {
       setSelectedProviderId("opencode");
     }
-  }, [hasAntigravityAccounts, hasCodexAccounts, selectedProviderId]);
+    if (!hasFreebuffAccounts && selectedProviderId === "freebuff") {
+      setSelectedProviderId("opencode");
+    }
+  }, [hasAntigravityAccounts, hasCodexAccounts, hasFreebuffAccounts, selectedProviderId]);
 
   const qLower = deferredSearch.trim().toLowerCase();
 
@@ -377,6 +393,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
   const isAntigravity = hasAntigravityAccounts && selectedProviderId === "antigravity";
   const isCodex = hasCodexAccounts && selectedProviderId === "codex";
   const activeIpSpec = IP_POOL_SPECS.find((s) => s.id === selectedProviderId) ?? null;
+  const isFreebuff = hasFreebuffAccounts && selectedProviderId === "freebuff";
 
   const currentProviderIpQuotas = useMemo(
     () => ipQuotasForProvider(ipQuotas, selectedProviderId),
@@ -554,10 +571,24 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
       cooling_count: codexAccts.filter((a) => a.enabled && isCodexAccountCooling(a, nowMs)).length,
     };
 
+  const freebuffSummary: ProviderQuotaSummary = providerQuotas.find(
+    (p) => p.id === "freebuff",
+  ) ?? {
+    id: "freebuff",
+    name: "Freebuff",
+    description:
+      "Per-account 5-session daily free quota for freebuff.com Codebuff models with multi-account rotation.",
+    strategy: "account",
+    unit_label: "Freebuff Account",
+    active_count: fbAccts.filter((a) => a.enabled && a.status === "ready").length,
+    cooling_count: fbAccts.filter((a) => a.enabled && a.status === "cooling").length,
+  };
+
   const providerTabs: ProviderQuotaSummary[] = [
     ipSummaries.get("opencode")!,
     ...(hasAntigravityAccounts ? [antigravitySummary] : []),
     ...(hasCodexAccounts ? [codexSummary] : []),
+    ...(hasFreebuffAccounts ? [freebuffSummary] : []),
     ...IP_POOL_SPECS.filter((s) => s.id !== "opencode").map((s) => ipSummaries.get(s.id)!),
   ];
   const summaryById = new Map(providerTabs.map((p) => [p.id, p]));
@@ -684,6 +715,46 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
       await onUpdateAccountConnection(id, { reset_cooldown: true });
     } finally {
       setTogglingCodexId(null);
+    }
+  }
+
+  async function handleRefreshFreebuffAllClick() {
+    if (!onRefreshFreebuffQuotas) return;
+    setRefreshingFbAll(true);
+    try {
+      await onRefreshFreebuffQuotas();
+    } finally {
+      setRefreshingFbAll(false);
+    }
+  }
+
+  async function handleRefreshFreebuffSingleClick(id: string) {
+    if (!onRefreshSingleFreebuffQuota) return;
+    setRefreshingFbOne(id);
+    try {
+      await onRefreshSingleFreebuffQuota(id);
+    } finally {
+      setRefreshingFbOne(null);
+    }
+  }
+
+  async function handleToggleFreebuffEnabledClick(acct: FreebuffAccountView) {
+    if (!onUpdateAccountConnection) return;
+    setTogglingFbId(acct.id);
+    try {
+      await onUpdateAccountConnection(acct.id, { enabled: !acct.enabled });
+    } finally {
+      setTogglingFbId(null);
+    }
+  }
+
+  async function handleResetFreebuffCooldownClick(id: string) {
+    if (!onUpdateAccountConnection) return;
+    setTogglingFbId(id);
+    try {
+      await onUpdateAccountConnection(id, { reset_cooldown: true });
+    } finally {
+      setTogglingFbId(null);
     }
   }
 
@@ -861,16 +932,22 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                         ? codexAccts.length > 0 && onRefreshCodexQuotas
                           ? () => void handleRefreshCodexAllClick()
                           : undefined
-                        : onProbeQuotasNow
-                          ? () => void onProbeQuotasNow()
-                          : () => void handleManualSync()
+                        : isFreebuff
+                          ? fbAccts.length > 0 && onRefreshFreebuffQuotas
+                            ? () => void handleRefreshFreebuffAllClick()
+                            : undefined
+                          : onProbeQuotasNow
+                            ? () => void onProbeQuotasNow()
+                            : () => void handleManualSync()
                   }
                   probing={
                     isAntigravity
                       ? refreshingAgAll
                       : isCodex
                         ? refreshingCodexAll
-                        : isProbingLive || syncing
+                        : isFreebuff
+                          ? refreshingFbAll
+                          : isProbingLive || syncing
                   }
                   lastProbeAt={
                     isAntigravity
@@ -881,7 +958,11 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                         ? activeProvider.probe_status?.last_probe_at ??
                           codexAccts[0]?.quota?.fetched_at ??
                           null
-                        : quotaProbeStatus?.last_probe_at ?? lastQuotaSyncAt
+                        : isFreebuff
+                          ? activeProvider.probe_status?.last_probe_at ??
+                            fbAccts[0]?.quota?.fetched_at ??
+                            null
+                          : quotaProbeStatus?.last_probe_at ?? lastQuotaSyncAt
                   }
                   nowMs={nowMs}
                 />
@@ -944,7 +1025,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
             <input
               type="text"
               placeholder={
-                isCodex
+                isCodex || isFreebuff
                   ? "Filter account or model…"
                   : isAntigravity
                     ? "Filter account, NODE, or model…"
@@ -975,6 +1056,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                     : []),
                 ]}
               />
+            ) : isFreebuff ? (
+              <span className="text-xs text-[var(--text-muted)]">
+                {fbAccts.length} connected account{fbAccts.length === 1 ? "" : "s"}
+              </span>
             ) : isAntigravity ? (
               <SegmentedControl<AgAccountFilter>
                 surface="surface"
@@ -1033,7 +1118,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
       </section>
 
       <SwitchPanel
-        transitionKey={`${activeProvider.id}-${viewMode}-${isCodex ? codexFilter : isAntigravity ? agFilter : ipFilter}`}
+        transitionKey={`${activeProvider.id}-${viewMode}-${isCodex ? codexFilter : isAntigravity ? agFilter : isFreebuff ? "all" : ipFilter}`}
       >
       {/* ================= OPENAI CODEX PER-ACCOUNT QUOTA VIEW ================= */}
       {isCodex ? (
@@ -1226,6 +1311,120 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
             })}
           </div>
         )
+      ) : isFreebuff ? (
+        (() => {
+          const filteredFb = fbAccts.filter(
+            (a) =>
+              !qLower ||
+              a.name.toLowerCase().includes(qLower) ||
+              (a.email ?? "").toLowerCase().includes(qLower) ||
+              (a.quota?.active_session?.model ?? "").toLowerCase().includes(qLower),
+          );
+          if (filteredFb.length === 0) {
+            return (
+              <EmptyState
+                icon={<UserCheck className="h-6 w-6" />}
+                title="No accounts match your filter"
+                description="Clear your search filter or manage connected Freebuff accounts on the Providers page."
+              />
+            );
+          }
+          return (
+            <div
+              className={
+                viewMode === "table"
+                  ? "grid grid-cols-1 gap-4 xl:grid-cols-2"
+                  : "space-y-3.5"
+              }
+            >
+              {filteredFb.map((acct) => {
+                const cooling =
+                  acct.enabled && acct.status === "cooling" && (acct.cooldown_until ?? 0) > nowMs;
+                return (
+                  <article
+                    key={acct.id}
+                    className={`group relative overflow-hidden flex flex-col justify-between gap-3.5 rounded-2xl p-4 sm:p-5 tr-surface-card ${
+                      !acct.enabled ? "opacity-75" : ""
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                          {acct.name}
+                        </div>
+                        {acct.email && (
+                          <div className="truncate text-xs text-[var(--text-muted)]">
+                            {acct.email}
+                          </div>
+                        )}
+                      </div>
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                          !acct.enabled
+                            ? "border-zinc-500/30 bg-zinc-500/10 text-zinc-400"
+                            : cooling
+                              ? "border-amber-500/35 bg-amber-500/15 text-amber-400"
+                              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                        }`}
+                      >
+                        {!acct.enabled ? "Disabled" : cooling ? "Cooling" : "Ready"}
+                      </span>
+                    </div>
+
+                    <FreebuffPoolsGauges acct={acct} nowMs={nowMs} />
+
+                    {acct.last_error && (
+                      <div className="truncate text-[11px] text-rose-400" title={acct.last_error}>
+                        {formatCooldownReason(acct.last_error)}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
+                      {cooling && onUpdateAccountConnection && (
+                        <button
+                          type="button"
+                          disabled={togglingFbId === acct.id}
+                          onClick={() => void handleResetFreebuffCooldownClick(acct.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-400 hover:bg-amber-500/20 transition-colors"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Reset cooldown
+                        </button>
+                      )}
+                      {onRefreshSingleFreebuffQuota && (
+                        <button
+                          type="button"
+                          disabled={refreshingFbOne === acct.id}
+                          onClick={() => void handleRefreshFreebuffSingleClick(acct.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${refreshingFbOne === acct.id ? "animate-spin" : ""}`}
+                          />
+                          Refresh
+                        </button>
+                      )}
+                      {onUpdateAccountConnection && (
+                        <button
+                          type="button"
+                          disabled={togglingFbId === acct.id}
+                          onClick={() => void handleToggleFreebuffEnabledClick(acct)}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                            acct.enabled
+                              ? "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+                              : "border-blue-500/30 bg-blue-500/10 text-blue-400 hover:bg-blue-500/20"
+                          }`}
+                        >
+                          {acct.enabled ? "Disable" : "Enable"}
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          );
+        })()
       ) : isAntigravity ? (
         filteredAgAccounts.length === 0 ? (
           <EmptyState

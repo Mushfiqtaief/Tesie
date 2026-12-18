@@ -37,6 +37,7 @@ function formatModelSpec(m: OpenAiModelEntry) {
   if (m.owned_by === "antigravity") return `ag/${m.id}`;
   if (m.owned_by === "ovh") return `ovh/${m.id}`;
   if (m.owned_by === "codex") return `cx/${m.id}`;
+  if (m.owned_by === "freebuff") return `fb/${m.id}`;
   if (m.owned_by === "openai") return `oa/${m.id}`;
   return `oc/${m.id}`;
 }

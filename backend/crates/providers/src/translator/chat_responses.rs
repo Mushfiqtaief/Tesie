@@ -165,14 +165,24 @@ pub fn chat_request_to_responses(model: &str, body: &Value) -> Value {
                         .cloned()
                         .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
                     ensure_object_properties(&mut params);
-                    let mut out = json!({
+                    let strict = fn_obj
+                        .get("strict")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let out = json!({
                         "type": "function",
                         "name": name,
                         "description": desc,
-                        "parameters": params
+                        "parameters": params,
+                        "strict": strict
                     });
-                    if let Some(strict) = fn_obj.get("strict") {
-                        out["strict"] = strict.clone();
+                    Some(out)
+                } else if t.get("type").and_then(Value::as_str) == Some("function")
+                    && t.get("strict").is_none()
+                {
+                    let mut out = t.clone();
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("strict".into(), Value::Bool(false));
                     }
                     Some(out)
                 } else {
@@ -186,7 +196,18 @@ pub fn chat_request_to_responses(model: &str, body: &Value) -> Value {
     }
 
     if let Some(tc) = obj.get("tool_choice") {
-        result.insert("tool_choice".into(), tc.clone());
+        let converted_tc = if let Some(tc_obj) = tc.as_object()
+            && tc_obj.get("type").and_then(Value::as_str) == Some("function")
+            && let Some(fn_name) = tc_obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+        {
+            json!({ "type": "function", "name": fn_name })
+        } else {
+            tc.clone()
+        };
+        result.insert("tool_choice".into(), converted_tc);
     }
     if let Some(temp) = obj.get("temperature") {
         result.insert("temperature".into(), temp.clone());
@@ -469,7 +490,7 @@ pub fn translate_responses_event_to_chat(
     }
 
     match ev_type {
-        "response.output_text.delta" => {
+        "response.output_text.delta" | "response.refusal.delta" => {
             let delta = data.get("delta").and_then(Value::as_str).unwrap_or("");
             if delta.is_empty() {
                 return Vec::new();
@@ -483,7 +504,7 @@ pub fn translate_responses_event_to_chat(
                 None,
             )]
         }
-        "response.reasoning_summary_text.delta" => {
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
             let delta = data.get("delta").and_then(Value::as_str).unwrap_or("");
             if delta.is_empty() {
                 return Vec::new();
@@ -601,7 +622,7 @@ pub fn translate_responses_event_to_chat(
             }
             Vec::new()
         }
-        "response.completed" | "response.done" => {
+        "response.completed" | "response.done" | "response.incomplete" => {
             if let Some(ru) = data
                 .get("response")
                 .and_then(|r| r.get("usage"))
@@ -623,7 +644,9 @@ pub fn translate_responses_event_to_chat(
                 return Vec::new();
             }
             state.finish_sent = true;
-            let finish = if state.has_tool_calls {
+            let finish = if ev_type == "response.incomplete" {
+                "length"
+            } else if state.has_tool_calls {
                 "tool_calls"
             } else {
                 "stop"

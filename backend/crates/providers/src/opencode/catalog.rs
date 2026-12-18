@@ -793,6 +793,48 @@ impl ModelCatalogCache {
             }
         }
 
+        // Include Freebuff models if freebuff provider is enabled
+        let freebuff_enabled = store
+            .provider_configs()
+            .get_or_default("freebuff")
+            .await
+            .map(|c| c.enabled)
+            .unwrap_or(true);
+
+        if freebuff_enabled {
+            for m in curated_models_for_provider(ProviderKind::Freebuff) {
+                if seen.insert(m.id.to_string()) {
+                    let (supported_levels, default_level) = model_level_capabilities(
+                        ProviderKind::Freebuff,
+                        m.id,
+                        None,
+                        None,
+                    );
+                    let (attachment, reasoning, modalities, tool_call) =
+                        infer_model_capabilities(m.id, None, None, None, None);
+                    let (limit, context_length, max_output_tokens) =
+                        infer_model_limits(m.id, None);
+                    out.push(OpenAiModelEntry {
+                        id: m.id.to_string(),
+                        object: "model",
+                        created: created_sec,
+                        owned_by: "freebuff".to_string(),
+                        display_name: m.name.to_string(),
+                        supported_levels,
+                        default_level,
+                        attachment,
+                        reasoning,
+                        modalities,
+                        tool_call,
+                        limit,
+                        context_length,
+                        max_output_tokens,
+                        is_overridden: false,
+                    });
+                }
+            }
+        }
+
         // Include configured Custom Providers (OpenAI/Anthropic compatible)
         if let Ok(custom_list) = store.custom_providers().list_enabled().await {
             for cp in custom_list {

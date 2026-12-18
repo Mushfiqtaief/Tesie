@@ -300,14 +300,41 @@ pub fn classify_sse_error_event(raw_data: &str) -> Option<(bool, String)> {
     }
     let val = serde_json::from_str::<Value>(trimmed).ok()?;
     let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-    let err_val = val.get("error");
+    let top_err = val.get("error").filter(|e| !e.is_null());
+    let resp_err = val
+        .get("response")
+        .and_then(|r| r.get("error"))
+        .filter(|e| !e.is_null());
     let msg_val = val.get("message").and_then(Value::as_str).unwrap_or("");
-    let is_quota = is_upstream_quota_exhausted(trimmed) || is_upstream_quota_exhausted(msg_val);
-    let has_error = ev_type == "error" || err_val.is_some() || is_quota;
+
+    let is_non_error_sse = val.get("choices").is_some()
+        || val.get("response").is_some()
+        || (ev_type.starts_with("response.") && ev_type != "response.failed");
+
+    let bare_quota_msg = !is_non_error_sse
+        && !msg_val.is_empty()
+        && is_upstream_quota_exhausted(msg_val);
+
+    let has_error = ev_type == "error"
+        || ev_type == "response.failed"
+        || top_err.is_some()
+        || resp_err.is_some()
+        || bare_quota_msg;
     if !has_error {
         return None;
     }
-    Some((is_quota, trimmed.chars().take(1024).collect()))
+
+    let err_text = top_err
+        .or(resp_err)
+        .map(Value::to_string)
+        .unwrap_or_else(|| msg_val.to_string());
+    let is_quota = is_upstream_quota_exhausted(&err_text) || is_upstream_quota_exhausted(msg_val);
+    let detail_src = if !err_text.is_empty() && (top_err.is_some() || resp_err.is_some()) {
+        err_text
+    } else {
+        trimmed.to_string()
+    };
+    Some((is_quota, detail_src.chars().take(1024).collect()))
 }
 
 pub enum SsePreCommit {
@@ -450,5 +477,15 @@ mod tests {
             r#"{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}"#,
         );
         assert_eq!(err.as_ref().map(|e| e.0), Some(true));
+
+        let non_err = classify_sse_error_event(
+            r#"{"type":"response.created","response":{"id":"resp_1","instructions":"Handle rate limit and usage limit gracefully","error":null}}"#,
+        );
+        assert!(non_err.is_none());
+
+        let failed = classify_sse_error_event(
+            r#"{"type":"response.failed","response":{"id":"resp_2","error":{"code":"rate_limit_exceeded","message":"Rate limit reached"}}}"#,
+        );
+        assert_eq!(failed.as_ref().map(|e| e.0), Some(true));
     }
 }

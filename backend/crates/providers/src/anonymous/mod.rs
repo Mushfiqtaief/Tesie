@@ -286,8 +286,8 @@ impl AnonymousEngine {
                     proxy_name: candidate.proxy.name.clone(),
                     method: "POST".to_string(),
                     fingerprint: "opencode".to_string(),
-                    // Fast failover timeout: 15s prompt failover on dead/stalled nodes
-                    timeout_ms: 15_000,
+                    // Total request + SSE stream budget (dialProxyRawConn already aborts dead proxies in 14s).
+                    timeout_ms: 120_000,
                     upstream_authorization: self.spec.upstream_authorization.map(str::to_string),
                     headers,
                     body: body_bytes.clone(),

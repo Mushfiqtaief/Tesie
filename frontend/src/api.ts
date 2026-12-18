@@ -15,6 +15,8 @@ import type {
   CodexAccountView,
   CodexCliStatus,
   CodexQuotaSnapshot,
+  FreebuffAccountView,
+  FreebuffQuotaSnapshot,
   ComboRecord,
   CreateApiKeyPayload,
   CreateComboPayload,
@@ -376,16 +378,19 @@ export const api = {
     providers: ProviderQuotaSummary[];
     antigravity_accounts: AntigravityAccountView[];
     codex_accounts: CodexAccountView[];
+    freebuff_accounts: FreebuffAccountView[];
   }> => {
     const res = await requestJson<{
       providers: ProviderQuotaSummary[];
       antigravity_accounts?: AntigravityAccountView[];
       codex_accounts?: CodexAccountView[];
+      freebuff_accounts?: FreebuffAccountView[];
     }>("/api/admin/quotas/providers");
     return {
       providers: res.providers || [],
       antigravity_accounts: res.antigravity_accounts || [],
       codex_accounts: res.codex_accounts || [],
+      freebuff_accounts: res.freebuff_accounts || [],
     };
   },
 
@@ -515,6 +520,50 @@ export const api = {
 
   refreshCodexQuotas: async (): Promise<{ refreshed: number; accounts: CodexAccountView[] }> => {
     return requestJson("/api/admin/codex/quotas/refresh", {
+      method: "POST",
+    });
+  },
+
+  getFreebuffAccounts: async (): Promise<FreebuffAccountView[]> => {
+    const res = await requestJson<{ accounts: FreebuffAccountView[] }>(
+      "/api/admin/freebuff/accounts",
+    );
+    return res.accounts || [];
+  },
+
+  startFreebuffOAuth: async (): Promise<StartedOAuthFlow> => {
+    return requestJson<StartedOAuthFlow>("/api/admin/freebuff/oauth/start", {
+      method: "POST",
+    });
+  },
+
+  pollFreebuffOAuth: async (state: string): Promise<OAuthSessionPollStatus> => {
+    return requestJson<OAuthSessionPollStatus>(
+      `/api/admin/freebuff/oauth/poll/${encodeURIComponent(state)}`,
+    );
+  },
+
+  importFreebuffAccount: async (payload: {
+    label?: string;
+    email_hint?: string;
+    auth_token: string;
+  }): Promise<{ connection: import("./types").ProviderConnectionRecord; accounts: FreebuffAccountView[] }> => {
+    return requestJson("/api/admin/freebuff/accounts/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  refreshFreebuffQuotas: async (): Promise<{ refreshed: number; accounts: FreebuffAccountView[] }> => {
+    return requestJson("/api/admin/freebuff/quotas/refresh", {
+      method: "POST",
+    });
+  },
+
+  refreshSingleFreebuffQuota: async (
+    id: string,
+  ): Promise<{ quota: FreebuffQuotaSnapshot; accounts: FreebuffAccountView[] }> => {
+    return requestJson(`/api/admin/freebuff/accounts/${encodeURIComponent(id)}/refresh-quota`, {
       method: "POST",
     });
   },

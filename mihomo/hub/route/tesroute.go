@@ -30,6 +30,7 @@ import (
 	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/adapter"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
 	tls "github.com/metacubex/tls"
 	utls "github.com/metacubex/utls"
@@ -819,12 +820,13 @@ func getRelayRoundTripper(proxyName string, proxy C.Proxy, fingerprintMode strin
 	var rt http.RoundTripper
 	if fingerprintMode == "standard" {
 		rt = &http.Transport{
-			ForceAttemptHTTP2:     true,
+			ForceAttemptHTTP2:     false,
+			TLSNextProto:          make(map[string]func(authority string, c http.TLSConn) http.RoundTripper),
 			MaxIdleConns:          64,
 			MaxIdleConnsPerHost:   16,
 			IdleConnTimeout:       30 * time.Second,
 			TLSHandshakeTimeout:   14 * time.Second,
-			ResponseHeaderTimeout: 45 * time.Second,
+			ResponseHeaderTimeout: 90 * time.Second,
 			DialContext: func(ctx context.Context, network string, addr string) (net.Conn, error) {
 				host, port, err := splitAddrDefaultPort(addr, "80")
 				if err != nil {
@@ -844,7 +846,7 @@ func getRelayRoundTripper(proxyName string, proxy C.Proxy, fingerprintMode strin
 				stdConn := tls.Client(rawConn, &tls.Config{
 					ServerName:         host,
 					InsecureSkipVerify: skipVerify,
-					NextProtos:         []string{"h2", "http/1.1"},
+					NextProtos:         []string{"http/1.1"},
 				})
 				if err := stdConn.HandshakeContext(ctx); err != nil {
 					_ = rawConn.Close()
@@ -1094,6 +1096,10 @@ func tesrouteRelay(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				log.Warnln("[TesieCore] relay stream read error (%s %s via %s): %v", method, targetURL.Host, proxyName, readErr)
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 	}

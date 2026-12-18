@@ -258,6 +258,22 @@ pub fn model_level_capabilities(
                 )
             }
         }
+        ProviderKind::Freebuff => {
+            if live_reasoning == Some(false) {
+                return (Vec::new(), None);
+            }
+            let levels = if base.contains("deepseek")
+                || base.contains("glm")
+                || base.contains("kimi")
+                || base.contains("claude")
+                || base.contains("gpt")
+            {
+                vec!["auto".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()]
+            } else {
+                vec!["auto".into(), "low".into(), "medium".into(), "high".into()]
+            };
+            (levels, Some("auto".into()))
+        }
     }
 }
 
@@ -277,6 +293,10 @@ pub fn display_name_for_model(provider: ProviderKind, model_id: &str) -> String 
     }
     if provider == ProviderKind::Codex {
         let (_, name) = canonical_codex_model(base);
+        return name;
+    }
+    if provider == ProviderKind::Freebuff {
+        let (_, name) = canonical_freebuff_model(base);
         return name;
     }
     if provider == ProviderKind::Ovh {
@@ -559,6 +579,128 @@ pub fn canonical_codex_model(raw_id: &str) -> (String, String) {
     (stripped.to_string(), stripped.to_string())
 }
 
+/// Freebuff model routes: `(canonical_id, upstream_model, upstream_agent_id)`.
+/// The upstream model id is what freebuff.com/codebuff.com expects in the
+/// `x-freebuff-model` header and the chat payload `model` field.
+pub static FREEBUFF_MODEL_ROUTES: &[(&str, &str, &str)] = &[
+    ("deepseek-v4-flash", "deepseek/deepseek-v4-flash", "base2-free-deepseek-flash"),
+    ("deepseek-v4-pro", "deepseek/deepseek-v4-pro", "base2-free-deepseek"),
+    ("openai-gpt-5.6-luna", "openai/gpt-5.6-luna", "base2-free-luna"),
+    ("minimax-m3", "minimax/minimax-m3", "base2-free-minimax-m3"),
+    ("mimo-v2.5", "mimo/mimo-v2.5", "base2-free-mimo"),
+    ("z-ai-glm-5.2", "z-ai/glm-5.2", "base2-free-glm"),
+    ("crof-kimi-k3-eco", "crof/kimi-k3-eco", "base2-free-kimi-k3-eco"),
+    ("anthropic-claude-fable-5", "anthropic/claude-fable-5", "base2-free-fable"),
+    ("meta-muse-spark-1.2-contributor", "meta/muse-spark-1.2-contributor", "base2-free-muse-spark"),
+];
+
+pub static FREEBUFF_MODELS: &[CatalogModel] = &[
+    CatalogModel {
+        id: "deepseek-v4-flash",
+        name: "DeepSeek V4 Flash",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "deepseek-v4-pro",
+        name: "DeepSeek V4 Pro",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "openai-gpt-5.6-luna",
+        name: "GPT 5.6 Luna",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "minimax-m3",
+        name: "MiniMax M3",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "mimo-v2.5",
+        name: "MiMo V2.5",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "z-ai-glm-5.2",
+        name: "GLM 5.2",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "crof-kimi-k3-eco",
+        name: "Kimi K3 Eco",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "anthropic-claude-fable-5",
+        name: "Claude Fable 5",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "meta-muse-spark-1.2-contributor",
+        name: "Muse Spark 1.2 Contributor",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+];
+
+/// Merges Freebuff model aliases into a canonical `(model_id, display_name)`.
+pub fn canonical_freebuff_model(raw_id: &str) -> (String, String) {
+    let clean = base_model_id(raw_id).trim().to_ascii_lowercase();
+    let stripped = clean
+        .strip_prefix("freebuff/")
+        .unwrap_or(&clean)
+        .strip_prefix("fb/")
+        .unwrap_or(&clean);
+    for m in FREEBUFF_MODELS {
+        if m.id.eq_ignore_ascii_case(stripped) {
+            return (m.id.to_string(), m.name.to_string());
+        }
+    }
+    for (canonical, upstream, _) in FREEBUFF_MODEL_ROUTES {
+        if upstream.eq_ignore_ascii_case(stripped) {
+            if let Some(m) = FREEBUFF_MODELS.iter().find(|m| m.id == *canonical) {
+                return (m.id.to_string(), m.name.to_string());
+            }
+        }
+    }
+    (stripped.to_string(), stripped.to_string())
+}
+
+pub fn is_freebuff_model(model_id: &str) -> bool {
+    let clean = base_model_id(model_id).trim().to_ascii_lowercase();
+    FREEBUFF_MODEL_ROUTES
+        .iter()
+        .any(|(canonical, upstream, _)| {
+            clean.eq_ignore_ascii_case(canonical) || clean.eq_ignore_ascii_case(upstream)
+        })
+}
+
+/// Resolves a model id (canonical or upstream form) to `(canonical, upstream_model, agent_id)`.
+pub fn freebuff_route(model_id: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let (canonical, _) = canonical_freebuff_model(model_id);
+    FREEBUFF_MODEL_ROUTES
+        .iter()
+        .find(|(c, _, _)| canonical.eq_ignore_ascii_case(c))
+        .copied()
+}
+
 pub fn is_codex_model(model_id: &str) -> bool {
     let base = base_model_id(model_id).to_ascii_lowercase();
     let stripped = base.strip_prefix("codex/").unwrap_or(&base);
@@ -620,6 +762,9 @@ pub fn resolve_provider_for_model(parsed: &ParsedModel) -> ProviderKind {
     if is_codex_model(&parsed.model_id) {
         return ProviderKind::Codex;
     }
+    if is_freebuff_model(&parsed.model_id) {
+        return ProviderKind::Freebuff;
+    }
     if is_openai_model(&parsed.model_id) {
         return ProviderKind::OpenAi;
     }
@@ -638,6 +783,9 @@ pub fn resolve_provider_for_model(parsed: &ParsedModel) -> ProviderKind {
 pub fn target_format(provider: ProviderKind, model_id: &str) -> WireFormat {
     if provider == ProviderKind::Codex {
         return WireFormat::OpenAiResponses;
+    }
+    if provider == ProviderKind::Freebuff {
+        return WireFormat::OpenAiChat;
     }
     if provider == ProviderKind::Antigravity
         || provider == ProviderKind::Ovh
@@ -669,6 +817,13 @@ pub fn supported_formats(provider: ProviderKind, model_id: &str) -> &'static [Wi
     }
     if provider == ProviderKind::OpenAi {
         return &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages];
+    }
+    if provider == ProviderKind::Freebuff {
+        return &[
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::AnthropicMessages,
+        ];
     }
     match target_format(provider, model_id) {
         WireFormat::OpenAiResponses => &[WireFormat::OpenAiResponses],
@@ -1525,6 +1680,7 @@ pub fn curated_models_for_provider(provider: ProviderKind) -> &'static [CatalogM
         ProviderKind::KiloCode => KILOCODE_MODELS,
         ProviderKind::OpenAi => OPENAI_MODELS,
         ProviderKind::Codex => CODEX_MODELS,
+        ProviderKind::Freebuff => FREEBUFF_MODELS,
     }
 }
 

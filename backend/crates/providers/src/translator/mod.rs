@@ -65,6 +65,38 @@ pub struct StreamTranslator {
     chat_to_resp: ChatToResponsesStreamState,
     chat_to_claude: ChatToClaudeStreamState,
     done_emitted: bool,
+    pub stream_error: Option<String>,
+    pub seen_events: Vec<String>,
+    pub last_event_snippet: Option<String>,
+}
+
+fn extract_stream_error_message(ev_type: &str, payload: &Value) -> Option<String> {
+    let err_obj = payload
+        .get("error")
+        .filter(|e| !e.is_null())
+        .or_else(|| {
+            payload
+                .get("response")
+                .and_then(|r| r.get("error"))
+                .filter(|e| !e.is_null())
+        });
+    if let Some(err) = err_obj {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        return Some(msg.chars().take(600).collect());
+    }
+    if matches!(ev_type, "error" | "response.failed") {
+        let msg = payload
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| payload.to_string());
+        return Some(msg.chars().take(600).collect());
+    }
+    None
 }
 
 impl StreamTranslator {
@@ -86,6 +118,9 @@ impl StreamTranslator {
             chat_to_resp: ChatToResponsesStreamState::default(),
             chat_to_claude: ChatToClaudeStreamState::default(),
             done_emitted: false,
+            stream_error: None,
+            seen_events: Vec::new(),
+            last_event_snippet: None,
         }
     }
 
@@ -128,6 +163,9 @@ impl StreamTranslator {
                 continue;
             }
             if trimmed == "[DONE]" {
+                if !self.seen_events.iter().any(|s| s == "[DONE]") && self.seen_events.len() < 16 {
+                    self.seen_events.push("[DONE]".into());
+                }
                 if self.source == WireFormat::OpenAiChat && !self.done_emitted {
                     self.done_emitted = true;
                     out.push(format_sse_done());
@@ -136,8 +174,56 @@ impl StreamTranslator {
             }
 
             let Ok(mut payload) = serde_json::from_str::<Value>(trimmed) else {
+                if self.last_event_snippet.is_none() {
+                    self.last_event_snippet = Some(trimmed.chars().take(400).collect());
+                }
                 continue;
             };
+            let ev_label = ev
+                .event
+                .as_deref()
+                .or_else(|| payload.get("type").and_then(Value::as_str))
+                .unwrap_or("unknown");
+            if !self.seen_events.iter().any(|s| s == ev_label) && self.seen_events.len() < 16 {
+                self.seen_events.push(ev_label.to_string());
+            }
+            if self.stream_error.is_none()
+                && let Some(err_msg) = extract_stream_error_message(ev_label, &payload)
+            {
+                self.stream_error = Some(err_msg);
+            }
+            if ev_label == "response.incomplete" {
+                let resp_obj = payload.get("response");
+                let status = resp_obj
+                    .and_then(|r| r.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("incomplete");
+                let details = resp_obj
+                    .and_then(|r| r.get("incomplete_details"))
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "null".into());
+                let err = resp_obj
+                    .and_then(|r| r.get("error"))
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "null".into());
+                let out_len = resp_obj
+                    .and_then(|r| r.get("output"))
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let summary = format!(
+                    "status={status} incomplete_details={details} error={err} output_len={out_len}"
+                );
+                self.last_event_snippet = Some(summary.chars().take(500).collect());
+            } else if matches!(ev_label, "error" | "response.failed")
+                || (!ev_label.ends_with(".delta")
+                    && !matches!(ev_label, "response.created" | "response.in_progress"))
+            {
+                self.last_event_snippet = Some(trimmed.chars().take(400).collect());
+            } else if self.last_event_snippet.is_none() {
+                self.last_event_snippet = Some(trimmed.chars().take(400).collect());
+            }
+
             self.usage.observe_payload(&payload);
             if self
                 .rename_map
@@ -231,6 +317,7 @@ mod tests {
         assert_eq!(resp_req["instructions"].as_str(), Some("be concise"));
         assert_eq!(resp_req["input"][0]["content"][0]["type"].as_str(), Some("input_text"));
         assert_eq!(resp_req["tools"][0]["name"].as_str(), Some("list_files"));
+        assert_eq!(resp_req["tools"][0]["strict"].as_bool(), Some(false));
 
         let mut rename = ToolRenameMap::new();
         rename.insert("run_command".into(), "playwright_browser_run_code_unsafe".into());

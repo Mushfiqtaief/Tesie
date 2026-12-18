@@ -308,6 +308,37 @@ export interface CodexAccountView {
   quota?: CodexQuotaSnapshot | null;
 }
 
+export interface FreebuffActiveSession {
+  instance_id: string;
+  model: string;
+  expires_at?: number | null;
+  remaining_seconds?: number | null;
+  access_tier?: string | null;
+}
+
+export interface FreebuffQuotaSnapshot {
+  access_tier?: string | null;
+  limited_sessions_used_today: number;
+  limited_sessions_total: number;
+  active_session?: FreebuffActiveSession | null;
+  limit_reached: boolean;
+  fetched_at: number;
+}
+
+export interface FreebuffAccountView {
+  id: string;
+  name: string;
+  email: string | null;
+  enabled: boolean;
+  status: "ready" | "cooling" | "disabled" | string;
+  cooldown_until: number | null;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+  access_tier?: string | null;
+  quota?: FreebuffQuotaSnapshot | null;
+}
+
 export interface StartedOAuthFlow {
   state: string;
   auth_url: string;

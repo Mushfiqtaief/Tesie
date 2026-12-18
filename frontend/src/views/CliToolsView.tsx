@@ -274,6 +274,7 @@ export const CliToolsView = memo(function CliToolsView({
             if (m.owned_by === "ovh") return `ovh/${m.id}`;
             if (m.owned_by === "kilocode") return `kilocode/${m.id}`;
             if (m.owned_by === "codex") return `cx/${m.id}`;
+            if (m.owned_by === "freebuff") return `fb/${m.id}`;
             if (m.owned_by === "openai") return `oa/${m.id}`;
             return `oc/${m.id}`;
           }),
@@ -356,12 +357,20 @@ export const CliToolsView = memo(function CliToolsView({
         label: `Antigravity: ${m.id}`,
       }));
 
-    const codexGroup = models
-      .filter((m) => m.owned_by === "codex")
-      .map((m) => ({
-        value: `cx/${m.id}`,
-        label: `Codex: ${m.display_name || m.id}`,
-      }));
+    const codexGroup = [
+      ...models
+        .filter((m) => m.owned_by === "codex")
+        .map((m) => ({
+          value: `cx/${m.id}`,
+          label: `Codex: ${m.display_name || m.id}`,
+        })),
+      ...models
+        .filter((m) => m.owned_by === "freebuff")
+        .map((m) => ({
+          value: `fb/${m.id}`,
+          label: `Freebuff: ${m.display_name || m.id}`,
+        })),
+    ];
 
     const openAiGroup = models
       .filter((m) => m.owned_by === "openai")

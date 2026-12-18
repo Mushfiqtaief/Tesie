@@ -358,7 +358,9 @@ export const CombosView = memo(function CombosView({
               ? `kilocode/${m.id}`
               : m.owned_by === "codex"
               ? `cx/${m.id}`
-              : m.owned_by === "openai"
+              : m.owned_by === "freebuff"
+                ? `fb/${m.id}`
+                : m.owned_by === "openai"
                 ? `oa/${m.id}`
                 : `oc/${m.id}`;
       if (map.has(prefixedId)) continue;

@@ -280,6 +280,9 @@ export function providerDisplayName(id: string): string {
       return "OpenAI";
     case "codex":
       return "OpenAI Codex";
+    case "freebuff":
+    case "fb":
+      return "Freebuff";
     case "combo":
       return "Combo Chain";
     default:
@@ -303,6 +306,9 @@ export function getProviderLogo(idOrModel: string): string {
   }
   if (lower === "codex" || lower.startsWith("codex/")) {
     return "/providers/codex.png";
+  }
+  if (lower === "freebuff" || lower === "fb" || lower.startsWith("fb/") || lower.startsWith("freebuff/")) {
+    return "/providers/freebuff.png";
   }
   if (lower === "openai" || lower.startsWith("openai/")) {
     return "/providers/openai.png";
