@@ -7,7 +7,7 @@ use serde_json::Value;
 use tesie_core::{
     AntigravityQuotaSnapshot, ProviderKind, canonical_antigravity_model,
     curated_models_for_provider, display_name_for_model, is_excluded_antigravity_model_key,
-    model_level_capabilities,
+    is_kilocode_anonymous_model_id, model_level_capabilities,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
 use tesie_store::{Store, now_ms};
@@ -15,6 +15,7 @@ use tesie_store::{Store, now_ms};
 const CACHE_TTL_MS: i64 = 10 * 60 * 1000;
 const CAPABILITIES_URL: &str = "https://models.opencode.ai/api.json";
 pub const OVH_MODELS_URL: &str = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models";
+pub const KILOCODE_MODELS_URL: &str = "https://api.kilo.ai/api/gateway/models";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelLimitInfo {
@@ -284,6 +285,7 @@ pub fn infer_model_capabilities(
 pub struct ModelCatalogCache {
     live_free: Mutex<Option<(i64, Vec<OpenAiModelEntry>)>>,
     live_ovh: Mutex<Option<(i64, Vec<OpenAiModelEntry>)>>,
+    live_kilocode: Mutex<Option<(i64, Vec<OpenAiModelEntry>)>>,
 }
 
 impl ModelCatalogCache {
@@ -314,6 +316,18 @@ impl ModelCatalogCache {
         }
         let now = now_ms();
         self.get_or_fetch_live_ovh(mihomo, now).await
+    }
+
+    pub async fn force_fetch_live_kilocode(
+        &self,
+        mihomo: Option<&Arc<MihomoController>>,
+    ) -> Vec<OpenAiModelEntry> {
+        {
+            let mut guard = self.live_kilocode.lock().unwrap();
+            *guard = None;
+        }
+        let now = now_ms();
+        self.get_or_fetch_live_kilocode(mihomo, now).await
     }
 
     pub async fn list_models(
@@ -621,6 +635,63 @@ impl ModelCatalogCache {
                             object: "model",
                             created: created_sec,
                             owned_by: "ovh".to_string(),
+                            display_name: m.name.to_string(),
+                            supported_levels,
+                            default_level,
+                            attachment,
+                            reasoning,
+                            modalities,
+                            tool_call,
+                            limit,
+                            context_length,
+                            max_output_tokens,
+                            is_overridden: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Include KiloCode anonymous models if kilocode provider is enabled
+        let kilocode_enabled = store
+            .provider_configs()
+            .get_or_default("kilocode")
+            .await
+            .map(|c| c.enabled)
+            .unwrap_or(true);
+
+        if kilocode_enabled {
+            let live_kilocode = if fetch_live {
+                self.get_or_fetch_live_kilocode(mihomo, now).await
+            } else {
+                Vec::new()
+            };
+
+            if !live_kilocode.is_empty() {
+                for m in live_kilocode {
+                    if seen.insert(m.id.clone()) {
+                        out.push(m);
+                    }
+                }
+            } else {
+                for m in curated_models_for_provider(ProviderKind::KiloCode) {
+                    let prefixed_id = format!("kilocode/{}", m.id);
+                    if seen.insert(prefixed_id.clone()) {
+                        let (supported_levels, default_level) = model_level_capabilities(
+                            ProviderKind::KiloCode,
+                            m.id,
+                            None,
+                            None,
+                        );
+                        let (attachment, reasoning, modalities, tool_call) =
+                            infer_model_capabilities(&prefixed_id, None, None, None, None);
+                        let (limit, context_length, max_output_tokens) =
+                            infer_model_limits(&prefixed_id, None);
+                        out.push(OpenAiModelEntry {
+                            id: prefixed_id,
+                            object: "model",
+                            created: created_sec,
+                            owned_by: "kilocode".to_string(),
                             display_name: m.name.to_string(),
                             supported_levels,
                             default_level,
@@ -1146,6 +1217,144 @@ impl ModelCatalogCache {
 
         if !entries.is_empty() {
             let mut guard = self.live_ovh.lock().unwrap();
+            *guard = Some((now + CACHE_TTL_MS, entries.clone()));
+        }
+
+        entries
+    }
+
+    async fn get_or_fetch_live_kilocode(
+        &self,
+        mihomo: Option<&Arc<MihomoController>>,
+        now: i64,
+    ) -> Vec<OpenAiModelEntry> {
+        {
+            let guard = self.live_kilocode.lock().unwrap();
+            if let Some((expires_at, cached)) = guard.as_ref()
+                && now < *expires_at
+            {
+                return cached.clone();
+            }
+        }
+
+        let mut json_opt: Option<Value> = None;
+        if let Some(ctl) = mihomo {
+            let resp = ctl
+                .relay(RelayRequest {
+                    target_url: KILOCODE_MODELS_URL.to_string(),
+                    proxy_name: "DIRECT".to_string(),
+                    method: "GET".to_string(),
+                    fingerprint: "opencode".to_string(),
+                    timeout_ms: 8000,
+                    upstream_authorization: Some("Bearer anonymous".to_string()),
+                    headers: vec![
+                        ("Accept".into(), "application/json".into()),
+                        ("User-Agent".into(), "opencode-kilo-provider".into()),
+                        ("X-KILOCODE-EDITORNAME".into(), "Kilo CLI".into()),
+                    ],
+                    body: Bytes::new(),
+                })
+                .await;
+            if let Ok(r) = resp
+                && r.status().is_success()
+            {
+                json_opt = r.json::<Value>().await.ok();
+            }
+        }
+
+        if json_opt.is_none() {
+            static KILOCODE_CLIENT: std::sync::OnceLock<reqwest::Client> =
+                std::sync::OnceLock::new();
+            let client = KILOCODE_CLIENT.get_or_init(|| {
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_millis(6000))
+                    .build()
+                    .expect("build kilocode catalog reqwest client")
+            });
+            if let Ok(r) = client
+                .get(KILOCODE_MODELS_URL)
+                .header("Authorization", "Bearer anonymous")
+                .header("User-Agent", "opencode-kilo-provider")
+                .header("X-KILOCODE-EDITORNAME", "Kilo CLI")
+                .header("Accept", "application/json")
+                .send()
+                .await
+                && r.status().is_success()
+            {
+                json_opt = r.json::<Value>().await.ok();
+            }
+        }
+
+        let Some(json) = json_opt else {
+            return Vec::new();
+        };
+
+        let created_sec = now / 1000;
+        let mut entries = Vec::new();
+        if let Some(arr) = json.get("data").and_then(Value::as_array) {
+            for m in arr {
+                let id = m.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                if id.is_empty() || !is_kilocode_anonymous_model_id(id) {
+                    continue;
+                }
+                let context_length = m
+                    .get("context_length")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let max_completion_tokens = m
+                    .get("top_provider")
+                    .and_then(|t| t.get("max_completion_tokens"))
+                    .and_then(Value::as_i64)
+                    .or_else(|| m.get("max_completion_tokens").and_then(Value::as_i64))
+                    .unwrap_or(0);
+
+                let prefixed_id = format!("kilocode/{id}");
+                let (attachment, reasoning, modalities, tool_call) =
+                    infer_model_capabilities(&prefixed_id, None, None, None, None);
+                let (supported_levels, default_level) =
+                    model_level_capabilities(ProviderKind::KiloCode, id, reasoning, None);
+
+                let live_limit = if context_length > 0 || max_completion_tokens > 0 {
+                    Some(ModelLimitInfo {
+                        context: (context_length > 0).then_some(context_length),
+                        input: None,
+                        output: (max_completion_tokens > 0).then_some(max_completion_tokens),
+                    })
+                } else {
+                    None
+                };
+
+                let (limit, ctx, out) = infer_model_limits(&prefixed_id, live_limit);
+                let display_name = m
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| display_name_for_model(ProviderKind::KiloCode, id));
+
+                entries.push(OpenAiModelEntry {
+                    id: prefixed_id,
+                    object: "model",
+                    created: created_sec,
+                    owned_by: "kilocode".to_string(),
+                    display_name,
+                    supported_levels,
+                    default_level,
+                    attachment,
+                    reasoning,
+                    modalities,
+                    tool_call,
+                    limit,
+                    context_length: ctx,
+                    max_output_tokens: out,
+                    is_overridden: false,
+                });
+            }
+        }
+
+        if !entries.is_empty() {
+            let mut guard = self.live_kilocode.lock().unwrap();
             *guard = Some((now + CACHE_TTL_MS, entries.clone()));
         }
 

@@ -242,8 +242,19 @@ impl QuotasRepo {
     where
         F: Fn(&ProxyNode) -> bool,
     {
-        if cfg.provider_id == "ovh" {
-            return self.select_healthy_ovh_candidates(now, cfg, is_healthy).await;
+        if let Some((window_ms, max_reqs)) =
+            tesie_core::anonymous_ip_limits_for(&cfg.provider_id)
+        {
+            return self
+                .select_healthy_rate_limited_candidates_for_config(
+                    &cfg.provider_id,
+                    window_ms,
+                    max_reqs,
+                    now,
+                    cfg,
+                    is_healthy,
+                )
+                .await;
         }
         self.refresh_windows_and_cooldowns(now).await?;
         let proxies = ProxiesRepo::new(self.pool.clone())
@@ -251,6 +262,34 @@ impl QuotasRepo {
             .await?;
         self.select_healthy_candidates_from_proxies(now, proxies, is_healthy)
             .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn select_healthy_rate_limited_candidates_for_config<F>(
+        &self,
+        provider_id: &str,
+        window_duration_ms: i64,
+        max_requests: Option<i64>,
+        now: i64,
+        cfg: &ProviderConfig,
+        is_healthy: F,
+    ) -> Result<Vec<IpCandidate>>
+    where
+        F: Fn(&ProxyNode) -> bool,
+    {
+        let proxies = ProxiesRepo::new(self.pool.clone())
+            .list_for_provider_config(cfg)
+            .await?;
+        self.select_healthy_rate_limited_candidates_with_proxies(
+            provider_id,
+            window_duration_ms,
+            max_requests,
+            now,
+            cfg,
+            proxies,
+            is_healthy,
+        )
+        .await
     }
 
     pub async fn select_healthy_ovh_candidates<F>(
@@ -262,15 +301,45 @@ impl QuotasRepo {
     where
         F: Fn(&ProxyNode) -> bool,
     {
-        let proxies = ProxiesRepo::new(self.pool.clone())
-            .list_for_provider_config(cfg)
-            .await?;
-        self.select_healthy_ovh_candidates_with_proxies(now, cfg, proxies, is_healthy)
-            .await
+        self.select_healthy_rate_limited_candidates_for_config(
+            "ovh",
+            60_000,
+            Some(2),
+            now,
+            cfg,
+            is_healthy,
+        )
+        .await
     }
 
     pub async fn select_healthy_ovh_candidates_with_proxies<F>(
         &self,
+        now: i64,
+        cfg: &ProviderConfig,
+        proxies: Vec<ProxyNode>,
+        is_healthy: F,
+    ) -> Result<Vec<IpCandidate>>
+    where
+        F: Fn(&ProxyNode) -> bool,
+    {
+        self.select_healthy_rate_limited_candidates_with_proxies(
+            "ovh",
+            60_000,
+            Some(2),
+            now,
+            cfg,
+            proxies,
+            is_healthy,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn select_healthy_rate_limited_candidates_with_proxies<F>(
+        &self,
+        provider_id: &str,
+        window_duration_ms: i64,
+        max_requests: Option<i64>,
         now: i64,
         _cfg: &ProviderConfig,
         proxies: Vec<ProxyNode>,
@@ -279,16 +348,16 @@ impl QuotasRepo {
     where
         F: Fn(&ProxyNode) -> bool,
     {
-        // Time-gate OVH maintenance writes so concurrent polls avoid taking write locks.
+        // Time-gate anonymous provider maintenance writes so concurrent polls avoid taking write locks.
         let last_ovh = self.cache.last_ovh_refresh_ms.load(Ordering::Relaxed);
         if now.saturating_sub(last_ovh) >= REFRESH_GATE_MS {
             self.cache.last_ovh_refresh_ms.store(now, Ordering::Relaxed);
 
-            // 1. Auto-reset any expired cooldowns for OVH (also clear any corrupted multi-day cooldowns)
+            // 1. Auto-reset any expired cooldowns for anonymous providers (also clear corrupted multi-day cooldowns)
             let _ = sqlx::query(
                 "UPDATE ip_quotas
                  SET status = 'active', cooldown_until = NULL, backoff_level = 0, updated_at = ?
-                 WHERE provider_id = 'ovh' AND status = 'cooldown' AND (cooldown_until IS NULL OR cooldown_until <= ? OR cooldown_until > ? + 120000)",
+                 WHERE provider_id IN ('ovh', 'kilocode') AND status = 'cooldown' AND (cooldown_until IS NULL OR cooldown_until <= ? OR cooldown_until > ? + 120000)",
             )
             .bind(now)
             .bind(now)
@@ -296,11 +365,11 @@ impl QuotasRepo {
             .execute(&self.pool)
             .await;
 
-            // 2. Auto-reset any expired windows for OVH (window_duration_ms = 60_000)
+            // 2. Auto-reset any expired windows for anonymous providers
             let _ = sqlx::query(
                 "UPDATE ip_quotas
                  SET window_started_at = ?, requests_in_window = 0, tokens_in_window = 0, updated_at = ?
-                 WHERE provider_id = 'ovh' AND ? - window_started_at >= window_duration_ms",
+                 WHERE provider_id IN ('ovh', 'kilocode') AND ? - window_started_at >= window_duration_ms",
             )
             .bind(now)
             .bind(now)
@@ -311,23 +380,29 @@ impl QuotasRepo {
 
         // Deduplicate keys, read existing rows first, and only write missing keys.
         let mut seen_key_set = HashSet::with_capacity(proxies.len());
-        let mut ovh_keys = Vec::with_capacity(proxies.len());
+        let mut ip_keys = Vec::with_capacity(proxies.len());
         for node in &proxies {
-            let key = format!("ovh:{}", node.ip_key());
+            let key = format!("{provider_id}:{}", node.ip_key());
             if seen_key_set.insert(key.clone()) {
-                ovh_keys.push(key);
+                ip_keys.push(key);
             }
         }
 
-        let mut quota_map = self.list_ip_quotas_for_keys(&ovh_keys).await?;
-        let missing_keys: Vec<String> = ovh_keys
+        let mut quota_map = self.list_ip_quotas_for_keys(&ip_keys).await?;
+        let missing_keys: Vec<String> = ip_keys
             .iter()
             .filter(|k| !quota_map.contains_key(k.as_str()))
             .cloned()
             .collect();
         if !missing_keys.is_empty() {
-            self.ensure_ip_quota_rows_bulk_for_provider("ovh", &missing_keys, 60_000, Some(2), now)
-                .await?;
+            self.ensure_ip_quota_rows_bulk_for_provider(
+                provider_id,
+                &missing_keys,
+                window_duration_ms,
+                max_requests,
+                now,
+            )
+            .await?;
             quota_map.extend(self.list_ip_quotas_for_keys(&missing_keys).await?);
         }
 
@@ -338,11 +413,11 @@ impl QuotasRepo {
                 continue;
             }
             let ip_key = proxy.ip_key();
-            let ovh_key = format!("ovh:{ip_key}");
+            let scoped_key = format!("{provider_id}:{ip_key}");
             if !seen_ips.insert(ip_key.clone()) {
                 continue;
             }
-            let Some(quota) = quota_map.get(&ovh_key).cloned() else {
+            let Some(quota) = quota_map.get(&scoped_key).cloned() else {
                 continue;
             };
             if quota.status == IpQuotaStatus::Cooldown {
@@ -362,9 +437,9 @@ impl QuotasRepo {
             candidates.push(IpCandidate { proxy, quota });
         }
 
-        // OVH 2 req/min rate limit optimization:
-        // Prioritize IPs with lowest usage in current window (0 req first, then 1 req),
-        // and among those, pick the least recently used (oldest or null last_used_at).
+        // Rate-limit window optimization:
+        // Prioritize IPs with lowest usage in current window, and among those,
+        // pick the least recently used (oldest or null last_used_at).
         candidates.sort_by(|a, b| {
             let req_cmp = a.quota.requests_in_window.cmp(&b.quota.requests_in_window);
             if req_cmp != std::cmp::Ordering::Equal {
@@ -541,24 +616,40 @@ impl QuotasRepo {
         error_msg: &str,
         now: i64,
     ) -> Result<()> {
-        let ovh_key = if ip_key.starts_with("ovh:") {
+        self.record_anonymous_rate_limit("ovh", ip_key, cooldown_until, error_msg, 2, now)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_anonymous_rate_limit(
+        &self,
+        provider_id: &str,
+        ip_key: &str,
+        cooldown_until: i64,
+        error_msg: &str,
+        max_requests: i64,
+        now: i64,
+    ) -> Result<()> {
+        let prefix = format!("{provider_id}:");
+        let scoped_key = if ip_key.starts_with(&prefix) {
             ip_key.to_string()
         } else {
-            format!("ovh:{ip_key}")
+            format!("{prefix}{ip_key}")
         };
         sqlx::query(
             "UPDATE ip_quotas
              SET status = 'cooldown', cooldown_until = ?, total_rate_limits = total_rate_limits + 1,
-                 requests_in_window = max(requests_in_window, 2),
+                 requests_in_window = max(requests_in_window, ?),
                  last_used_at = ?,
                  last_error = ?, updated_at = ?
              WHERE ip_key = ?",
         )
         .bind(cooldown_until)
+        .bind(max_requests)
         .bind(now)
         .bind(error_msg)
         .bind(now)
-        .bind(&ovh_key)
+        .bind(&scoped_key)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
@@ -574,10 +665,34 @@ impl QuotasRepo {
         reset_sec: Option<i64>,
         now: i64,
     ) -> Result<()> {
-        let ovh_key = if ip_key.starts_with("ovh:") {
+        self.record_anonymous_success(
+            "ovh",
+            ip_key,
+            prompt_tokens,
+            completion_tokens,
+            remaining_reqs,
+            reset_sec,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_anonymous_success(
+        &self,
+        provider_id: &str,
+        ip_key: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        remaining_reqs: Option<i64>,
+        reset_sec: Option<i64>,
+        now: i64,
+    ) -> Result<()> {
+        let prefix = format!("{provider_id}:");
+        let scoped_key = if ip_key.starts_with(&prefix) {
             ip_key.to_string()
         } else {
-            format!("ovh:{ip_key}")
+            format!("{prefix}{ip_key}")
         };
         let (status, cooldown_until) = if remaining_reqs == Some(0) {
             let dur = reset_sec
@@ -589,8 +704,8 @@ impl QuotasRepo {
                         r
                     }
                 })
-                .unwrap_or(60)
-                .clamp(1, 60);
+                .unwrap_or(3600)
+                .clamp(1, 3600);
             ("cooldown", Some(now + dur * 1000))
         } else {
             ("active", None)
@@ -616,7 +731,7 @@ impl QuotasRepo {
         .bind(now)
         .bind(now)
         .bind(now)
-        .bind(&ovh_key)
+        .bind(&scoped_key)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
@@ -851,14 +966,14 @@ impl QuotasRepo {
         selected_proxies: Vec<ProxyNode>,
         now: i64,
     ) -> Result<Vec<IpQuotaWithProxies>> {
-        let is_ovh = cfg.provider_id == "ovh";
+        let anonymous_limits = tesie_core::anonymous_ip_limits_for(&cfg.provider_id);
+        let key_prefix = anonymous_limits.map(|_| format!("{}:", cfg.provider_id));
         let mut ordered_ip_keys: Vec<String> = Vec::new();
         let mut by_ip: HashMap<String, Vec<String>> = HashMap::new();
         for p in &selected_proxies {
-            let ip_key = if is_ovh {
-                format!("ovh:{}", p.ip_key())
-            } else {
-                p.ip_key()
+            let ip_key = match &key_prefix {
+                Some(prefix) => format!("{prefix}{}", p.ip_key()),
+                None => p.ip_key(),
             };
             if !by_ip.contains_key(&ip_key) {
                 ordered_ip_keys.push(ip_key.clone());
@@ -875,12 +990,12 @@ impl QuotasRepo {
             .cloned()
             .collect();
         if !missing_keys.is_empty() {
-            if is_ovh {
+            if let Some((window_ms, max_reqs)) = anonymous_limits {
                 self.ensure_ip_quota_rows_bulk_for_provider(
-                    "ovh",
+                    &cfg.provider_id,
                     &missing_keys,
-                    60_000,
-                    Some(2),
+                    window_ms,
+                    max_reqs,
                     now,
                 )
                 .await?;

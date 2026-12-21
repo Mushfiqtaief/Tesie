@@ -270,6 +270,7 @@ export const CliToolsView = memo(function CliToolsView({
             if (m.id.includes("/")) return m.id;
             if (m.owned_by === "antigravity") return `ag/${m.id}`;
             if (m.owned_by === "ovh") return `ovh/${m.id}`;
+            if (m.owned_by === "kilocode") return `kilocode/${m.id}`;
             if (m.owned_by === "codex") return `cx/${m.id}`;
             if (m.owned_by === "openai") return `oa/${m.id}`;
             return `oc/${m.id}`;
@@ -320,6 +321,13 @@ export const CliToolsView = memo(function CliToolsView({
         label: `OVH: ${m.id}`,
       }));
 
+    const kilocodeGroup = models
+      .filter((m) => m.owned_by === "kilocode")
+      .map((m) => ({
+        value: m.id.includes("/") ? m.id : `kilocode/${m.id}`,
+        label: `KiloCode: ${m.display_name || m.id}`,
+      }));
+
     const ocGroup = models
       .filter((m) => m.owned_by === "opencode" || m.owned_by === "opencode-free")
       .map((m) => ({
@@ -348,7 +356,7 @@ export const CliToolsView = memo(function CliToolsView({
         label: `OpenAI: ${m.display_name || m.id}`,
       }));
 
-    return { combosGroup, codexGroup, openAiGroup, ovhGroup, ocGroup, agGroup };
+    return { combosGroup, codexGroup, openAiGroup, ovhGroup, kilocodeGroup, ocGroup, agGroup };
   }, [comboNames, models]);
 
   // Hydrate API key default
@@ -2410,6 +2418,13 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                           ))}
                         </optgroup>
                       )}
+                      {targetModelOptions.kilocodeGroup.length > 0 && (
+                        <optgroup label="KiloCode Anonymous">
+                          {targetModelOptions.kilocodeGroup.map((c) => (
+                            <option key={c.value} value={c.value}>{c.label}</option>
+                          ))}
+                        </optgroup>
+                      )}
                       {targetModelOptions.ocGroup.length > 0 && (
                         <optgroup label="OpenCode Free Tier">
                           {targetModelOptions.ocGroup.map((c) => (
@@ -2539,6 +2554,13 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                                 ))}
                               </optgroup>
                             )}
+                            {targetModelOptions.kilocodeGroup.length > 0 && (
+                              <optgroup label="KiloCode Anonymous">
+                                {targetModelOptions.kilocodeGroup.map((c) => (
+                                  <option key={c.value} value={c.value}>{c.label}</option>
+                                ))}
+                              </optgroup>
+                            )}
                             {targetModelOptions.ocGroup.length > 0 && (
                               <optgroup label="OpenCode Free">
                                 {targetModelOptions.ocGroup.map((c) => (
@@ -2618,6 +2640,9 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                       <option key={c.value} value={c.value}>{c.label}</option>
                     ))}
                     {targetModelOptions.ovhGroup.map((c) => (
+                      <option key={c.value} value={c.value}>{c.label}</option>
+                    ))}
+                    {targetModelOptions.kilocodeGroup.map((c) => (
                       <option key={c.value} value={c.value}>{c.label}</option>
                     ))}
                     {targetModelOptions.ocGroup.map((c) => (

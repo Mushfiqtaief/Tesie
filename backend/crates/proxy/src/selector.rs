@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rand::seq::SliceRandom;
-use tesie_core::{normalize_routing_strategy, IpCandidate, ProviderConfig, Result};
+use tesie_core::{
+    normalize_routing_strategy, sticky_round_robin_offset, IpCandidate, ProviderConfig, Result,
+};
 use tesie_store::Store;
 
 use crate::controller::MihomoController;
@@ -56,7 +58,11 @@ impl IpPoolSelector {
                     candidates.shuffle(&mut rand::thread_rng());
                 }
                 _ => {
-                    let offset = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % len;
+                    let offset = sticky_round_robin_offset(
+                        self.rr_cursor.fetch_add(1, Ordering::Relaxed),
+                        len,
+                        cfg.routing_sticky_requests,
+                    );
                     candidates.rotate_left(offset);
                 }
             }

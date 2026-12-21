@@ -275,6 +275,8 @@ pub async fn bridge_request_if_needed(
             "antigravity".to_string()
         } else if vision_model.starts_with("ovh/") {
             "ovh".to_string()
+        } else if vision_model.starts_with("kilocode/") {
+            "kilocode".to_string()
         } else if vision_model.starts_with("lf/") || vision_model.starts_with("cp-") {
             "cp-lf".to_string()
         } else {
@@ -285,6 +287,8 @@ pub async fn bridge_request_if_needed(
             "antigravity".to_string()
         } else if target_model.starts_with("ovh/") {
             "ovh".to_string()
+        } else if target_model.starts_with("kilocode/") {
+            "kilocode".to_string()
         } else if target_model.starts_with("lf/") || target_model.starts_with("cp-") {
             "cp-lf".to_string()
         } else {

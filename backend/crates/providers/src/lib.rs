@@ -1,6 +1,8 @@
+pub mod anonymous;
 pub mod antigravity;
 pub mod codex;
 pub mod custom;
+pub mod kilocode;
 pub mod openai;
 pub mod opencode;
 pub mod ovh;
@@ -21,4 +23,5 @@ pub use opencode::executor::{
     ActiveRequestInfo, OpenCodeConfig, OpenCodeEngine, ProviderRequest, ProviderStreamResponse,
     QuotaProbeStatus, QuotaProbeSummary, VerifiedBatchResetResult, VerifiedQuotaResetResult,
 };
+pub use kilocode::KiloCodeEngine;
 pub use ovh::OvhEngine;

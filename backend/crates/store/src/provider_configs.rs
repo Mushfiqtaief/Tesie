@@ -4,7 +4,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use tesie_core::{
-    default_routing_strategy_for, normalize_routing_strategy, ProviderConfig, Result,
+    default_routing_sticky_requests, default_routing_strategy_for, normalize_routing_sticky_requests,
+    normalize_routing_strategy, ProviderConfig, Result,
 };
 
 use crate::{map_sqlx_err, now_ms, StoreRuntimeCache};
@@ -36,6 +37,7 @@ pub struct UpdateProviderConfigInput {
     pub probe_enabled: Option<bool>,
     pub probe_interval_sec: Option<i64>,
     pub routing_strategy: Option<String>,
+    pub routing_sticky_requests: Option<usize>,
 }
 
 impl ProviderConfigsRepo {
@@ -51,7 +53,8 @@ impl ProviderConfigsRepo {
         let rows = sqlx::query(
             "SELECT provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
                     max_requests_per_window, max_tokens_per_window, session_ttl_ms,
-                    thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy, updated_at
+                    thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy,
+                    routing_sticky_requests, updated_at
              FROM provider_configs
              ORDER BY provider_id ASC",
         )
@@ -72,7 +75,8 @@ impl ProviderConfigsRepo {
         let row = sqlx::query(
             "SELECT provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
                     max_requests_per_window, max_tokens_per_window, session_ttl_ms,
-                    thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy, updated_at
+                    thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy,
+                    routing_sticky_requests, updated_at
              FROM provider_configs
              WHERE provider_id = ?",
         )
@@ -91,11 +95,8 @@ impl ProviderConfigsRepo {
                 DEFAULT_PROBE_INTERVAL_SEC
             };
             let default_proxy_mode = if is_custom { "direct" } else { "all" };
-            let (default_window_ms, default_max_reqs) = if provider_id.eq_ignore_ascii_case("ovh") {
-                (60_000, Some(2))
-            } else {
-                (3_600_000, None)
-            };
+            let (default_window_ms, default_max_reqs) =
+                tesie_core::anonymous_ip_limits_for(provider_id).unwrap_or((3_600_000, None));
 
             ProviderConfig {
                 provider_id: provider_id.to_string(),
@@ -111,6 +112,7 @@ impl ProviderConfigsRepo {
                 probe_enabled: !is_custom,
                 probe_interval_sec: default_probe_interval,
                 routing_strategy: default_routing_strategy_for(provider_id).to_string(),
+                routing_sticky_requests: default_routing_sticky_requests(),
                 updated_at: now_ms(),
             }
         };
@@ -204,13 +206,20 @@ impl ProviderConfigsRepo {
             .as_deref()
             .map(|s| normalize_routing_strategy(s, default_strategy))
             .unwrap_or_else(|| normalize_routing_strategy(&current.routing_strategy, default_strategy));
+        let next_sticky_requests = input
+            .routing_sticky_requests
+            .map(normalize_routing_sticky_requests)
+            .unwrap_or_else(|| {
+                normalize_routing_sticky_requests(current.routing_sticky_requests)
+            });
 
         sqlx::query(
             "INSERT INTO provider_configs (
                 provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
                 max_requests_per_window, max_tokens_per_window, session_ttl_ms,
-                thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy,
+                routing_sticky_requests, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(provider_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 proxy_mode = excluded.proxy_mode,
@@ -224,6 +233,7 @@ impl ProviderConfigsRepo {
                 probe_enabled = excluded.probe_enabled,
                 probe_interval_sec = excluded.probe_interval_sec,
                 routing_strategy = excluded.routing_strategy,
+                routing_sticky_requests = excluded.routing_sticky_requests,
                 updated_at = excluded.updated_at",
         )
         .bind(provider_id)
@@ -239,6 +249,7 @@ impl ProviderConfigsRepo {
         .bind(if next_probe_enabled { 1_i64 } else { 0_i64 })
         .bind(next_probe_interval)
         .bind(&next_strategy)
+        .bind(next_sticky_requests as i64)
         .bind(now)
         .execute(&self.pool)
         .await
@@ -390,6 +401,10 @@ fn row_to_config(row: &sqlx::sqlite::SqliteRow) -> Result<ProviderConfig> {
         probe_enabled,
         probe_interval_sec,
         routing_strategy: normalize_routing_strategy(&raw_strategy, default_strategy),
+        routing_sticky_requests: row
+            .try_get::<i64, _>("routing_sticky_requests")
+            .map(|v| normalize_routing_sticky_requests(v.max(0) as usize))
+            .unwrap_or_else(|_| default_routing_sticky_requests()),
         updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
     })
 }

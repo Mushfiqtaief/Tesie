@@ -134,6 +134,7 @@ impl AntigravityEngine {
         &self,
         accounts: &mut [ProviderConnection],
         strategy: &str,
+        sticky_requests: usize,
     ) {
         let len = accounts.len();
         if len <= 1 {
@@ -141,7 +142,11 @@ impl AntigravityEngine {
         }
         match normalize_routing_strategy(strategy, "fallback").as_str() {
             "round-robin" => {
-                let offset = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % len;
+                let offset = tesie_core::sticky_round_robin_offset(
+                    self.rr_cursor.fetch_add(1, Ordering::Relaxed),
+                    len,
+                    sticky_requests,
+                );
                 accounts.rotate_left(offset);
             }
             "random" => {
@@ -846,7 +851,11 @@ impl AntigravityEngine {
             chat_base_url().trim_end_matches('/')
         );
 
-        self.apply_account_routing_strategy(&mut eligible_accounts, &ag_cfg.routing_strategy);
+        self.apply_account_routing_strategy(
+            &mut eligible_accounts,
+            &ag_cfg.routing_strategy,
+            ag_cfg.routing_sticky_requests,
+        );
 
         let gateway_settings = self.store.settings().get_settings().await.unwrap_or_default();
         let exhaustive_failover = gateway_settings.exhaustive_failover;
@@ -1827,19 +1836,19 @@ mod tests {
 
         // Fallback preserves primary-first deterministic order
         let mut fb = base.clone();
-        engine.apply_account_routing_strategy(&mut fb, "fallback");
+        engine.apply_account_routing_strategy(&mut fb, "fallback", 1);
         assert_eq!(fb.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["a1", "a2", "a3"]);
 
         // Round-robin rotates starting account cleanly across successive calls
         let mut rr1 = base.clone();
-        engine.apply_account_routing_strategy(&mut rr1, "round-robin");
+        engine.apply_account_routing_strategy(&mut rr1, "round-robin", 1);
         let mut rr2 = base.clone();
-        engine.apply_account_routing_strategy(&mut rr2, "round-robin");
+        engine.apply_account_routing_strategy(&mut rr2, "round-robin", 1);
         assert_ne!(rr1[0].id, rr2[0].id);
 
         // Random keeps all eligible accounts without dropping any
         let mut rnd = base;
-        engine.apply_account_routing_strategy(&mut rnd, "random");
+        engine.apply_account_routing_strategy(&mut rnd, "random", 1);
         assert_eq!(rnd.len(), 3);
     }
 }

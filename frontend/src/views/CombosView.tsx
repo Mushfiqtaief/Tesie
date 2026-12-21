@@ -172,6 +172,14 @@ function resolveModelProviderInfo(
       providerColor: "#0053D6",
     };
   }
+  if (prefix === "kilocode" || prefix === "kilo" || ownedBy === "kilocode") {
+    return {
+      providerId: "kilocode",
+      providerName: "KiloCode",
+      providerLogo: "/providers/kilocode.png",
+      providerColor: "#FACC15",
+    };
+  }
   if (prefix === "ag" || prefix === "antigravity" || ownedBy === "antigravity") {
     return {
       providerId: "antigravity",
@@ -346,7 +354,9 @@ export const CombosView = memo(function CombosView({
           ? `ag/${m.id}`
           : m.owned_by === "ovh"
             ? `ovh/${m.id}`
-            : m.owned_by === "codex"
+            : m.owned_by === "kilocode"
+              ? `kilocode/${m.id}`
+              : m.owned_by === "codex"
               ? `cx/${m.id}`
               : m.owned_by === "openai"
                 ? `oa/${m.id}`

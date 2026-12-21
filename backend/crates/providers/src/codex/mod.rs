@@ -267,7 +267,11 @@ impl CodexEngine {
             "round-robin" => {
                 let n = ready.len();
                 if n > 1 {
-                    let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+                    let start = tesie_core::sticky_round_robin_offset(
+                        self.rr_cursor.fetch_add(1, Ordering::Relaxed),
+                        n,
+                        cfg.routing_sticky_requests,
+                    );
                     ready.rotate_left(start);
                 }
             }

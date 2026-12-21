@@ -1015,6 +1015,10 @@ export function App() {
           notify(`OpenCode thinking level set to ${payload.thinking_level}`);
         } else if (payload.routing_strategy !== undefined) {
           notify(`Set ${provLabel} routing strategy to ${payload.routing_strategy}`);
+        } else if (payload.routing_sticky_requests !== undefined) {
+          notify(
+            `Set ${provLabel} sticky requests to ${payload.routing_sticky_requests} per node`,
+          );
         } else if (payload.probe_interval_sec !== undefined) {
           notify(`Auto-saved ${provLabel} probe interval (${payload.probe_interval_sec}s)`);
         } else if (payload.probe_enabled !== undefined) {
@@ -1099,7 +1103,7 @@ export function App() {
   const handleFetchCustomModels = useCallback(
     async (id: string) => {
       try {
-        if (id === "opencode" || id === "ovh") {
+        if (id === "opencode" || id === "ovh" || id === "kilocode") {
           const res = await api.fetchProviderModels(id);
           notify(`Synced ${res.count ?? 0} live model(s) from ${res.name || id}`);
           await refreshActiveRoute();

@@ -197,6 +197,32 @@ pub fn model_level_capabilities(
                 (Vec::new(), None)
             }
         }
+        ProviderKind::KiloCode => {
+            if live_reasoning == Some(false) {
+                return (Vec::new(), None);
+            }
+            let lower = base.to_ascii_lowercase();
+            let is_reasoning = live_reasoning == Some(true)
+                || lower.contains("deepseek")
+                || lower.contains("flint")
+                || lower.contains("intellect")
+                || lower.contains("reason")
+                || lower.contains("thinking")
+                || lower.contains("nemotron")
+                || lower.contains("r1")
+                || lower.contains("qwq")
+                || lower.contains("o1")
+                || lower.contains("o3")
+                || lower.contains("gemma-4");
+            if is_reasoning {
+                (
+                    THINKING_LEVEL_NAMES.iter().map(|s| (*s).to_string()).collect(),
+                    Some("auto".to_string()),
+                )
+            } else {
+                (Vec::new(), None)
+            }
+        }
         ProviderKind::OpenAi => {
             if live_reasoning == Some(false) {
                 return (Vec::new(), None);
@@ -255,6 +281,13 @@ pub fn display_name_for_model(provider: ProviderKind, model_id: &str) -> String 
     }
     if provider == ProviderKind::Ovh {
         for m in OVH_MODELS {
+            if m.id.eq_ignore_ascii_case(base) {
+                return m.name.to_string();
+            }
+        }
+    }
+    if provider == ProviderKind::KiloCode {
+        for m in KILOCODE_MODELS {
             if m.id.eq_ignore_ascii_case(base) {
                 return m.name.to_string();
             }
@@ -451,6 +484,28 @@ pub fn is_ovh_model(model_id: &str) -> bool {
     OVH_MODELS.iter().any(|m| m.id.to_ascii_lowercase() == base)
 }
 
+/// Anonymous KiloCode gateway accepts models whose id ends with `free` or starts
+/// with `stealth`. Used when filtering the live `/models` response.
+pub fn is_kilocode_anonymous_model_id(model_id: &str) -> bool {
+    let id = model_id.trim().to_ascii_lowercase();
+    id.ends_with("free") || id.starts_with("stealth")
+}
+
+pub fn is_kilocode_model(model_id: &str) -> bool {
+    let base = base_model_id(model_id).to_ascii_lowercase();
+    let stripped = base
+        .strip_prefix("kilocode/")
+        .or_else(|| base.strip_prefix("kilo/"))
+        .unwrap_or(&base);
+    KILOCODE_MODELS
+        .iter()
+        .any(|m| m.id.eq_ignore_ascii_case(stripped))
+        || stripped.ends_with(":free")
+        || stripped.ends_with("/free")
+        || stripped.starts_with("stealth/")
+        || stripped.starts_with("kilo-auto/")
+}
+
 /// Merges Codex model variants and aliases into a canonical `(model_id, display_name)`.
 pub fn canonical_codex_model(raw_id: &str) -> (String, String) {
     let clean = base_model_id(raw_id).trim().to_ascii_lowercase();
@@ -553,6 +608,9 @@ pub fn resolve_provider_for_model(parsed: &ParsedModel) -> ProviderKind {
             if is_ovh_model(&parsed.model_id) {
                 return ProviderKind::Ovh;
             }
+            if is_kilocode_model(&parsed.model_id) {
+                return ProviderKind::KiloCode;
+            }
             if is_openai_model(&parsed.model_id) {
                 return ProviderKind::OpenAi;
             }
@@ -571,6 +629,9 @@ pub fn resolve_provider_for_model(parsed: &ParsedModel) -> ProviderKind {
     if is_ovh_model(&parsed.model_id) {
         return ProviderKind::Ovh;
     }
+    if is_kilocode_model(&parsed.model_id) {
+        return ProviderKind::KiloCode;
+    }
     ProviderKind::OpenCodeFree
 }
 
@@ -580,6 +641,7 @@ pub fn target_format(provider: ProviderKind, model_id: &str) -> WireFormat {
     }
     if provider == ProviderKind::Antigravity
         || provider == ProviderKind::Ovh
+        || provider == ProviderKind::KiloCode
         || provider == ProviderKind::OpenAi
     {
         return WireFormat::OpenAiChat;
@@ -1049,6 +1111,107 @@ pub static OVH_MODELS: &[CatalogModel] = &[
     },
 ];
 
+pub static KILOCODE_MODELS: &[CatalogModel] = &[
+    CatalogModel {
+        id: "kilo-auto/free",
+        name: "Auto Free",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "recursive/flint-v1.1:free",
+        name: "Recursive: Flint 1.1 (free)",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "~recursive/flint-latest:free",
+        name: "Recursive: Flint Latest (free)",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "upstage/solar-mini-4-5-free",
+        name: "Upstage: Solar Mini 4.5 (free)",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "prime-intellect/intellect-4:free",
+        name: "Prime Intellect: INTELLECT-4 (free)",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "scaledown/toolcall-fast:free",
+        name: "ScaleDown: Toolcall Fast (free)",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "scaledown/toolcall:free",
+        name: "ScaleDown: Toolcall (free)",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "liquid/lfm-3-1.7b:free",
+        name: "LiquidAI: LFM3-1.7B (free)",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "nvidia/nemotron-3.5-super-vl:free",
+        name: "NVIDIA: Nemotron 3.5 Super VL (free)",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "nvidia/nemotron-3.5-lightning:free",
+        name: "NVIDIA: Nemotron 3.5 Lightning (free)",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "nvidia/nemotron-3-ultra-550b-a55b:free",
+        name: "NVIDIA: Nemotron 3 Ultra (free)",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        name: "NVIDIA: Nemotron 3 Nano Omni (free)",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "openrouter/free",
+        name: "OpenRouter Free Models Router",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "stealth/glyph-cluster",
+        name: "Glyph Cluster",
+        provider: ProviderKind::KiloCode,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+];
+
 pub static OPENAI_MODELS: &[CatalogModel] = &[
     CatalogModel {
         id: "gpt-5.5",
@@ -1359,6 +1522,7 @@ pub fn curated_models_for_provider(provider: ProviderKind) -> &'static [CatalogM
         ProviderKind::OpenCodeFree => OPENCODE_FREE_MODELS,
         ProviderKind::Antigravity => ANTIGRAVITY_MODELS,
         ProviderKind::Ovh => OVH_MODELS,
+        ProviderKind::KiloCode => KILOCODE_MODELS,
         ProviderKind::OpenAi => OPENAI_MODELS,
         ProviderKind::Codex => CODEX_MODELS,
     }

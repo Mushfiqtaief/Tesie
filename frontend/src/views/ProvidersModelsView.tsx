@@ -111,7 +111,9 @@ function normalizeStrategyUi(raw: string | undefined | null, providerId: string)
   if (clean === "fallback" || clean === "smart_fallback" || clean === "smart-fallback") {
     return "fallback";
   }
-  return providerId === "opencode" || providerId === "ovh" ? "round-robin" : "fallback";
+  return providerId === "opencode" || providerId === "ovh" || providerId === "kilocode"
+    ? "round-robin"
+    : "fallback";
 }
 
 function suggestPrefixFromNameOrUrl(name: string, baseUrl: string): string {
@@ -1777,6 +1779,10 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
       activeProvider.selection_strategy,
     activeProvider.id,
   );
+  const currentStickyRequests =
+    activeProvider.config.routing_sticky_requests ??
+    activeProvider.routing_sticky_requests ??
+    1;
   const currentTestResult = testResults[activeProvider.id] ?? null;
 
   function copyText(id: string, val: string) {
@@ -2113,7 +2119,10 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               </>
             )}
             {onFetchCustomModels &&
-              (isCustom || activeProvider.id === "opencode" || activeProvider.id === "ovh") && (
+              (isCustom ||
+                activeProvider.id === "opencode" ||
+                activeProvider.id === "ovh" ||
+                activeProvider.id === "kilocode") && (
                 <Button
                   variant="secondary"
                   size="sm"
@@ -3101,6 +3110,36 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               ]}
             />
           </div>
+
+          {currentRoutingStrategy === "round-robin" && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-elevated)]/55 p-3.5">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[var(--text-primary)]">
+                  Sticky Requests per Node
+                </div>
+                <div className="mt-0.5 text-xs text-[var(--text-muted)]">
+                  How many consecutive requests stay on one node before round-robin advances.
+                  1 rotates on every request; 5 keeps each node busy for 5 requests.
+                </div>
+              </div>
+              <input
+                key={`${activeProvider.id}:${currentStickyRequests}`}
+                type="number"
+                min={1}
+                max={1000}
+                defaultValue={currentStickyRequests}
+                onBlur={(e) => {
+                  const next = Math.max(1, Math.min(1000, Number(e.target.value) || 1));
+                  if (next !== currentStickyRequests) {
+                    void onUpdateProviderConfig(activeProvider.id, {
+                      routing_sticky_requests: next,
+                    });
+                  }
+                }}
+                className="tr-surface-input w-24 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] tabular-nums"
+              />
+            </div>
+          )}
 
           <ProviderProxySelector
             proxies={proxies}

@@ -224,7 +224,11 @@ impl CustomProviderEngine {
         if legs_pool.len() > 1 {
             match normalize_routing_strategy(&cfg.routing_strategy, "fallback").as_str() {
                 "round-robin" => {
-                    let off = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % legs_pool.len();
+                    let off = tesie_core::sticky_round_robin_offset(
+                        self.rr_cursor.fetch_add(1, Ordering::Relaxed),
+                        legs_pool.len(),
+                        cfg.routing_sticky_requests,
+                    );
                     legs_pool.rotate_left(off);
                 }
                 "random" => {

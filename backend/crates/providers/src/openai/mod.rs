@@ -173,7 +173,11 @@ impl OpenAiEngine {
         if active_conns.len() > 1 {
             match normalize_routing_strategy(&cfg.routing_strategy, "round-robin").as_str() {
                 "round-robin" => {
-                    let off = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % active_conns.len();
+                    let off = tesie_core::sticky_round_robin_offset(
+                        self.rr_cursor.fetch_add(1, Ordering::Relaxed),
+                        active_conns.len(),
+                        cfg.routing_sticky_requests,
+                    );
                     active_conns.rotate_left(off);
                 }
                 "random" => {

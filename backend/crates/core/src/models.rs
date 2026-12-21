@@ -30,6 +30,8 @@ pub enum ProviderKind {
     Antigravity,
     #[serde(rename = "ovh")]
     Ovh,
+    #[serde(rename = "kilocode")]
+    KiloCode,
     #[serde(rename = "openai")]
     OpenAi,
     #[serde(rename = "codex")]
@@ -42,6 +44,7 @@ impl ProviderKind {
             ProviderKind::OpenCodeFree => "opencode",
             ProviderKind::Antigravity => "antigravity",
             ProviderKind::Ovh => "ovh",
+            ProviderKind::KiloCode => "kilocode",
             ProviderKind::OpenAi => "openai",
             ProviderKind::Codex => "codex",
         }
@@ -52,6 +55,7 @@ impl ProviderKind {
             "oc" | "opencode" => Some(ProviderKind::OpenCodeFree),
             "ag" | "antigravity" => Some(ProviderKind::Antigravity),
             "ovh" => Some(ProviderKind::Ovh),
+            "kilocode" | "kilo" | "kc" => Some(ProviderKind::KiloCode),
             "openai" | "oa" => Some(ProviderKind::OpenAi),
             "codex" | "cx" | "chatgpt" => Some(ProviderKind::Codex),
             _ => None,
@@ -337,12 +341,46 @@ pub struct ProviderConfig {
     /// Multi-IP / multi-account / multi-key routing order (`"fallback"` | `"round-robin"` | `"random"`).
     #[serde(default)]
     pub routing_strategy: String,
+    /// Consecutive selections served by one candidate before `round-robin` advances
+    /// (default `1`; clamped `1..=1000`). Ignored by `fallback` / `random`.
+    #[serde(default = "default_routing_sticky_requests")]
+    pub routing_sticky_requests: usize,
     pub updated_at: i64,
+}
+
+pub fn default_routing_sticky_requests() -> usize {
+    1
+}
+
+pub const MIN_ROUTING_STICKY_REQUESTS: usize = 1;
+pub const MAX_ROUTING_STICKY_REQUESTS: usize = 1000;
+
+pub fn normalize_routing_sticky_requests(raw: usize) -> usize {
+    raw.clamp(MIN_ROUTING_STICKY_REQUESTS, MAX_ROUTING_STICKY_REQUESTS)
+}
+
+/// Index offset into a candidate list for `round-robin` routing that keeps
+/// `sticky_requests` consecutive selections on the same candidate before advancing.
+pub fn sticky_round_robin_offset(counter: usize, len: usize, sticky_requests: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (counter / normalize_routing_sticky_requests(sticky_requests)) % len
+}
+
+/// Window duration and max requests per window for anonymous per-IP providers.
+pub fn anonymous_ip_limits_for(provider_id: &str) -> Option<(i64, Option<i64>)> {
+    match provider_id.trim().to_ascii_lowercase().as_str() {
+        "ovh" => Some((60_000, Some(2))),
+        "kilocode" => Some((3_600_000, Some(200))),
+        _ => None,
+    }
 }
 
 pub fn default_routing_strategy_for(provider_id: &str) -> &'static str {
     if provider_id.eq_ignore_ascii_case("opencode")
         || provider_id.eq_ignore_ascii_case("ovh")
+        || provider_id.eq_ignore_ascii_case("kilocode")
         || provider_id.eq_ignore_ascii_case("openai")
         || provider_id.eq_ignore_ascii_case("codex")
     {
@@ -615,3 +653,28 @@ pub struct ModelOverride {
     pub updated_at: i64,
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sticky_round_robin_holds_each_candidate_for_sticky_requests() {
+        let offsets: Vec<usize> = (0..8)
+            .map(|i| sticky_round_robin_offset(i, 4, 2))
+            .collect();
+        assert_eq!(offsets, vec![0, 0, 1, 1, 2, 2, 3, 3]);
+
+        let single: Vec<usize> = (0..4)
+            .map(|i| sticky_round_robin_offset(i, 4, 1))
+            .collect();
+        assert_eq!(single, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn sticky_requests_are_clamped_and_zero_length_is_safe() {
+        assert_eq!(normalize_routing_sticky_requests(0), MIN_ROUTING_STICKY_REQUESTS);
+        assert_eq!(normalize_routing_sticky_requests(99_999), MAX_ROUTING_STICKY_REQUESTS);
+        assert_eq!(sticky_round_robin_offset(7, 0, 3), 0);
+    }
+}

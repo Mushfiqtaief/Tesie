@@ -64,6 +64,76 @@ type CodexAccountFilter = "all" | "cooling" | "ready" | "disabled";
 type QuotaViewMode = "table" | "list";
 type ExportScope = "ready" | "working" | "all";
 
+/** Everything the quota view needs to know about a per-IP provider. */
+type IpPoolSpec = {
+  id: string;
+  name: string;
+  description: string;
+  unitLabel: string;
+  /** Quota rows are namespaced per provider (`<id>:<ip>`) instead of shared with OpenCode. */
+  scoped: boolean;
+  /** Per-IP allowance copy shown on the command bar and quota cards. */
+  windowLabel: string;
+  /** Cooldown recovery verb: anonymous pools are reset outright, OpenCode IPs are re-verified. */
+  resetAction: "reset" | "verify";
+  resetHint: string;
+};
+
+const IP_POOL_SPECS: IpPoolSpec[] = [
+  {
+    id: "opencode",
+    name: "OpenCode Free",
+    description:
+      "Passive-first per-IP quota tracking across the TesieCore global proxy pool with Round-Robin selection and verified cooldown recovery.",
+    unitLabel: "Exit IP",
+    scoped: false,
+    windowLabel: "Window requests",
+    resetAction: "verify",
+    resetHint:
+      "Tests cooling IPs against OpenCode and clears cooldown only when usage is available",
+  },
+  {
+    id: "ovh",
+    name: "OVHcloud",
+    description:
+      "Per-IP rate limit tracking across TesieCore proxy pool (2 requests / 60s sliding window per IP) with automatic cooldown and fast failover.",
+    unitLabel: "Exit IP",
+    scoped: true,
+    windowLabel: "Window (2 req / 60s)",
+    resetAction: "reset",
+    resetHint: "Clears cooldown on all cooling OVH exit IPs",
+  },
+  {
+    id: "kilocode",
+    name: "KiloCode",
+    description:
+      "Per-IP rate limit tracking across the TesieCore proxy pool (200 requests / hour per IP) with automatic cooldown and fast failover.",
+    unitLabel: "Exit IP",
+    scoped: true,
+    windowLabel: "Window (200 req / 1h)",
+    resetAction: "reset",
+    resetHint: "Clears cooldown on all cooling KiloCode exit IPs",
+  },
+];
+
+const SCOPED_IP_POOL_IDS = IP_POOL_SPECS.filter((s) => s.scoped).map((s) => s.id);
+
+function ipQuotasForProvider(
+  ipQuotas: IpQuotaWithProxies[],
+  providerId: string,
+): IpQuotaWithProxies[] {
+  if (SCOPED_IP_POOL_IDS.includes(providerId)) {
+    return ipQuotas.filter(
+      (q) => q.provider_id === providerId || q.ip_key.startsWith(`${providerId}:`),
+    );
+  }
+  return ipQuotas.filter(
+    (q) =>
+      !SCOPED_IP_POOL_IDS.includes(q.provider_id) &&
+      !SCOPED_IP_POOL_IDS.some((id) => q.ip_key.startsWith(`${id}:`)),
+  );
+}
+
 const VIEW_MODE_STORAGE_KEY = "tesie_quota_view_mode";
 const LEGACY_VIEW_MODE_STORAGE_KEY = "tesroute_quota_view_mode";
 
@@ -306,19 +376,12 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
 
   const isAntigravity = hasAntigravityAccounts && selectedProviderId === "antigravity";
   const isCodex = hasCodexAccounts && selectedProviderId === "codex";
-  const isOvh = selectedProviderId === "ovh";
+  const activeIpSpec = IP_POOL_SPECS.find((s) => s.id === selectedProviderId) ?? null;
 
-  const opencodeIpQuotas = useMemo(
-    () => ipQuotas.filter((q) => q.provider_id !== "ovh" && !q.ip_key.startsWith("ovh:")),
-    [ipQuotas],
+  const currentProviderIpQuotas = useMemo(
+    () => ipQuotasForProvider(ipQuotas, selectedProviderId),
+    [ipQuotas, selectedProviderId],
   );
-
-  const ovhIpQuotas = useMemo(
-    () => ipQuotas.filter((q) => q.provider_id === "ovh" || q.ip_key.startsWith("ovh:")),
-    [ipQuotas],
-  );
-
-  const currentProviderIpQuotas = isOvh ? ovhIpQuotas : opencodeIpQuotas;
 
   const { realCoolingCount, realReadyCount } = useMemo(() => {
     let cooling = 0;
@@ -450,17 +513,22 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
     return <QuotaPageSkeleton />;
   }
 
-  const opencodeSummary: ProviderQuotaSummary =
-    providerQuotas.find((p) => p.id === "opencode") ?? {
-      id: "opencode",
-      name: "OpenCode Free",
-      description:
-        "Passive-first per-IP quota tracking across the TesieCore global proxy pool with Round-Robin selection and verified cooldown recovery.",
-      strategy: "ip_pool",
-      unit_label: "Exit IP",
-      active_count: opencodeIpQuotas.filter((q) => q.status !== "cooldown").length,
-      cooling_count: opencodeIpQuotas.filter((q) => q.status === "cooldown").length,
-    };
+  const ipSummaries = new Map<string, ProviderQuotaSummary>();
+  for (const spec of IP_POOL_SPECS) {
+    const quotas = ipQuotasForProvider(ipQuotas, spec.id);
+    ipSummaries.set(
+      spec.id,
+      providerQuotas.find((p) => p.id === spec.id) ?? {
+        id: spec.id,
+        name: spec.name,
+        description: spec.description,
+        strategy: "ip_pool",
+        unit_label: spec.unitLabel,
+        active_count: quotas.filter((q) => q.status !== "cooldown").length,
+        cooling_count: quotas.filter((q) => q.status === "cooldown").length,
+      },
+    );
+  }
 
   const antigravitySummary: ProviderQuotaSummary =
     providerQuotas.find((p) => p.id === "antigravity") ?? {
@@ -486,31 +554,18 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
       cooling_count: codexAccts.filter((a) => a.enabled && isCodexAccountCooling(a, nowMs)).length,
     };
 
-  const ovhSummary: ProviderQuotaSummary =
-    providerQuotas.find((p) => p.id === "ovh") ?? {
-      id: "ovh",
-      name: "OVHcloud",
-      description:
-        "Per-IP rate limit tracking across TesieCore proxy pool (2 requests / 60s sliding window per IP) with automatic cooldown and fast failover.",
-      strategy: "ip_pool",
-      unit_label: "Exit IP",
-      active_count: ovhIpQuotas.filter((q) => q.status !== "cooldown").length,
-      cooling_count: ovhIpQuotas.filter((q) => q.status === "cooldown").length,
-    };
-
-  const providerTabs = [
-    opencodeSummary,
+  const providerTabs: ProviderQuotaSummary[] = [
+    ipSummaries.get("opencode")!,
     ...(hasAntigravityAccounts ? [antigravitySummary] : []),
     ...(hasCodexAccounts ? [codexSummary] : []),
-    ovhSummary,
+    ...IP_POOL_SPECS.filter((s) => s.id !== "opencode").map((s) => ipSummaries.get(s.id)!),
   ];
-  const activeProvider = isAntigravity
-    ? antigravitySummary
-    : isCodex
-      ? codexSummary
-      : isOvh
-        ? ovhSummary
-        : opencodeSummary;
+  const summaryById = new Map(providerTabs.map((p) => [p.id, p]));
+  const activeProvider =
+    summaryById.get(selectedProviderId) ?? summaryById.get("opencode")!;
+  const isAccountView = activeProvider.strategy === "account";
+  const isIpReset = activeIpSpec?.resetAction === "reset";
+  const ipWindowLabel = activeIpSpec?.windowLabel ?? "Window requests";
   const activeCatalogProvider = providers.find((p) => p.id === activeProvider.id);
   const activeProbeEnabled =
     activeCatalogProvider?.config.probe_enabled ??
@@ -747,14 +802,14 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                 </span>{" "}
                 ready
               </span>
-              {(isAntigravity || isCodex ? activeProvider.cooling_count : realCoolingCount) > 0 && (
+              {(isAccountView ? activeProvider.cooling_count : realCoolingCount) > 0 && (
                 <>
                   <span>&middot;</span>
                   <span>
                     <span className="font-mono font-semibold text-[var(--warning)]">
-                      {isAntigravity || isCodex ? activeProvider.cooling_count : realCoolingCount}
+                      {isAccountView ? activeProvider.cooling_count : realCoolingCount}
                     </span>{" "}
-                    {isAntigravity || isCodex ? "cooling" : "queued"}
+                    {isAccountView ? "cooling" : "queued"}
                   </span>
                 </>
               )}
@@ -765,7 +820,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                 className="font-medium text-[var(--text-secondary)] hover:text-[var(--accent)] hover:underline"
                 title={`Configure ${activeProvider.name} routing and proxy settings`}
               >
-                {isAntigravity || isCodex
+                {isAccountView
                   ? `${routingStrategyLabel(
                       activeCatalogProvider?.config.routing_strategy ??
                         activeProvider.routing_strategy ??
@@ -781,10 +836,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {isOvh ? (
+            {activeIpSpec?.scoped ? (
               <div className="hidden sm:inline-flex items-center gap-2 rounded-xl bg-[var(--bg-elevated)] px-3 py-1.5 text-xs text-[var(--text-secondary)]">
                 <span className="h-2 w-2 rounded-full bg-blue-500 shadow-xs" />
-                <span className="font-medium">2 req / 60s per IP</span>
+                <span className="font-medium">{activeIpSpec.windowLabel.replace("Window ", "")} per IP</span>
                 <span className="text-[var(--text-muted)]">·</span>
                 <span className="text-[var(--text-muted)]">Passive tracking & failover</span>
               </div>
@@ -847,20 +902,11 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
               Export
             </Button>
 
-            {isAntigravity ? (
+            {isAccountView ? (
               <Button
                 variant="primary"
                 size="sm"
-                onClick={() => onOpenProviderSettings("antigravity")}
-              >
-                <Plus className="h-4 w-4" />
-                Connect account
-              </Button>
-            ) : isCodex ? (
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => onOpenProviderSettings("codex")}
+                onClick={() => onOpenProviderSettings(activeProvider.id)}
               >
                 <Plus className="h-4 w-4" />
                 Connect account
@@ -873,11 +919,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                   size="sm"
                   disabled={verifyingAll}
                   onClick={() => void handleVerifyResetAll()}
-                  title={
-                    isOvh
-                      ? "Clears cooldown on all cooling OVH exit IPs"
-                      : "Tests cooling IPs against OpenCode and clears cooldown only when usage is available"
-                  }
+                  title={activeIpSpec?.resetHint}
                 >
                   {verifyingAll ? (
                     <Loader2 className="h-4 w-4 animate-spin text-[var(--warning)]" />
@@ -886,7 +928,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                   )}
                   {verifyingAll
                     ? "Resetting…"
-                    : isOvh
+                    : activeIpSpec?.resetAction === "reset"
                       ? `Reset cooling (${realCoolingCount})`
                       : `Verify queued (${realCoolingCount})`}
                 </Button>
@@ -906,8 +948,8 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                   ? "Filter account or model…"
                   : isAntigravity
                     ? "Filter account, NODE, or model…"
-                    : isOvh
-                      ? "Filter OVH IP, NODE, or cooldown reason…"
+                    : activeIpSpec?.scoped
+                      ? `Filter ${activeIpSpec.name} IP, NODE, or cooldown reason…`
                       : "Filter IP, NODE, or cooldown reason…"
               }
               value={search}
@@ -976,13 +1018,13 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                   value: "table",
                   label: "Table",
                   icon: <LayoutGrid className="h-4 w-4" />,
-                  title: isAntigravity || isCodex ? "Grid cards view" : "Table view (4 items per line)",
+                  title: isAccountView ? "Grid cards view" : "Table view (4 items per line)",
                 },
                 {
                   value: "list",
                   label: "List",
                   icon: <List className="h-4 w-4" />,
-                  title: isAntigravity || isCodex ? "Expanded row cards" : "List view (2 items per line)",
+                  title: isAccountView ? "Expanded row cards" : "List view (2 items per line)",
                 },
               ]}
             />
@@ -1529,14 +1571,10 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
             const cooling = q.status === "cooldown";
             const cleanReason = formatCooldownReason(q.last_error);
             const hasCustomCap =
-              isOvh ||
+              activeIpSpec?.scoped ||
               (q.max_requests_per_window && q.max_requests_per_window > 0) ||
               (q.max_tokens_per_window && q.max_tokens_per_window > 0);
-            const displayIp = q.ip_key.startsWith("unprobed:")
-              ? q.ip_key.replace("unprobed:", "")
-              : q.ip_key.startsWith("ovh:")
-                ? q.ip_key.replace("ovh:", "")
-                : q.ip_key;
+            const displayIp = q.ip_key.replace(/^(unprobed:|kilocode:|ovh:)/, "");
             const primaryProxy = q.proxies[0] ?? "Unassigned";
             const extraProxies = Math.max(0, q.proxies.length - 1);
             const usedReqs = q.requests_in_window || q.total_requests;
@@ -1621,14 +1659,18 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                             disabled={isVerifyingThis}
                             onClick={() => void handleVerifyResetSingle(q.ip_key)}
                             className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-amber-400 hover:bg-[var(--bg-elevated)] disabled:opacity-45"
-                            title={isOvh ? "Reset cooldown immediately" : "Verify live OpenCode availability before resetting cooldown"}
+                            title={
+                              isIpReset
+                                ? "Reset cooldown immediately"
+                                : "Verify live OpenCode availability before resetting cooldown"
+                            }
                           >
                             {isVerifyingThis ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" />
                             ) : (
                               <RotateCcw className="h-3.5 w-3.5" />
                             )}
-                            <span>{isVerifyingThis ? "…" : isOvh ? "Reset" : "Verify"}</span>
+                            <span>{isVerifyingThis ? "…" : isIpReset ? "Reset" : "Verify"}</span>
                           </button>
                         )}
                       </div>
@@ -1649,7 +1691,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                     <div className="space-y-1.5 pl-4 pt-0.5">
                       {q.max_requests_per_window ? (
                         <MeterBar
-                          label={isOvh ? "Window (2 req / 60s)" : "Window requests"}
+                          label={ipWindowLabel}
                           used={q.requests_in_window}
                           limit={q.max_requests_per_window}
                           tone="accent"
@@ -1718,8 +1760,12 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                           disabled={isVerifyingThis}
                           onClick={() => void handleVerifyResetSingle(q.ip_key)}
                           className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-amber-400 disabled:opacity-45"
-                          title={isOvh ? "Reset cooldown immediately" : "Verify live OpenCode availability & reset cooldown"}
-                          aria-label={`${isOvh ? "Reset" : "Verify and reset"} ${displayIp}`}
+                          title={
+                            isIpReset
+                              ? "Reset cooldown immediately"
+                              : "Verify live OpenCode availability & reset cooldown"
+                          }
+                          aria-label={`${isIpReset ? "Reset" : "Verify and reset"} ${displayIp}`}
                         >
                           {isVerifyingThis ? (
                             <Loader2 className="h-4 w-4 animate-spin" />
@@ -1749,7 +1795,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                   <div className="space-y-1.5 pl-4 pt-0.5">
                     {q.max_requests_per_window ? (
                       <MeterBar
-                        label={isOvh ? "Window (2 req / 60s)" : "Requests"}
+                        label={ipWindowLabel}
                         used={q.requests_in_window}
                         limit={q.max_requests_per_window}
                         tone="accent"
@@ -1781,7 +1827,13 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
                       onClick={() => void handleVerifyResetSingle(q.ip_key)}
                       className="shrink-0 font-semibold text-amber-400 underline-offset-2 hover:underline disabled:opacity-45"
                     >
-                      {isVerifyingThis ? (isOvh ? "Resetting…" : "Checking…") : isOvh ? "Reset" : "Verify"}
+                      {isVerifyingThis
+                        ? isIpReset
+                          ? "Resetting…"
+                          : "Checking…"
+                        : isIpReset
+                          ? "Reset"
+                          : "Verify"}
                     </button>
                   </div>
                 )}
@@ -1792,7 +1844,7 @@ export const QuotaTrackerView = memo(function QuotaTrackerView({
       )}
       </SwitchPanel>
 
-      {!isAntigravity && !isCodex && filteredIpQuotas.length > visibleIpQuotas.length && (
+      {!isAccountView && filteredIpQuotas.length > visibleIpQuotas.length && (
         <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
           <Button
             variant="secondary"

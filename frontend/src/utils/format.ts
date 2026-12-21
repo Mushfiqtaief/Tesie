@@ -274,6 +274,8 @@ export function providerDisplayName(id: string): string {
       return "Antigravity";
     case "ovh":
       return "OVHcloud";
+    case "kilocode":
+      return "KiloCode";
     case "openai":
       return "OpenAI";
     case "codex":
@@ -295,6 +297,9 @@ export function getProviderLogo(idOrModel: string): string {
   }
   if (lower === "ovh" || lower.startsWith("ovh/")) {
     return "/providers/ovh.png";
+  }
+  if (lower === "kilocode" || lower.startsWith("kilocode/")) {
+    return "/providers/kilocode.png";
   }
   if (lower === "codex" || lower.startsWith("codex/")) {
     return "/providers/codex.png";
@@ -323,12 +328,17 @@ export function getProviderLogo(idOrModel: string): string {
   return "";
 }
 
-export function routingStrategyLabel(strategy?: string | null): string {
+export function routingStrategyLabel(
+  strategy?: string | null,
+  stickyRequests?: number | null,
+): string {
   switch ((strategy || "").trim().toLowerCase()) {
     case "round-robin":
     case "round_robin":
     case "rr":
-      return "Round-Robin";
+      return stickyRequests && stickyRequests > 1
+        ? `Round-Robin · sticky ${stickyRequests}`
+        : "Round-Robin";
     case "random":
     case "rand":
       return "Random";

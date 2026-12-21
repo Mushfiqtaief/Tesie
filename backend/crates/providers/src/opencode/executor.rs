@@ -24,6 +24,7 @@ use tracing::{debug, info, warn};
 use crate::antigravity::AntigravityEngine;
 use crate::codex::CodexEngine;
 use crate::custom::CustomProviderEngine;
+use crate::kilocode::KiloCodeEngine;
 use crate::openai::OpenAiEngine;
 use crate::ovh::OvhEngine;
 
@@ -210,6 +211,7 @@ pub struct OpenCodeEngine {
     antigravity: Arc<AntigravityEngine>,
     custom: Arc<CustomProviderEngine>,
     ovh: Arc<OvhEngine>,
+    kilocode: Arc<KiloCodeEngine>,
     openai: Arc<OpenAiEngine>,
     codex: Arc<CodexEngine>,
     config: OpenCodeConfig,
@@ -235,6 +237,7 @@ impl OpenCodeEngine {
         let antigravity = Arc::new(AntigravityEngine::new(store.clone(), mihomo.clone()));
         let custom = Arc::new(CustomProviderEngine::new(store.clone(), mihomo.clone()));
         let ovh = Arc::new(OvhEngine::new(store.clone(), mihomo.clone()));
+        let kilocode = Arc::new(KiloCodeEngine::new(store.clone(), mihomo.clone()));
         let openai = Arc::new(OpenAiEngine::new(store.clone(), mihomo.clone()));
         let codex = Arc::new(CodexEngine::new(store.clone(), mihomo.clone()));
         Self {
@@ -244,6 +247,7 @@ impl OpenCodeEngine {
             antigravity,
             custom,
             ovh,
+            kilocode,
             openai,
             codex,
             config,
@@ -301,6 +305,10 @@ impl OpenCodeEngine {
 
     pub fn ovh(&self) -> &Arc<OvhEngine> {
         &self.ovh
+    }
+
+    pub fn kilocode(&self) -> &Arc<KiloCodeEngine> {
+        &self.kilocode
     }
 
     pub fn openai(&self) -> &Arc<OpenAiEngine> {
@@ -709,13 +717,20 @@ impl OpenCodeEngine {
             .await?
             .ok_or_else(|| TesRouteError::NotFound(format!("ip quota {ip_key} not found")))?;
 
-        if ip_key.starts_with("ovh:") || existing.provider_id == "ovh" {
+        if ip_key.starts_with("ovh:")
+            || existing.provider_id == "ovh"
+            || ip_key.starts_with("kilocode:")
+            || existing.provider_id == "kilocode"
+        {
             let reset_q = self.store.quotas().reset_ip_quota(ip_key, now).await?;
             return Ok(VerifiedQuotaResetResult {
                 ip_key: ip_key.to_string(),
                 reset: true,
                 available: true,
-                message: format!("Reset OVH rate limit and cooldown for {ip_key}"),
+                message: format!(
+                    "Reset {} rate limit and cooldown for {ip_key}",
+                    existing.provider_id
+                ),
                 quota: Some(reset_q),
             });
         }
@@ -850,13 +865,15 @@ impl OpenCodeEngine {
             .map(|q| q.quota.ip_key)
             .collect();
 
-        let mut ovh_reset = 0;
-        if let Ok(ovh_cfg) = self.store.provider_configs().get_or_default("ovh").await {
-            if let Ok(ovh_quotas) = self.store.quotas().list_ip_quotas_for_config(&ovh_cfg).await {
-                for q in ovh_quotas {
-                    if q.quota.status == IpQuotaStatus::Cooldown {
-                        let _ = self.store.quotas().reset_ip_quota(&q.quota.ip_key, now_ms()).await;
-                        ovh_reset += 1;
+        let mut anonymous_reset = 0;
+        for provider_id in ["ovh", "kilocode"] {
+            if let Ok(cfg) = self.store.provider_configs().get_or_default(provider_id).await {
+                if let Ok(quotas) = self.store.quotas().list_ip_quotas_for_config(&cfg).await {
+                    for q in quotas {
+                        if q.quota.status == IpQuotaStatus::Cooldown {
+                            let _ = self.store.quotas().reset_ip_quota(&q.quota.ip_key, now_ms()).await;
+                            anonymous_reset += 1;
+                        }
                     }
                 }
             }
@@ -864,8 +881,8 @@ impl OpenCodeEngine {
 
         if cooling_ips.is_empty() {
             return Ok(VerifiedBatchResetResult {
-                checked: ovh_reset,
-                reset: ovh_reset,
+                checked: anonymous_reset,
+                reset: anonymous_reset,
                 still_cooling: 0,
                 unhealthy: 0,
             });
@@ -925,8 +942,8 @@ impl OpenCodeEngine {
             }
         }
 
-        checked += ovh_reset;
-        reset += ovh_reset;
+        checked += anonymous_reset;
+        reset += anonymous_reset;
 
         Ok(VerifiedBatchResetResult {
             checked,
@@ -946,6 +963,7 @@ impl OpenCodeEngine {
         out.extend(self.antigravity.active_requests_snapshot());
         out.extend(self.custom.active_requests_snapshot());
         out.extend(self.ovh.active_requests_snapshot());
+        out.extend(self.kilocode.active_requests_snapshot());
         out.extend(self.openai.active_requests_snapshot());
         out.extend(self.codex.active_requests_snapshot());
         out
@@ -963,6 +981,7 @@ impl OpenCodeEngine {
         let (ag_last_ts, ag_err_ts) = self.antigravity.recent_signals();
         let (cu_last, cu_err) = self.custom.recent_signals();
         let (ovh_last, ovh_err) = self.ovh.recent_signals();
+        let (kilo_last, kilo_err) = self.kilocode.recent_signals();
         let (oa_last, oa_err) = self.openai.recent_signals();
         let (cx_last, cx_err) = self.codex.recent_signals();
 
@@ -983,6 +1002,9 @@ impl OpenCodeEngine {
         if let Some(x) = ovh_last {
             last_candidates.push(x);
         }
+        if let Some(x) = kilo_last {
+            last_candidates.push(x);
+        }
         if let Some(x) = oa_last {
             last_candidates.push(x);
         }
@@ -1001,6 +1023,9 @@ impl OpenCodeEngine {
             err_candidates.push(x);
         }
         if let Some(x) = ovh_err {
+            err_candidates.push(x);
+        }
+        if let Some(x) = kilo_err {
             err_candidates.push(x);
         }
         if let Some(x) = oa_err {
@@ -1031,6 +1056,9 @@ impl OpenCodeEngine {
         }
         if provider == ProviderKind::Ovh {
             return self.ovh.execute_chat(req, parsed).await;
+        }
+        if provider == ProviderKind::KiloCode {
+            return self.kilocode.execute_chat(req, parsed).await;
         }
         if provider == ProviderKind::OpenAi {
             return self.openai.execute_chat(req, parsed).await;

@@ -553,6 +553,7 @@ export interface ProviderQuotaSummary {
   strategy: QuotaStrategy;
   selection_strategy?: string;
   routing_strategy?: RoutingStrategy | string;
+  routing_sticky_requests?: number;
   unit_label: string;
   active_count: number;
   cooling_count: number;
@@ -582,6 +583,7 @@ export interface ProviderConfig {
   probe_enabled?: boolean;
   probe_interval_sec?: number;
   routing_strategy?: RoutingStrategy | string;
+  routing_sticky_requests?: number;
   updated_at: number;
 }
 
@@ -597,6 +599,7 @@ export interface UpdateProviderConfigPayload {
   probe_enabled?: boolean;
   probe_interval_sec?: number;
   routing_strategy?: RoutingStrategy | string;
+  routing_sticky_requests?: number;
 }
 
 export interface CustomProvider {
@@ -680,6 +683,7 @@ export interface ProviderCatalogItem {
   config: ProviderConfig;
   selection_strategy: RoutingStrategy | string;
   routing_strategy?: RoutingStrategy | string;
+  routing_sticky_requests?: number;
   quota_tracking: "per_ip" | "per_account" | "api_key" | "per_key" | string;
   quota_refresh_interval_sec: number;
   proxy_test_interval_sec: number;

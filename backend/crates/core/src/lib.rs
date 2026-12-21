@@ -9,9 +9,9 @@ pub mod token_saver;
 pub use cache::MemoryCache;
 pub use catalog::{
     antigravity_quota_short_name, canonical_antigravity_model, curated_models_for_provider,
-    display_name_for_model, is_excluded_antigravity_model_key, is_opencode_free_tier_model,
-    model_level_capabilities, parse_model_spec, target_format, CatalogModel, ParsedModel,
-    THINKING_LEVEL_NAMES,
+    display_name_for_model, is_excluded_antigravity_model_key, is_kilocode_anonymous_model_id,
+    is_kilocode_model, is_opencode_free_tier_model, model_level_capabilities, parse_model_spec,
+    target_format, CatalogModel, ParsedModel, THINKING_LEVEL_NAMES,
 };
 pub use error::{extract_clean_context_message, is_context_length_error, Result, TesRouteError};
 pub use logfile::{LogFile, LogFileWriter};
@@ -20,7 +20,9 @@ pub use system_log::{
     SystemLogLayer, SystemLogSummary,
 };
 pub use models::{
-    default_routing_strategy_for, normalize_routing_strategy, AntigravityMitmConfig,
+    anonymous_ip_limits_for, default_routing_sticky_requests, default_routing_strategy_for,
+    normalize_routing_sticky_requests, normalize_routing_strategy, sticky_round_robin_offset,
+    AntigravityMitmConfig,
     AntigravityModelQuotaEntry, AntigravityPoolWindow, AntigravityQuotaSnapshot, ApiKeyRecord,
     BridgeEvent, BridgeStats, CodexModelQuotaEntry, CodexQuotaSnapshot, CodexWindowQuota,
     ComboRecord, CustomProvider, GatewaySettings, IpCandidate, IpQuota, IpQuotaStatus,

@@ -175,6 +175,8 @@ export const MultimodalBridgeView = memo(function MultimodalBridgeView({
       ? "antigravity"
       : transcriberModelClean.startsWith("ovh/")
       ? "ovh"
+      : transcriberModelClean.startsWith("kilocode/")
+      ? "kilocode"
       : transcriberModelClean.startsWith("lf/")
       ? "cp-lf"
       : "opencode";
@@ -183,6 +185,8 @@ export const MultimodalBridgeView = memo(function MultimodalBridgeView({
       ? "antigravity"
       : targetModelClean.startsWith("ovh/")
       ? "ovh"
+      : targetModelClean.startsWith("kilocode/")
+      ? "kilocode"
       : targetModelClean.startsWith("lf/")
       ? "cp-lf"
       : "opencode";

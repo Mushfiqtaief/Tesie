@@ -595,6 +595,14 @@ async fn handle_antigravity_fetch_available_models(
             format!("OVH: {}", m.name),
         );
     }
+    for m in tesie_core::curated_models_for_provider(tesie_core::ProviderKind::KiloCode) {
+        add(
+            &mut models_map,
+            &mut model_ids,
+            format!("kilocode/{}", m.id),
+            format!("KiloCode: {}", m.name),
+        );
+    }
     for m in tesie_core::curated_models_for_provider(tesie_core::ProviderKind::OpenCodeFree) {
         add(
             &mut models_map,
@@ -762,6 +770,7 @@ fn normalize_antigravity_request_to_openai(
         let has_explicit_prefix = clean_model_str.starts_with("antigravity/")
             || clean_model_str.starts_with("oc/")
             || clean_model_str.starts_with("ovh/")
+            || clean_model_str.starts_with("kilocode/")
             || clean_model_str.starts_with("combo/");
         if resolved_target.is_none()
             && !has_explicit_prefix
@@ -778,6 +787,7 @@ fn normalize_antigravity_request_to_openai(
         if clean_model_str.starts_with("antigravity/")
             || clean_model_str.starts_with("oc/")
             || clean_model_str.starts_with("ovh/")
+            || clean_model_str.starts_with("kilocode/")
             || clean_model_str.starts_with("combo/")
         {
             clean_model_str.to_string()

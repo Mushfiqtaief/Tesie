@@ -1303,12 +1303,14 @@ async fn list_ip_quotas(
         probe_enabled: false,
         probe_interval_sec: 60,
         routing_strategy: "round-robin".into(),
+        routing_sticky_requests: 1,
         updated_at: now,
     };
 
-    let (oc_cfg_res, ovh_cfg_res, full_pool_res) = tokio::join!(
+    let (oc_cfg_res, ovh_cfg_res, kilocode_cfg_res, full_pool_res) = tokio::join!(
         async { state.store.provider_configs().get_or_default("opencode").await },
         async { state.store.provider_configs().get_or_default("ovh").await },
+        async { state.store.provider_configs().get_or_default("kilocode").await },
         async { state.store.proxies().list_proxies_lean().await },
     );
     let oc_cfg = oc_cfg_res.map_err(err_resp)?;
@@ -1317,7 +1319,11 @@ async fn list_ip_quotas(
 
     let oc_pool = proxies_for_cfg(&full_pool, &oc_cfg);
     let ovh_pool = proxies_for_cfg(&full_pool, &ovh_cfg);
-    let (oc_quotas_res, ovh_quotas_res) = tokio::join!(
+    let kilocode_cfg = kilocode_cfg_res.ok();
+    let kilocode_pool = kilocode_cfg
+        .as_ref()
+        .map(|cfg| proxies_for_cfg(&full_pool, cfg));
+    let (oc_quotas_res, ovh_quotas_res, kilocode_quotas_res) = tokio::join!(
         async {
             state
                 .store
@@ -1332,10 +1338,24 @@ async fn list_ip_quotas(
                 .list_ip_quotas_for_config_with_proxies(&ovh_cfg, ovh_pool, now)
                 .await
         },
+        async {
+            match (kilocode_cfg.as_ref(), kilocode_pool) {
+                (Some(cfg), Some(pool)) => state
+                    .store
+                    .quotas()
+                    .list_ip_quotas_for_config_with_proxies(cfg, pool, now)
+                    .await
+                    .ok(),
+                _ => None,
+            }
+        },
     );
     let mut all_quotas = oc_quotas_res.map_err(err_resp)?;
     if let Ok(ovh_quotas) = ovh_quotas_res {
         all_quotas.extend(ovh_quotas);
+    }
+    if let Some(kilocode_quotas) = kilocode_quotas_res {
+        all_quotas.extend(kilocode_quotas);
     }
 
     // Whole-set counters so the UI never needs every row to show a total.
@@ -2023,6 +2043,7 @@ async fn get_topology(
         oc_cfg_res,
         ag_cfg_res,
         ovh_cfg_res,
+        kilocode_cfg_res,
         openai_cfg_res,
         codex_cfg_res,
         usage_res,
@@ -2038,6 +2059,7 @@ async fn get_topology(
         async { state.store.provider_configs().get_or_default("opencode").await },
         async { state.store.provider_configs().get_or_default("antigravity").await },
         async { state.store.provider_configs().get_or_default("ovh").await },
+        async { state.store.provider_configs().get_or_default("kilocode").await },
         async { state.store.provider_configs().get_or_default("openai").await },
         async { state.store.provider_configs().get_or_default("codex").await },
         async { state.store.usage().summarize_usage_for_period("24h", 15).await },
@@ -2067,8 +2089,10 @@ async fn get_topology(
         probe_enabled: false,
         probe_interval_sec: 60,
         routing_strategy: "round-robin".into(),
+        routing_sticky_requests: 1,
         updated_at: now_ts,
     });
+    let kilocode_cfg = kilocode_cfg_res.map_err(err_resp)?;
     let openai_cfg = openai_cfg_res.map_err(err_resp)?;
     let codex_cfg = codex_cfg_res.map_err(err_resp)?;
     let usage = usage_res.map_err(err_resp)?;
@@ -2081,7 +2105,9 @@ async fn get_topology(
     // Reuse the pool already loaded above instead of scanning all proxies again.
     let oc_pool = proxies_for_cfg(&proxies, &oc_cfg);
     let ovh_pool = proxies_for_cfg(&proxies, &ovh_cfg);
-    let (quotas_res, ovh_cands_res) = tokio::join!(
+    let kilocode_pool = proxies_for_cfg(&proxies, &kilocode_cfg);
+    let kilocode_total = kilocode_pool.len();
+    let (quotas_res, ovh_cands_res, kilocode_cands_res) = tokio::join!(
         async {
             state
                 .store
@@ -2102,9 +2128,31 @@ async fn get_topology(
                 })
                 .await
         },
+        async {
+            state
+                .store
+                .quotas()
+                .select_healthy_rate_limited_candidates_with_proxies(
+                    "kilocode",
+                    3_600_000,
+                    Some(200),
+                    now_ts,
+                    &kilocode_cfg,
+                    kilocode_pool,
+                    |p| {
+                        mihomo_states
+                            .as_ref()
+                            .and_then(|m| m.get(&p.name))
+                            .map(|s| s.alive)
+                            .unwrap_or(p.alive)
+                    },
+                )
+                .await
+        },
     );
     let quotas = quotas_res.map_err(err_resp)?;
     let ovh_cands = ovh_cands_res.unwrap_or_default();
+    let kilocode_cands = kilocode_cands_res.unwrap_or_default();
 
     let active_ips = quotas
         .iter()
@@ -2206,6 +2254,26 @@ async fn get_topology(
         "avg_tokens_per_sec": ovh_usage.map(|x| x.avg_tokens_per_sec).unwrap_or(0.0)
     }));
 
+    let kilocode_usage = usage.by_provider.iter().find(|p| p.provider_id == "kilocode");
+    let kilocode_active = kilocode_cands.len();
+    let kilocode_cooling = kilocode_total.saturating_sub(kilocode_active);
+
+    providers.push(json!({
+        "id": "kilocode",
+        "name": "KiloCode",
+        "color": "#FACC15",
+        "logo": "/providers/kilocode.png",
+        "enabled": kilocode_cfg.enabled,
+        "quota_strategy": "ip_pool",
+        "selection_strategy": normalize_routing_strategy(&kilocode_cfg.routing_strategy, default_routing_strategy_for("kilocode")),
+        "proxy_mode": kilocode_cfg.proxy_mode,
+        "active_units": kilocode_active,
+        "cooling_units": kilocode_cooling,
+        "total_requests": kilocode_usage.map(|x| x.total_requests).unwrap_or(0),
+        "total_tokens": kilocode_usage.map(|x| x.total_tokens).unwrap_or(0),
+        "avg_tokens_per_sec": kilocode_usage.map(|x| x.avg_tokens_per_sec).unwrap_or(0.0)
+    }));
+
     let openai_usage = usage.by_provider.iter().find(|p| p.provider_id == "openai");
     let openai_active = openai_conns
         .iter()
@@ -2282,6 +2350,7 @@ async fn get_topology(
                 probe_enabled: false,
                 probe_interval_sec: 30,
                 routing_strategy: "fallback".into(),
+                routing_sticky_requests: 1,
                 updated_at: cp.updated_at,
             });
         let cp_usage = usage.by_provider.iter().find(|p| p.provider_id == cp.id);
@@ -2350,6 +2419,7 @@ async fn get_provider_quotas(
         probe_enabled: false,
         probe_interval_sec: 60,
         routing_strategy: "round-robin".into(),
+        routing_sticky_requests: 1,
         updated_at: now,
     };
 
@@ -2357,6 +2427,7 @@ async fn get_provider_quotas(
         oc_cfg_res,
         ag_cfg_res,
         ovh_cfg_res,
+        kilocode_cfg_res,
         codex_cfg_res,
         full_pool_res,
         ag_accounts_res,
@@ -2368,6 +2439,7 @@ async fn get_provider_quotas(
         async { state.store.provider_configs().get_or_default("opencode").await },
         async { state.store.provider_configs().get_or_default("antigravity").await },
         async { state.store.provider_configs().get_or_default("ovh").await },
+        async { state.store.provider_configs().get_or_default("kilocode").await },
         async { state.store.provider_configs().get_or_default("codex").await },
         async { state.store.proxies().list_proxies_lean().await },
         state.engine.antigravity().list_accounts_with_partitions(),
@@ -2380,6 +2452,7 @@ async fn get_provider_quotas(
     let oc_cfg = oc_cfg_res.map_err(err_resp)?;
     let ag_cfg = ag_cfg_res.map_err(err_resp)?;
     let ovh_cfg = ovh_cfg_res.unwrap_or_else(|_| default_ovh());
+    let kilocode_cfg = kilocode_cfg_res.map_err(err_resp)?;
     let full_pool = full_pool_res.map_err(err_resp)?;
     let ag_accounts = ag_accounts_res.unwrap_or_default();
     let codex_accounts = codex_accounts_res.unwrap_or_default();
@@ -2387,8 +2460,10 @@ async fn get_provider_quotas(
     let oc_proxies = proxies_for_cfg(&full_pool, &oc_cfg);
     let ovh_proxies = proxies_for_cfg(&full_pool, &ovh_cfg);
     let ovh_total = ovh_proxies.len();
+    let kilocode_proxies = proxies_for_cfg(&full_pool, &kilocode_cfg);
+    let kilocode_total = kilocode_proxies.len();
 
-    let (quotas_res, ovh_cands_res) = tokio::join!(
+    let (quotas_res, ovh_cands_res, kilocode_cands_res) = tokio::join!(
         async {
             state
                 .store
@@ -2403,9 +2478,25 @@ async fn get_provider_quotas(
                 .select_healthy_ovh_candidates_with_proxies(now, &ovh_cfg, ovh_proxies, |_| true)
                 .await
         },
+        async {
+            state
+                .store
+                .quotas()
+                .select_healthy_rate_limited_candidates_with_proxies(
+                    "kilocode",
+                    3_600_000,
+                    Some(200),
+                    now,
+                    &kilocode_cfg,
+                    kilocode_proxies,
+                    |_| true,
+                )
+                .await
+        },
     );
     let quotas = quotas_res.map_err(err_resp)?;
     let ovh_cands = ovh_cands_res.unwrap_or_default();
+    let kilocode_cands = kilocode_cands_res.unwrap_or_default();
 
     let oc_active = quotas
         .iter()
@@ -2445,6 +2536,7 @@ async fn get_provider_quotas(
         "strategy": "ip_pool",
         "selection_strategy": oc_strategy,
         "routing_strategy": oc_strategy,
+        "routing_sticky_requests": oc_cfg.routing_sticky_requests,
         "unit_label": "Exit IP",
         "active_count": oc_active,
         "cooling_count": oc_cooling,
@@ -2469,6 +2561,7 @@ async fn get_provider_quotas(
             "strategy": "account",
             "selection_strategy": ag_strategy,
             "routing_strategy": ag_strategy,
+            "routing_sticky_requests": ag_cfg.routing_sticky_requests,
             "unit_label": "Account",
             "active_count": ag_active,
             "cooling_count": ag_cooling,
@@ -2498,6 +2591,7 @@ async fn get_provider_quotas(
         "strategy": "ip_pool",
         "selection_strategy": ovh_strategy,
         "routing_strategy": ovh_strategy,
+        "routing_sticky_requests": ovh_cfg.routing_sticky_requests,
         "unit_label": "Exit IP",
         "active_count": ovh_active,
         "cooling_count": ovh_cooling,
@@ -2507,6 +2601,37 @@ async fn get_provider_quotas(
         "window_duration_ms": ovh_cfg.window_duration_ms,
         "default_max_requests": ovh_cfg.max_requests_per_window,
         "default_max_tokens": ovh_cfg.max_tokens_per_window,
+        "probe_enabled": false,
+        "probe_interval_sec": 60,
+        "probe_status": json!({ "status": "idle" }),
+        "refresh_interval_sec": 60,
+        "refreshed_at": now
+    }));
+
+    let kilocode_strategy = normalize_routing_strategy(
+        &kilocode_cfg.routing_strategy,
+        default_routing_strategy_for("kilocode"),
+    );
+    let kilocode_active = kilocode_cands.len();
+    let kilocode_cooling = kilocode_total.saturating_sub(kilocode_active);
+
+    providers.push(json!({
+        "id": "kilocode",
+        "name": "KiloCode",
+        "description": "Per-IP rate tracking across proxy pool (200 requests/hour per IP) with automatic cooldown and rolling 1h windows.",
+        "strategy": "ip_pool",
+        "selection_strategy": kilocode_strategy,
+        "routing_strategy": kilocode_strategy,
+        "routing_sticky_requests": kilocode_cfg.routing_sticky_requests,
+        "unit_label": "Exit IP",
+        "active_count": kilocode_active,
+        "cooling_count": kilocode_cooling,
+        "probed_count": kilocode_total,
+        "quotas_count": kilocode_total,
+        "proxy_mode": kilocode_cfg.proxy_mode,
+        "window_duration_ms": kilocode_cfg.window_duration_ms,
+        "default_max_requests": kilocode_cfg.max_requests_per_window,
+        "default_max_tokens": kilocode_cfg.max_tokens_per_window,
         "probe_enabled": false,
         "probe_interval_sec": 60,
         "probe_status": json!({ "status": "idle" }),
@@ -2529,6 +2654,7 @@ async fn get_provider_quotas(
                 probe_enabled: true,
                 probe_interval_sec: 60,
                 routing_strategy: "round-robin".into(),
+                routing_sticky_requests: 1,
                 updated_at: now,
             });
         let codex_strategy = normalize_routing_strategy(
@@ -2551,6 +2677,7 @@ async fn get_provider_quotas(
             "strategy": "account",
             "selection_strategy": codex_strategy,
             "routing_strategy": codex_strategy,
+            "routing_sticky_requests": codex_cfg.routing_sticky_requests,
             "unit_label": "Account",
             "active_count": codex_active,
             "cooling_count": codex_cooling,
@@ -2585,6 +2712,7 @@ async fn list_providers(
         oc_cfg_res,
         ag_cfg_res,
         ovh_cfg_res,
+        kilocode_cfg_res,
         openai_cfg_res,
         codex_cfg_res,
         mihomo_states_res,
@@ -2598,6 +2726,7 @@ async fn list_providers(
         async { state.store.provider_configs().get_or_default("opencode").await },
         async { state.store.provider_configs().get_or_default("antigravity").await },
         async { state.store.provider_configs().get_or_default("ovh").await },
+        async { state.store.provider_configs().get_or_default("kilocode").await },
         async { state.store.provider_configs().get_or_default("openai").await },
         async { state.store.provider_configs().get_or_default("codex").await },
         state.mihomo.fetch_proxy_states(),
@@ -2617,6 +2746,7 @@ async fn list_providers(
     let oc_cfg = oc_cfg_res.map_err(err_resp)?;
     let ag_cfg = ag_cfg_res.map_err(err_resp)?;
     let ovh_cfg = ovh_cfg_res.map_err(err_resp)?;
+    let kilocode_cfg = kilocode_cfg_res.map_err(err_resp)?;
     let openai_cfg = openai_cfg_res.map_err(err_resp)?;
     let codex_cfg = codex_cfg_res.map_err(err_resp)?;
     let mihomo_states = mihomo_states_res.ok();
@@ -2637,6 +2767,7 @@ async fn list_providers(
     let oc_proxies = proxies_for_cfg(&full_pool, &oc_cfg);
     let ag_proxies = proxies_for_cfg(&full_pool, &ag_cfg);
     let ovh_proxies = proxies_for_cfg(&full_pool, &ovh_cfg);
+    let kilocode_proxies = proxies_for_cfg(&full_pool, &kilocode_cfg);
     let openai_proxies = proxies_for_cfg(&full_pool, &openai_cfg);
     let codex_proxies = proxies_for_cfg(&full_pool, &codex_cfg);
     let quotas = state
@@ -2732,6 +2863,7 @@ async fn list_providers(
             "config": oc_cfg,
             "selection_strategy": oc_strategy,
             "routing_strategy": oc_strategy,
+            "routing_sticky_requests": oc_cfg.routing_sticky_requests,
             "quota_tracking": "per_ip",
             "quota_refresh_interval_sec": oc_cfg.probe_interval_sec,
             "proxy_test_interval_sec": settings.proxy_test_interval_sec,
@@ -2757,6 +2889,7 @@ async fn list_providers(
             "config": ag_cfg,
             "selection_strategy": ag_strategy,
             "routing_strategy": ag_strategy,
+            "routing_sticky_requests": ag_cfg.routing_sticky_requests,
             "quota_tracking": "per_account",
             "quota_refresh_interval_sec": ag_cfg.probe_interval_sec,
             "proxy_test_interval_sec": settings.proxy_test_interval_sec,
@@ -2795,6 +2928,7 @@ async fn list_providers(
         "config": ovh_cfg,
         "selection_strategy": ovh_strategy,
         "routing_strategy": ovh_strategy,
+        "routing_sticky_requests": ovh_cfg.routing_sticky_requests,
         "quota_tracking": "per_ip",
         "quota_refresh_interval_sec": 60,
         "proxy_test_interval_sec": settings.proxy_test_interval_sec,
@@ -2806,6 +2940,50 @@ async fn list_providers(
         "total_units": ovh_proxies.len(),
         "refreshed_at": now,
         "models": ovh_models
+    }));
+
+    let (kilocode_healthy, kilocode_unhealthy) = count_health(&kilocode_proxies);
+    let kilocode_strategy = normalize_routing_strategy(
+        &kilocode_cfg.routing_strategy,
+        default_routing_strategy_for("kilocode"),
+    );
+    let kilocode_models: Vec<String> = all_models
+        .iter()
+        .filter(|m| m.owned_by == "kilocode")
+        .map(|m| {
+            if m.id.contains('/') {
+                m.id.clone()
+            } else {
+                format!("kilocode/{}", m.id)
+            }
+        })
+        .collect();
+
+    providers.push(json!({
+        "id": "kilocode",
+        "name": "KiloCode",
+        "prefix": "kilocode",
+        "category": "free",
+        "is_custom": false,
+        "auth_type": "none",
+        "logo": "/providers/kilocode.png",
+        "color": "#FACC15",
+        "description": "Zero-key KiloCode anonymous gateway with 200 requests per hour per IP, free/stealth model routing, proxy pool load balancing, and rate limit database caching.",
+        "config": kilocode_cfg,
+        "selection_strategy": kilocode_strategy,
+        "routing_strategy": kilocode_strategy,
+        "routing_sticky_requests": kilocode_cfg.routing_sticky_requests,
+        "quota_tracking": "per_ip",
+        "quota_refresh_interval_sec": 60,
+        "proxy_test_interval_sec": settings.proxy_test_interval_sec,
+        "health_source": "tesie-core",
+        "healthy_proxies": kilocode_healthy,
+        "unhealthy_proxies": kilocode_unhealthy,
+        "active_units": kilocode_healthy,
+        "cooling_units": 0,
+        "total_units": kilocode_proxies.len(),
+        "refreshed_at": now,
+        "models": kilocode_models
     }));
 
     let (openai_healthy, openai_unhealthy) = count_health(&openai_proxies);
@@ -2856,6 +3034,7 @@ async fn list_providers(
         "config": openai_cfg,
         "selection_strategy": openai_strategy,
         "routing_strategy": openai_strategy,
+        "routing_sticky_requests": openai_cfg.routing_sticky_requests,
         "quota_tracking": "per_key",
         "quota_refresh_interval_sec": openai_cfg.probe_interval_sec,
         "proxy_test_interval_sec": settings.proxy_test_interval_sec,
@@ -2909,6 +3088,7 @@ async fn list_providers(
         "config": codex_cfg,
         "selection_strategy": codex_strategy,
         "routing_strategy": codex_strategy,
+        "routing_sticky_requests": codex_cfg.routing_sticky_requests,
         "quota_tracking": "per_account",
         "quota_refresh_interval_sec": 60,
         "proxy_test_interval_sec": settings.proxy_test_interval_sec,
@@ -2978,6 +3158,7 @@ async fn list_providers(
             "config": cp_cfg,
             "selection_strategy": cp_strategy,
             "routing_strategy": cp_strategy,
+            "routing_sticky_requests": cp_cfg.routing_sticky_requests,
             "quota_tracking": "api_key",
             "quota_refresh_interval_sec": cp_cfg.probe_interval_sec,
             "proxy_test_interval_sec": settings.proxy_test_interval_sec,
@@ -3004,7 +3185,7 @@ async fn update_provider_config(
     Path(id): Path<String>,
     Json(input): Json<UpdateProviderConfigInput>,
 ) -> std::result::Result<Json<Value>, Response> {
-    let custom_match = if id != "opencode" && id != "antigravity" && id != "ovh" && id != "openai" && id != "codex" {
+    let custom_match = if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" {
         state
             .store
             .custom_providers()
@@ -3015,7 +3196,7 @@ async fn update_provider_config(
         None
     };
 
-    if id != "opencode" && id != "antigravity" && id != "ovh" && id != "openai" && id != "codex" && custom_match.is_none() {
+    if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" && custom_match.is_none() {
         return Err(err_resp(TesRouteError::NotFound(format!(
             "provider '{id}' not found"
         ))));
@@ -3052,7 +3233,7 @@ async fn update_provider_config(
 async fn ensure_provider_exists(state: &AdminState, id: &str) -> std::result::Result<(), Response> {
     if matches!(
         id,
-        "opencode" | "antigravity" | "ovh" | "openai" | "codex"
+        "opencode" | "antigravity" | "ovh" | "kilocode" | "openai" | "codex"
     ) {
         return Ok(());
     }
@@ -3134,7 +3315,7 @@ async fn test_provider(
     State(state): State<AdminState>,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, Response> {
-    let custom_match = if id != "opencode" && id != "antigravity" && id != "ovh" && id != "openai" && id != "codex" {
+    let custom_match = if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" {
         state
             .store
             .custom_providers()
@@ -3145,7 +3326,7 @@ async fn test_provider(
         None
     };
 
-    if id != "opencode" && id != "antigravity" && id != "ovh" && id != "openai" && id != "codex" && custom_match.is_none() {
+    if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" && custom_match.is_none() {
         return Err(err_resp(TesRouteError::NotFound(format!(
             "provider '{id}' not found"
         ))));
@@ -3165,6 +3346,65 @@ async fn test_provider(
             "latency_ms": 0,
             "message": "Provider is currently disabled"
         })));
+    }
+
+    if id == "kilocode" {
+        let cands = state
+            .store
+            .quotas()
+            .select_healthy_candidates_for_config(started, &cfg, |p| p.alive)
+            .await
+            .map_err(err_resp)?;
+        let Some(first) = cands.first() else {
+            return Ok(Json(json!({
+                "ok": false,
+                "provider_id": id,
+                "latency_ms": now_ms() - started,
+                "message": "No healthy active exit IPs available for KiloCode"
+            })));
+        };
+
+        let resp = state
+            .mihomo
+            .relay(RelayRequest {
+                target_url: tesie_providers::kilocode::KILOCODE_MODELS_URL.to_string(),
+                proxy_name: first.proxy.name.clone(),
+                method: "GET".to_string(),
+                fingerprint: "opencode".to_string(),
+                timeout_ms: 10000,
+                upstream_authorization: Some("Bearer anonymous".to_string()),
+                headers: vec![
+                    ("Accept".into(), "application/json".into()),
+                    ("User-Agent".into(), "opencode-kilo-provider".into()),
+                    ("X-KILOCODE-EDITORNAME".into(), "Kilo CLI".into()),
+                ],
+                body: Bytes::new(),
+            })
+            .await;
+
+        let latency = (now_ms() - started).max(1);
+        return match resp {
+            Ok(r) if r.status().is_success() => Ok(Json(json!({
+                "ok": true,
+                "provider_id": id,
+                "proxy": first.proxy.name,
+                "egress_ip": first.proxy.ip,
+                "latency_ms": latency,
+                "message": format!("Reachable via {} ({}ms, KiloCode gateway live)", first.proxy.name, latency)
+            }))),
+            Ok(r) => Ok(Json(json!({
+                "ok": false,
+                "provider_id": id,
+                "latency_ms": latency,
+                "message": format!("KiloCode upstream returned HTTP {}", r.status().as_u16())
+            }))),
+            Err(e) => Ok(Json(json!({
+                "ok": false,
+                "provider_id": id,
+                "latency_ms": latency,
+                "message": e.to_string()
+            }))),
+        };
     }
 
     if id == "ovh" {
@@ -3514,6 +3754,20 @@ async fn fetch_provider_models_handler(
                 "status": "ok",
                 "provider": "ovh",
                 "name": "OVHcloud AI Endpoints",
+                "count": count,
+                "models": live,
+            })))
+        }
+        "kilocode" => {
+            let live = state
+                .catalog
+                .force_fetch_live_kilocode(Some(&state.mihomo))
+                .await;
+            let count = live.len();
+            Ok(Json(json!({
+                "status": "ok",
+                "provider": "kilocode",
+                "name": "KiloCode",
                 "count": count,
                 "models": live,
             })))

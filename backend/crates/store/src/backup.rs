@@ -257,6 +257,7 @@ impl BackupRepo {
                         probe_enabled: Some(pc.probe_enabled),
                         probe_interval_sec: Some(pc.probe_interval_sec),
                         routing_strategy: Some(pc.routing_strategy),
+                        routing_sticky_requests: Some(pc.routing_sticky_requests),
                     },
                 )
                 .await?;
