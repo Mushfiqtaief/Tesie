@@ -1216,6 +1216,47 @@ impl OpenCodeEngine {
         }
     }
 
+    /// Cooldown for a quota-walled exit: the upstream `Retry-After` hint when
+    /// present (bounded to the probe interval .. 24h so a huge hint cannot
+    /// park an exit for a day), else the configured probe interval.
+    fn quota_cooldown_ms(
+        headers: Option<&HeaderMap>,
+        body: &str,
+        probe_interval_sec: i64,
+    ) -> i64 {
+        let base_ms = probe_interval_sec.clamp(5, 86_400) * 1000;
+        let hinted = headers
+            .and_then(|h| parse_reset_ms(h, body))
+            .or_else(|| parse_reset_ms(&HeaderMap::new(), body));
+        match hinted {
+            Some(ms) => ms.clamp(base_ms, 24 * 60 * 60 * 1000),
+            None => base_ms,
+        }
+    }
+
+    /// Retires a quota-walled WARP node (disable + egress-block cooling) and
+    /// schedules a background pool refill so a fresh exit replaces it without
+    /// blocking this request. No-op for non-WARP proxies.
+    async fn retire_warp_if_needed(&self, candidate: &IpCandidate, cooldown_ms: i64) {
+        let egress = candidate
+            .proxy
+            .egress_ip
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(candidate.proxy.ip.as_deref());
+        if tesie_proxy::unlimited::retire_warp_node(
+            &self.store,
+            &candidate.proxy.name,
+            egress,
+            cooldown_ms,
+        )
+        .await
+        {
+            self.mihomo.mark_proxy_unhealthy(&candidate.proxy.name, now_ms());
+            self.mihomo.request_background_reload(&self.store);
+        }
+    }
+
     async fn quarantine_broken_proxy(&self, proxy_id: &str, proxy_name: &str) {
         let ts = now_ms();
         self.mihomo.mark_proxy_unhealthy(proxy_name, ts);
@@ -1533,7 +1574,6 @@ impl OpenCodeEngine {
                             raw_detail,
                         } => {
                             let lat = (now_ms() - attempt_start).max(0);
-                            let queue_interval_ms = oc_cfg.probe_interval_sec.clamp(5, 86_400) * 1000;
                             if is_quota {
                                 if !retried_project_rotation
                                     && let Some(_fresh_session) = self
@@ -1567,15 +1607,22 @@ impl OpenCodeEngine {
                                 self.invalidate_session(&ip_key, conv_hint.as_deref(), &session)
                                     .await;
                                 saw_rate_limit = true;
+                                let sse_cooldown_ms = Self::quota_cooldown_ms(
+                                    None,
+                                    &raw_detail,
+                                    oc_cfg.probe_interval_sec,
+                                );
                                 let _ = self
                                     .store
                                     .quotas()
                                     .record_rate_limit(
                                         &ip_key,
-                                        Some(queue_interval_ms),
+                                        Some(sse_cooldown_ms),
                                         &raw_detail,
                                         now_ms(),
                                     )
+                                    .await;
+                                self.retire_warp_if_needed(&candidate, sse_cooldown_ms)
                                     .await;
                             }
                             let phase = if is_quota {
@@ -1671,6 +1718,7 @@ impl OpenCodeEngine {
                     }
                 }
 
+                let resp_headers = resp.headers().clone();
                 let err_body = read_limited_error(resp).await;
                 let lat = (now_ms() - attempt_start).max(0);
 
@@ -1799,17 +1847,28 @@ impl OpenCodeEngine {
 
                     saw_rate_limit = true;
                     let queue_interval_sec = oc_cfg.probe_interval_sec.clamp(5, 86_400);
-                    // Put this exit IP into Queued state (`cooldown`) until an N-second live probe confirms 200 OK
+                    // Put this exit IP into Queued state (`cooldown`) until an N-second live probe confirms 200 OK.
+                    // Honor upstream Retry-After when present (bounded), so a daily-window
+                    // 429 does not re-probe every 30s and burn the replacement budget.
+                    let quota_cooldown_ms = Self::quota_cooldown_ms(
+                        Some(&resp_headers),
+                        &err_body,
+                        queue_interval_sec,
+                    );
                     let explicit_cooldown_ms = if is_abuse_block {
                         Some(NETWORK_ABUSE_COOLDOWN_MS)
                     } else {
-                        Some(queue_interval_sec * 1000)
+                        Some(quota_cooldown_ms)
                     };
 
                     let _ = self
                         .store
                         .quotas()
                         .record_rate_limit(&ip_key, explicit_cooldown_ms, &err_body, now_ms())
+                        .await;
+                    // WARP exits are disposable: retire the spent node and mint a
+                    // replacement in the background instead of cooling this exit.
+                    self.retire_warp_if_needed(&candidate, explicit_cooldown_ms.unwrap_or(0))
                         .await;
 
                     let err_kind = if is_abuse_block {

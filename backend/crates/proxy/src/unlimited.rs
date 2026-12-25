@@ -35,6 +35,166 @@ pub const COOLDOWN_SECONDS: u64 = 75;
 pub const MAX_HOP_TRIES: usize = 12;
 pub const BLACKLIST_MAX: usize = 8192;
 
+/// How long a quota-exhausted WARP egress block stays unusable before a
+/// replacement may reuse it. Free-tier quota is ledgered per egress block
+/// (IPv6 /64, IPv4 /32), so rotating inside the same block repeats the wall.
+pub const WARP_EGRESS_COOLDOWN_MS: i64 = 30 * 60 * 1000;
+/// Registrar pacing: Cloudflare's 429 `Retry-After` is the global pacer.
+pub const WARP_REG_DEFAULT_PAUSE_MS: i64 = 12_000;
+pub const WARP_REG_MAX_PAUSE_MS: i64 = 5 * 60 * 1000;
+/// Saturation backoff: consecutive duplicate-egress failures pause refills.
+pub const WARP_REFILL_FAIL_THRESHOLD: u32 = 3;
+pub const WARP_REFILL_PAUSE_BASE_MS: i64 = 60_000;
+pub const WARP_REFILL_PAUSE_MAX_MS: i64 = 5 * 60 * 1000;
+
+/// Masks an egress address to its quota block: IPv6 /64, IPv4 /32 (the
+/// address itself). Non-IP input is returned trimmed/lowercased.
+pub fn egress_block_key(ip: &str) -> String {
+    let trimmed = ip.trim().to_ascii_lowercase();
+    if trimmed.contains(':') && is_valid_ipv6_literal(&trimmed) {
+        normalize_prefix64(&trimmed)
+    } else {
+        trimmed
+    }
+}
+
+#[derive(Debug, Default)]
+struct EgressRegistry {
+    /// block key -> node name currently holding it (reserved).
+    reserved: std::collections::HashMap<String, String>,
+    /// block key -> ms epoch until which the block is cooling.
+    cooling: std::collections::HashMap<String, i64>,
+    /// ms epoch until which registration is paused (CF 429 pacing).
+    blocked_till_ms: i64,
+    /// consecutive duplicate-egress failures (saturation backoff).
+    refill_failures: u32,
+    refill_paused_till_ms: i64,
+}
+
+fn egress_registry() -> &'static Mutex<EgressRegistry> {
+    static REG: std::sync::OnceLock<Mutex<EgressRegistry>> = std::sync::OnceLock::new();
+    REG.get_or_init(|| Mutex::new(EgressRegistry::default()))
+}
+
+fn now_ms_wall() -> i64 {
+    tesie_store::now_ms()
+}
+
+/// True when `block` is reserved by another node or still cooling.
+pub fn egress_block_unavailable(block: &str, exclude_name: Option<&str>) -> bool {
+    let Ok(mut g) = egress_registry().lock() else {
+        return false;
+    };
+    prune_expired_cooling(&mut g, now_ms_wall());
+    if let Some(holder) = g.reserved.get(block)
+        && Some(holder.as_str()) != exclude_name
+    {
+        return true;
+    }
+    g.cooling.get(block).is_some_and(|&until| until > now_ms_wall())
+}
+
+fn prune_expired_cooling(reg: &mut EgressRegistry, now: i64) {
+    reg.cooling.retain(|_, until| *until > now);
+}
+
+/// Records `block` as held by `name`. Returns false when another node holds
+/// it or it is cooling (duplicate egress — rotating inside one block is a
+/// no-op against the quota).
+pub fn reserve_egress_block(block: &str, name: &str) -> bool {
+    let Ok(mut g) = egress_registry().lock() else {
+        return true;
+    };
+    let now = now_ms_wall();
+    prune_expired_cooling(&mut g, now);
+    if let Some(holder) = g.reserved.get(block)
+        && holder != name
+    {
+        return false;
+    }
+    if g.cooling.get(block).is_some_and(|&until| until > now) {
+        return false;
+    }
+    g.reserved.insert(block.to_string(), name.to_string());
+    true
+}
+
+/// Releases a reservation (node disabled/deleted) without cooling the block.
+pub fn release_egress_block(block: &str, name: &str) {
+    if let Ok(mut g) = egress_registry().lock()
+        && g.reserved.get(block).is_some_and(|h| h == name)
+    {
+        g.reserved.remove(block);
+    }
+}
+
+/// Puts a block into cooling for `cooldown_ms` and drops its reservation.
+/// Used when a WARP exit is retired on quota/transport failure.
+pub fn cool_egress_block(block: &str, cooldown_ms: i64) {
+    if let Ok(mut g) = egress_registry().lock() {
+        let now = now_ms_wall();
+        prune_expired_cooling(&mut g, now);
+        let until = now.saturating_add(cooldown_ms.max(1_000));
+        let entry = g.cooling.entry(block.to_string()).or_insert(until);
+        *entry = (*entry).max(until);
+        g.reserved.remove(block);
+    }
+}
+
+/// Milliseconds until registration may proceed (CF pacing and saturation
+/// backoff combined); 0 when registration is not paused.
+pub fn registration_pause_remaining_ms() -> i64 {
+    let Ok(g) = egress_registry().lock() else {
+        return 0;
+    };
+    let now = now_ms_wall();
+    (g.blocked_till_ms.max(g.refill_paused_till_ms) - now).max(0)
+}
+
+/// Records a Cloudflare registration 429 pause (windows only grow).
+fn note_registration_rate_limited(retry_after_ms: Option<i64>) {
+    let pause = retry_after_ms
+        .unwrap_or(WARP_REG_DEFAULT_PAUSE_MS)
+        .clamp(1_000, WARP_REG_MAX_PAUSE_MS);
+    if let Ok(mut g) = egress_registry().lock() {
+        let until = now_ms_wall().saturating_add(pause);
+        g.blocked_till_ms = g.blocked_till_ms.max(until);
+    }
+}
+
+/// Saturation backoff bookkeeping: a successful registration clears it; a
+/// duplicate-egress failure increments toward the pause threshold.
+fn note_registration_success() {
+    if let Ok(mut g) = egress_registry().lock() {
+        g.refill_failures = 0;
+        g.refill_paused_till_ms = 0;
+    }
+}
+
+fn note_duplicate_egress_failure() {
+    if let Ok(mut g) = egress_registry().lock() {
+        g.refill_failures = g.refill_failures.saturating_add(1);
+        if g.refill_failures >= WARP_REFILL_FAIL_THRESHOLD {
+            let shift = (g.refill_failures - WARP_REFILL_FAIL_THRESHOLD).min(3);
+            let pause = (WARP_REFILL_PAUSE_BASE_MS << shift).min(WARP_REFILL_PAUSE_MAX_MS);
+            g.refill_paused_till_ms = now_ms_wall().saturating_add(pause);
+        }
+    }
+}
+
+/// Parses a `Retry-After` header value (delta-seconds or HTTP-date) into ms.
+pub fn parse_retry_after_header(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some((secs as i64).saturating_mul(1000));
+    }
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        let delta = parsed.timestamp_millis() - now_ms_wall();
+        return Some(delta.max(0));
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct LaneIdentity {
     pub session: String,
@@ -457,6 +617,10 @@ pub enum WarpRegisterError {
     Timeout,
     Http { status: u16, body: String },
     Parse(String),
+    /// Registration is paused by Cloudflare pacing (429 window/backoff).
+    RateLimited { retry_after_ms: i64 },
+    /// The fresh endpoint landed in an egress block already held or cooling.
+    DuplicateEgress,
 }
 
 impl WarpRegisterError {
@@ -474,6 +638,9 @@ impl WarpRegisterError {
                     || body.contains("1015")
             }
             WarpRegisterError::Parse(_) => false,
+            // Paused globally (not per-proxy) and duplicate egress: retrying the
+            // same egress path cannot help; a later pass after the pause can.
+            WarpRegisterError::RateLimited { .. } | WarpRegisterError::DuplicateEgress => false,
         }
     }
 
@@ -485,6 +652,8 @@ impl WarpRegisterError {
             WarpRegisterError::Parse(msg) => {
                 format!("parse: {}", msg.chars().take(90).collect::<String>())
             }
+            WarpRegisterError::RateLimited { .. } => "http_429_paused".to_string(),
+            WarpRegisterError::DuplicateEgress => "duplicate_egress".to_string(),
         }
     }
 }
@@ -498,6 +667,12 @@ impl std::fmt::Display for WarpRegisterError {
                 write!(f, "WARP registration returned {status}: {body}")
             }
             WarpRegisterError::Parse(msg) => write!(f, "WARP registration parse failed: {msg}"),
+            WarpRegisterError::RateLimited { retry_after_ms } => {
+                write!(f, "WARP registration paused for {retry_after_ms}ms (Cloudflare pacing)")
+            }
+            WarpRegisterError::DuplicateEgress => {
+                write!(f, "WARP endpoint egress block already held or cooling")
+            }
         }
     }
 }
@@ -582,6 +757,12 @@ pub async fn register_warp_endpoint(
     name: String,
     timeout_ms: u64,
 ) -> Result<WarpEndpoint, WarpRegisterError> {
+    // Cloudflare pacing: while a 429 window (or saturation backoff) is active,
+    // fail fast instead of sleeping under the batch lock.
+    let pause_ms = registration_pause_remaining_ms();
+    if pause_ms > 0 {
+        return Err(WarpRegisterError::RateLimited { retry_after_ms: pause_ms });
+    }
     let (_, private_key, public_key) = random_x25519_keypair();
     let tos = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let payload = json!({
@@ -612,6 +793,14 @@ pub async fn register_warp_endpoint(
     .map_err(|e| WarpRegisterError::Transport(describe_warp_transport_error(&e)))?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
+        if status == 429 || status == 402 || status == 529 {
+            let retry_after_ms = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after_header);
+            note_registration_rate_limited(retry_after_ms);
+        }
         let body = resp.text().await.unwrap_or_default();
         let snippet: String = body.chars().take(240).collect();
         return Err(WarpRegisterError::Http {
@@ -927,6 +1116,11 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
             .proxies()
             .set_proxy_enabled("WARP_UDP_RELAY", false)
             .await;
+        for node in &warp_nodes {
+            if let Some(ip) = node.egress_ip.as_deref().filter(|s| !s.trim().is_empty()) {
+                release_egress_block(&egress_block_key(ip), &node.name);
+            }
+        }
         set_cached_warp_outbounds(Vec::new());
         return;
     }
@@ -963,13 +1157,34 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
         let Some(index) = warp_node_index(&node.name) else {
             continue;
         };
+        let block = node
+            .egress_ip
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(egress_block_key)
+            .unwrap_or_default();
         if index > pool_size {
             // Shrinking the pool must also retire excess nodes, otherwise the
             // selector keeps routing through endpoints the user disabled.
             if node.enabled {
                 disable_names.push(node.name.clone());
             }
+            if !block.is_empty() {
+                release_egress_block(&block, &node.name);
+            }
             continue;
+        }
+        if !block.is_empty() && egress_block_unavailable(&block, Some(&node.name)) {
+            // The node's egress block is cooling (retired on quota) or held by
+            // another node: keep it disabled; deficits below mint replacements
+            // in fresh blocks instead of re-enabling a spent quota bucket.
+            if node.enabled {
+                disable_names.push(node.name.clone());
+            }
+            continue;
+        }
+        if !block.is_empty() {
+            reserve_egress_block(&block, &node.name);
         }
         let Some(raw) = node.raw_outbound_json.as_deref() else {
             continue;
@@ -1131,6 +1346,8 @@ const REGISTER_PASSES: usize = 3;
 /// How many registration egress paths one node may try within a pass.
 const REGISTER_PROXY_WINDOW: usize = 8;
 const REGISTER_RETRY_BACKOFF_MS: u64 = 900;
+/// Fresh registrations tried per node before accepting a duplicate-egress miss.
+const REGISTER_DUP_TRIES: usize = 4;
 
 type RegistrationOutcome = (String, bool, String, Option<WarpRegisterError>);
 
@@ -1164,12 +1381,27 @@ async fn register_warp_batch(
 
                 let mut last_err: Option<WarpRegisterError> = None;
                 let mut last_via = String::from("direct");
-                for idx in attempts {
+                let mut dup_tries = 0usize;
+                'attempts: for idx in attempts {
                     let (label, _proxy_url, client) = &clients[idx];
                     last_via = label.clone();
                     match register_warp_endpoint(client, name.clone(), 12_000).await {
                         Ok(mut endpoint) => {
                             endpoint.dialer_proxy = relay_name.clone();
+                            // Duplicate-egress guard: a fresh tunnel in a block
+                            // already held or cooling shares that block's quota —
+                            // discard and draw a fresh registration (bounded).
+                            let block = egress_block_key(&endpoint.ipv6);
+                            if !reserve_egress_block(&block, &name) {
+                                dup_tries += 1;
+                                note_duplicate_egress_failure();
+                                last_err = Some(WarpRegisterError::DuplicateEgress);
+                                if dup_tries >= REGISTER_DUP_TRIES {
+                                    break 'attempts;
+                                }
+                                continue 'attempts;
+                            }
+                            note_registration_success();
                             let outbound = endpoint.mihomo_outbound();
                             let input = tesie_store::proxies::CreateProxyInput {
                                 name: name.clone(),
@@ -1210,6 +1442,39 @@ async fn register_warp_batch(
         .buffer_unordered(16)
         .collect::<Vec<_>>()
         .await
+}
+
+/// Retires one WARP node after a quota/transport failure: cools its egress
+/// block (so the replacement never reuses the spent bucket), disables the
+/// node in the store, and returns true when a background pool refill should
+/// be scheduled. No-op (false) for non-WARP nodes.
+pub async fn retire_warp_node(
+    store: &tesie_store::Store,
+    node_name: &str,
+    egress_ip: Option<&str>,
+    cooldown_ms: i64,
+) -> bool {
+    if warp_node_index(node_name).is_none() {
+        return false;
+    }
+    let block = egress_ip
+        .map(egress_block_key)
+        .filter(|b| !b.is_empty())
+        .unwrap_or_default();
+    if !block.is_empty() {
+        cool_egress_block(&block, cooldown_ms.max(WARP_EGRESS_COOLDOWN_MS));
+    }
+    let _ = store
+        .proxies()
+        .set_proxies_enabled_by_name(&[node_name.to_string()], false)
+        .await;
+    tracing::warn!(
+        node = %node_name,
+        block = %block,
+        cooldown_ms = cooldown_ms.max(WARP_EGRESS_COOLDOWN_MS),
+        "WARP node retired on quota/transport failure; replacement refill scheduled"
+    );
+    true
 }
 
 pub fn shared_hop_guard() -> Arc<Mutex<HopGuard>> {
@@ -1411,6 +1676,47 @@ mod tests {
             WarpRegisterError::Http { status: 429, body: "x".into() }.category(),
             "http_429"
         );
+    }
+
+    #[test]
+    fn egress_block_key_masks_ipv6_to_64_and_keeps_ipv4() {
+        assert_eq!(
+            egress_block_key("2606:4700:110:83c7:de69:e50f:9567:34c3"),
+            "2606:4700:110:83c7"
+        );
+        assert_eq!(
+            egress_block_key("2606:4700:110:8abc::1"),
+            "2606:4700:110:8abc"
+        );
+        assert_eq!(egress_block_key("103.17.36.115"), "103.17.36.115");
+        assert_eq!(egress_block_key("  2606:4700:10::1 "), "2606:4700:10:0");
+    }
+
+    #[test]
+    fn egress_registry_reserve_cool_release_cycle() {
+        // Unique block per test run to avoid parallel-test interference.
+        let uniq = format!("2606:4700:1{:x}:9::1", rand::thread_rng().next_u32() & 0xffff);
+        let block = egress_block_key(&uniq);
+        assert!(reserve_egress_block(&block, "WARP_IPV6_T1"));
+        assert!(egress_block_unavailable(&block, Some("WARP_IPV6_T2")));
+        assert!(!reserve_egress_block(&block, "WARP_IPV6_T2"));
+        // Same holder re-reserving is fine.
+        assert!(reserve_egress_block(&block, "WARP_IPV6_T1"));
+        cool_egress_block(&block, 60_000);
+        assert!(egress_block_unavailable(&block, Some("WARP_IPV6_T1")));
+        release_egress_block(&block, "WARP_IPV6_T1");
+        assert!(egress_block_unavailable(&block, None));
+    }
+
+    #[test]
+    fn parses_retry_after_delta_and_http_date() {
+        assert_eq!(parse_retry_after_header("120"), Some(120_000));
+        assert_eq!(parse_retry_after_header("0"), Some(0));
+        assert_eq!(parse_retry_after_header("garbage"), None);
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(90))
+            .to_rfc2822();
+        let ms = parse_retry_after_header(&future).expect("http-date parses");
+        assert!((60_000..120_000).contains(&ms), "got {ms}");
     }
 
     #[test]
