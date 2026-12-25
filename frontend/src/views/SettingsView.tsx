@@ -654,7 +654,7 @@ export const SettingsView = memo(function SettingsView({
 
   const upstreamUrl =
     updateInfo?.upstream_repo || data?.system.upstream_repo || "https://github.com/Mushfiqtaief/Tesie";
-  const currentVersion = updateInfo?.current_version || data?.system.version || "0.2.4";
+  const currentVersion = updateInfo?.current_version || data?.system.version || "0.3.0-rc.1";
   const hasUpdate = Boolean(updateInfo?.update_available);
   const cacheHitPct =
     cacheStats && cacheStats.hit_count + cacheStats.miss_count > 0
