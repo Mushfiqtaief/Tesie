@@ -391,6 +391,19 @@ impl ProxiesRepo {
         Ok(node)
     }
 
+    pub async fn set_proxy_egress_ip(&self, name: &str, ip: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE proxy_nodes SET egress_ip = ?, updated_at = ? WHERE name = ?",
+        )
+        .bind(ip)
+        .bind(now_ms())
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
     /// Batch-imports proxy URLs and assigns uniform sequential names `NODE - 1`, `NODE - 2`, ...
     /// continuing seamlessly from the highest existing `NODE - k` in the pool.
     ///

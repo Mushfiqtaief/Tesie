@@ -248,13 +248,6 @@ pub fn generate_mihomo_yaml_with_test_url(
         "proxies": pool_member_names,
     })];
 
-    for outbound in crate::unlimited::cached_warp_outbounds() {
-        if let Some(name) = outbound.get("name").and_then(Value::as_str) {
-            pool_member_names.push(name.to_string());
-            proxies.push(outbound);
-        }
-    }
-
     let enable_ipv6 = proxies.iter().any(|outbound| {
         outbound.get("type").and_then(Value::as_str) == Some("wireguard")
             || outbound
