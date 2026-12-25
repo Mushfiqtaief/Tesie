@@ -132,6 +132,7 @@ impl MihomoController {
             .to_string();
         let http = reqwest::Client::builder()
             .no_proxy()
+            .pool_max_idle_per_host(512)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| TesRouteError::ProxyRelay(format!("build mihomo client: {e}")))?;
@@ -232,6 +233,7 @@ impl MihomoController {
             insecure_skip_verify: cfg.insecure_skip_verify,
             http: reqwest::Client::builder()
                 .no_proxy()
+                .pool_max_idle_per_host(512)
                 .connect_timeout(Duration::from_secs(10))
                 .build()
                 .map_err(|e| TesRouteError::ProxyRelay(format!("build mihomo client: {e}")))?,

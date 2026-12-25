@@ -56,9 +56,9 @@ const NETWORK_ABUSE_COOLDOWN_MS: i64 = 30 * 60 * 1000;
 /// Default automatic quota probe interval (30 seconds, configurable per provider).
 pub const QUOTA_PROBE_INTERVAL_SEC: u64 = 30;
 const QUOTA_PROBE_MODEL: &str = "deepseek-v4.1-flash-free";
-const QUOTA_PROBE_MANUAL_CONCURRENCY: usize = 16;
-const QUOTA_PROBE_AUTO_CONCURRENCY: usize = 3;
-const QUOTA_PROBE_AUTO_BATCH_LIMIT: usize = 12;
+const QUOTA_PROBE_MANUAL_CONCURRENCY: usize = 64;
+const QUOTA_PROBE_AUTO_CONCURRENCY: usize = 32;
+const QUOTA_PROBE_AUTO_BATCH_LIMIT: usize = 256;
 
 static OVERLOAD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)overloaded").unwrap());
 static RESET_AFTER_RE: LazyLock<Regex> =
@@ -1236,8 +1236,18 @@ impl OpenCodeEngine {
         } else {
             candidates
         };
+        let max_failover_attempts = oc_cfg.max_attempts.unwrap_or(20).max(1);
 
         for candidate in iter_candidates {
+            if attempt_legs.len() >= max_failover_attempts {
+                warn!(
+                    attempts = attempt_legs.len(),
+                    limit = max_failover_attempts,
+                    model = %parsed.model_id,
+                    "reached maximum failover attempts for OpenCode request"
+                );
+                break;
+            }
             let attempt_start = now_ms();
             let ip_key = candidate.quota.ip_key.clone();
             let egress_display = candidate
@@ -1572,7 +1582,7 @@ impl OpenCodeEngine {
                                     "No quota available for {model_label}."
                                 )));
                             }
-                            if is_quota && attempt_legs.len() >= 10 {
+                            if is_quota && attempt_legs.len() >= max_failover_attempts {
                                 warn!(
                                     attempts = attempt_legs.len(),
                                     model = %parsed.model_id,
@@ -1810,7 +1820,7 @@ impl OpenCodeEngine {
                             "No quota available for {model_label}."
                         )));
                     }
-                    if attempt_legs.len() >= 10 {
+                    if attempt_legs.len() >= max_failover_attempts {
                         warn!(
                             attempts = attempt_legs.len(),
                             model = %parsed.model_id,

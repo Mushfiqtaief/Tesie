@@ -185,7 +185,7 @@ impl SettingsRepo {
         if let Some(v) = map.get("warp_pool_size")
             && let Ok(n) = v.trim().parse::<i64>()
         {
-            out.warp_pool_size = n.clamp(1, 32);
+            out.warp_pool_size = n.clamp(1, 512);
         }
         if let Some(v) = map.get("warp_socks_udp_relay") {
             out.warp_socks_udp_relay = v.trim().to_string();
@@ -329,7 +329,7 @@ impl SettingsRepo {
         if let Some(pool_size) = input.warp_pool_size
             && pool_size > 0
         {
-            self.set_raw("warp_pool_size", &pool_size.clamp(1, 32).to_string(), now)
+            self.set_raw("warp_pool_size", &pool_size.clamp(1, 512).to_string(), now)
                 .await?;
         }
         if let Some(ref relay) = input.warp_socks_udp_relay {

@@ -266,8 +266,8 @@ func newBunRelayTransport(proxy C.Proxy, skipVerify bool) *bunRelayTransport {
 		proxy:                 proxy,
 		skipVerify:            skipVerify,
 		responseHeaderTimeout: 45 * time.Second,
-		idleTimeout:           20 * time.Second,
-		maxIdlePerHost:        8,
+		idleTimeout:           90 * time.Second,
+		maxIdlePerHost:        256,
 		idle:                  make(map[string][]*bunConn),
 	}
 }

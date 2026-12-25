@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use futures::StreamExt;
 use rand::RngCore;
 use serde_json::{Value, json};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -708,7 +709,7 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
                 .and_then(|v| v.parse::<usize>().ok())
         })
         .unwrap_or(4)
-        .clamp(1, 32);
+        .clamp(1, 512);
     let relay_raw = store
         .settings()
         .get_raw("warp_socks_udp_relay")
@@ -820,78 +821,98 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
     }
 
     let registration_proxies = collect_registration_proxies(&proxies);
-    let mut clients: Vec<(String, reqwest::Client)> =
-        vec![("direct".to_string(), build_warp_client(None))];
-    for url in &registration_proxies {
-        clients.push((url.clone(), build_warp_client(Some(url))));
+    let used_names: HashSet<String> = warp_nodes.iter().map(|p| p.name.clone()).collect();
+    let mut pending_names: Vec<String> = Vec::with_capacity(need);
+    let mut idx = 1usize;
+    while pending_names.len() < need && idx <= 1024 {
+        let name = format!("WARP_IPV6_{idx}");
+        if !used_names.contains(&name) {
+            pending_names.push(name);
+        }
+        idx += 1;
+    }
+    if pending_names.is_empty() {
+        return;
     }
 
-    let used_names: HashSet<String> = warp_nodes.iter().map(|p| p.name.clone()).collect();
-    let mut registered = 0usize;
-    let mut consecutive_failures = 0usize;
-    for idx in 1..=32usize {
-        if registered >= need {
-            break;
-        }
-        let name = format!("WARP_IPV6_{idx}");
-        if used_names.contains(&name) {
-            continue;
-        }
-        let mut succeeded = false;
-        for (label, client) in &clients {
-            match register_warp_endpoint(client, name.clone(), 10_000).await {
-                Ok(mut endpoint) => {
-                    endpoint.dialer_proxy = relay_name.clone();
-                    let outbound = endpoint.mihomo_outbound();
-                    let input = tesie_store::proxies::CreateProxyInput {
-                        name: name.clone(),
-                        proxy_type: Some("wireguard".to_string()),
-                        raw_outbound_json: Some(outbound.to_string()),
-                        ..Default::default()
-                    };
-                    match store.proxies().upsert_proxy(input).await {
-                        Ok(_) => {
-                            let _ = store
-                                .proxies()
-                                .set_proxy_egress_ip(&name, &endpoint.ipv6)
-                                .await;
-                            registered += 1;
-                            succeeded = true;
+    let relay_name = relay_name.clone();
+    let store_ref = store;
+    let results = futures::stream::iter(pending_names.into_iter().enumerate())
+        .map(|(pos, name)| {
+            let proxies = registration_proxies.clone();
+            let relay_name = relay_name.clone();
+            async move {
+                let mut attempts: Vec<Option<String>> = Vec::new();
+                if !proxies.is_empty() {
+                    let start = pos % proxies.len();
+                    let take = proxies.len().min(4);
+                    for offset in 0..take {
+                        attempts.push(Some(proxies[(start + offset) % proxies.len()].clone()));
+                    }
+                }
+                attempts.push(None);
+
+                let mut last_err = String::new();
+                for proxy_url in attempts {
+                    let label = proxy_url.clone().unwrap_or_else(|| "direct".to_string());
+                    let client = build_warp_client(proxy_url.as_deref());
+                    match register_warp_endpoint(&client, name.clone(), 10_000).await {
+                        Ok(mut endpoint) => {
+                            endpoint.dialer_proxy = relay_name.clone();
+                            let outbound = endpoint.mihomo_outbound();
+                            let input = tesie_store::proxies::CreateProxyInput {
+                                name: name.clone(),
+                                proxy_type: Some("wireguard".to_string()),
+                                raw_outbound_json: Some(outbound.to_string()),
+                                ..Default::default()
+                            };
+                            return match store_ref.proxies().upsert_proxy(input).await {
+                                Ok(_) => {
+                                    let _ = store_ref
+                                        .proxies()
+                                        .set_proxy_egress_ip(&name, &endpoint.ipv6)
+                                        .await;
+                                    (name, true, label, String::new())
+                                }
+                                Err(err) => {
+                                    (name, false, label, format!("store upsert failed: {err}"))
+                                }
+                            };
                         }
                         Err(err) => {
-                            tracing::warn!(name = %name, error = %err, "failed to register WARP proxy node");
+                            let rate_limited = err.contains("429") || err.contains("1015");
+                            last_err = err;
+                            if !rate_limited {
+                                break;
+                            }
                         }
                     }
-                    break;
                 }
-                Err(err) => {
-                    let rate_limited = err.contains("429") || err.contains("1015");
-                    tracing::warn!(
-                        name = %name,
-                        via = %label,
-                        rate_limited,
-                        error = %err,
-                        "WARP endpoint registration failed"
-                    );
-                    if !rate_limited {
-                        break;
-                    }
-                }
+                (name, false, "all".to_string(), last_err)
             }
-        }
-        if succeeded {
-            consecutive_failures = 0;
+        })
+        .buffer_unordered(16)
+        .collect::<Vec<_>>()
+        .await;
+
+    let mut registered = 0usize;
+    let mut failed = 0usize;
+    for (name, ok, via, err) in results {
+        if ok {
+            registered += 1;
         } else {
-            consecutive_failures += 1;
-            if consecutive_failures >= 2 {
-                tracing::warn!(
-                    registered,
-                    "stopping WARP registration loop after failures; will retry on next reload"
-                );
-                break;
+            failed += 1;
+            if !err.is_empty() {
+                tracing::warn!(name = %name, via = %via, error = %err, "WARP endpoint registration failed");
             }
         }
     }
+    tracing::info!(
+        registered,
+        failed,
+        proxies = registration_proxies.len(),
+        "WARP endpoint registration batch finished"
+    );
 }
 
 pub fn shared_hop_guard() -> Arc<Mutex<HopGuard>> {

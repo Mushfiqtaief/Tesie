@@ -621,7 +621,7 @@ export const SettingsView = memo(function SettingsView({
 
   async function handleSaveWarp(e: React.FormEvent) {
     e.preventDefault();
-    const size = Math.max(1, Math.min(32, Math.round(Number(warpPoolSizeInput) || 4)));
+    const size = Math.max(1, Math.min(512, Math.round(Number(warpPoolSizeInput) || 4)));
     const relay = warpSocksRelayInput.trim();
     if (relay && !/^[^\s:]+:\d{1,5}$/.test(relay)) {
       onNotify("UDP relay must be host:port (for example relay.internal:1080)", true);
@@ -1236,13 +1236,13 @@ export const SettingsView = memo(function SettingsView({
                     htmlFor="warp-pool-size"
                     className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
                   >
-                    Pool size (1–32 distinct /64 egresses)
+                    Pool size (1–512 distinct /64 egresses)
                   </label>
                   <input
                     id="warp-pool-size"
                     type="number"
                     min={1}
-                    max={32}
+                    max={512}
                     value={warpPoolSizeInput}
                     onChange={(e) => setWarpPoolSizeInput(e.target.value)}
                     className={`${INPUT_CLASS} w-28 font-mono text-xs tabular-nums`}

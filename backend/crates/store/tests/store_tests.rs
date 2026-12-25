@@ -846,14 +846,14 @@ async fn warp_settings_roundtrip_clamp_and_validate_relay() {
         .settings()
         .update_settings(UpdateSettingsInput {
             warp_enabled: Some(true),
-            warp_pool_size: Some(99),
+            warp_pool_size: Some(9999),
             warp_socks_udp_relay: Some("relay.internal:1080".into()),
             ..Default::default()
         })
         .await
         .unwrap();
     assert!(updated.warp_enabled);
-    assert_eq!(updated.warp_pool_size, 32);
+    assert_eq!(updated.warp_pool_size, 512);
     assert_eq!(updated.warp_socks_udp_relay, "relay.internal:1080");
     assert_eq!(
         store.settings().get_raw("warp_enabled").await.unwrap().as_deref(),

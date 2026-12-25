@@ -118,9 +118,9 @@ impl Store {
             .pragma("cache_size", "-32000")
             .pragma("temp_store", "MEMORY")
             .pragma("mmap_size", "134217728")
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(Duration::from_secs(30));
         let pool = SqlitePoolOptions::new()
-            .max_connections(8)
+            .max_connections(32)
             .acquire_timeout(Duration::from_secs(30))
             .connect_with(opts)
             .await
@@ -141,7 +141,7 @@ impl Store {
             .map_err(map_sqlx_err)?
             .create_if_missing(true)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(Duration::from_secs(30));
         if !is_memory {
             opts = opts
                 .journal_mode(SqliteJournalMode::Wal)
@@ -155,7 +155,7 @@ impl Store {
                 .pragma("temp_store", "MEMORY");
         }
         let pool = SqlitePoolOptions::new()
-            .max_connections(if is_memory { 1 } else { 8 })
+            .max_connections(if is_memory { 1 } else { 32 })
             .acquire_timeout(Duration::from_secs(30))
             .connect_with(opts)
             .await
