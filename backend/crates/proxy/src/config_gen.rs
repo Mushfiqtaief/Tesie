@@ -248,9 +248,24 @@ pub fn generate_mihomo_yaml_with_test_url(
         "proxies": pool_member_names,
     })];
 
+    for outbound in crate::unlimited::cached_warp_outbounds() {
+        if let Some(name) = outbound.get("name").and_then(Value::as_str) {
+            pool_member_names.push(name.to_string());
+            proxies.push(outbound);
+        }
+    }
+
+    let enable_ipv6 = proxies.iter().any(|outbound| {
+        outbound.get("type").and_then(Value::as_str) == Some("wireguard")
+            || outbound
+                .get("server")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains(':'))
+    });
+
     let doc = json!({
         "mode": "rule",
-        "ipv6": false,
+        "ipv6": enable_ipv6,
         "allow-lan": false,
         // 0 disables the inbound listener: the relay only dials out via /tesie/relay.
         // Unset, mihomo binds its default 7890 and collides with other mihomo processes.

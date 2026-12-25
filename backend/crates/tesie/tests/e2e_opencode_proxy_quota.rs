@@ -145,7 +145,7 @@ fn verify_opencode_gates(headers: &HeaderMap, anthropic: bool) -> Result<(), Str
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if ua != "opencode/latest/2.1.1/cli" {
+    if ua != "opencode/latest/2.5.1/cli" {
         return Err(format!("unexpected User-Agent: {ua:?}"));
     }
     let sid = headers
@@ -196,7 +196,7 @@ async fn mock_chat(
             .unwrap();
     }
 
-    // Verify full OpenCode 2.1.1 v2 prompt + 13 official CLI tools + opaque mcp_<12hex> client tool alias
+    // Verify full OpenCode 2.5.1 v2 prompt + 12 official CLI tools + opaque f<N> client tool alias
     let sys_text = body["messages"][0]["content"].as_str().unwrap_or("");
     assert!(
         sys_text.contains("You are opencode, an interactive CLI tool"),
@@ -214,18 +214,18 @@ async fn mock_chat(
         .iter()
         .filter_map(|t| t["function"]["name"].as_str())
         .collect();
-    for official in ["read", "shell", "edit", "glob", "grep", "patch"] {
+    for official in ["read", "shell", "edit", "glob", "grep"] {
         assert!(
             tool_names.contains(&official),
             "missing {official} official v2 tool"
         );
     }
 
-    // Minimal agent-shaped quota probe ("Reply with OK.", max_tokens = 64, 13 official v2 tools)
+    // Minimal agent-shaped quota probe ("Reply with OK.", max_tokens = 64, 12 official v2 tools)
     if body["max_tokens"].as_i64() == Some(64)
         && body["messages"][1]["content"].as_str() == Some("Reply with OK.")
     {
-        assert_eq!(tool_names.len(), 13, "probe must carry exact 13 official v2 tools");
+        assert_eq!(tool_names.len(), 12, "probe must carry exact 12 official v2 tools");
         let probe_sse = concat!(
             "data: {\"id\":\"chatcmpl-probe\",\"object\":\"chat.completion.chunk\",\"created\":1760000000,\"model\":\"mimo-v2.6-flash-free\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":1,\"total_tokens\":121}}\n\n",
             "data: [DONE]\n\n"
@@ -244,8 +244,12 @@ async fn mock_chat(
     let wire_alias = tool_names
         .iter()
         .copied()
-        .find(|n| n.starts_with("mcp_"))
-        .expect("expected opaque mcp_<12hex> wire alias for client tool");
+        .find(|n| {
+            n.starts_with('f')
+                && n[1..].bytes().all(|b| b.is_ascii_digit())
+                && !n[1..].starts_with('0')
+        })
+        .expect("expected opaque f<N> wire alias for client tool");
 
     let sse = format!(
         concat!(
@@ -270,8 +274,21 @@ async fn mock_responses(headers: HeaderMap, Json(body): Json<Value>) -> Response
             .body(Body::from(msg))
             .unwrap();
     }
-    let instr = body["instructions"].as_str().unwrap_or("");
-    assert!(instr.contains("<env>"), "missing <env> in instructions");
+    let harness = body["input"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert_eq!(
+        body["input"][0]["role"].as_str(),
+        Some("developer"),
+        "harness must travel as a developer message in input[]"
+    );
+    assert!(harness.contains("<env>"), "missing <env> in developer harness");
+    assert!(body["include"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("reasoning.encrypted_content"))));
     let sse = concat!(
         "event: response.output_text.delta\n",
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello from spark\"}\n\n",

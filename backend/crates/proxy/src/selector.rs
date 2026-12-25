@@ -85,6 +85,7 @@ impl IpPoolSelector {
         mihomo: &MihomoController,
         now_ms: i64,
         proxy_mode: &str,
+        sticky: usize,
     ) -> Result<Vec<IpCandidate>> {
         // Mihomo is the single source of truth for proxy health.
         let mihomo_states = mihomo.fetch_proxy_states().await?;
@@ -102,7 +103,11 @@ impl IpPoolSelector {
 
         let len = candidates.len();
         if len > 1 {
-            let offset = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % len;
+            let offset = sticky_round_robin_offset(
+                self.rr_cursor.fetch_add(1, Ordering::Relaxed),
+                len,
+                sticky,
+            );
             candidates.rotate_left(offset);
         }
 

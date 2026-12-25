@@ -139,7 +139,13 @@ impl StreamTranslator {
                 continue;
             };
             self.usage.observe_payload(&payload);
-            restore_tool_names(&mut payload, &self.rename_map);
+            if self
+                .rename_map
+                .keys()
+                .any(|wire| trimmed.contains(wire.as_str()))
+            {
+                restore_tool_names(&mut payload, &self.rename_map);
+            }
 
             if self.source == self.target {
                 out.push(format_sse_frame(ev.event.as_deref(), &payload));

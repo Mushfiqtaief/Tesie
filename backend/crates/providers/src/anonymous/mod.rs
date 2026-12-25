@@ -10,8 +10,9 @@ use tesie_core::{
     display_name_for_model, normalize_routing_strategy, ParsedModel, ProviderKind, Result,
     TesRouteError, UsageLogInput, WireFormat,
 };
+use tesie_proxy::unlimited::{is_quota_wall, shared_hop_guard};
 use tesie_proxy::{MihomoController, RelayRequest};
-use tesie_store::{now_ms, Store};
+use tesie_store::{now_ms, quotas::interleave_candidates_by_subnet, Store};
 use tracing::warn;
 
 use crate::opencode::catalog::infer_model_capabilities;
@@ -22,6 +23,9 @@ use crate::opencode::fingerprint::{
     apply_forced_thinking_level, apply_thinking_level, encode_opencode_body, ToolRenameMap,
 };
 use crate::translator::{translate_request, StreamTranslator};
+use crate::translator::sse::{
+    is_upstream_quota_exhausted, pre_commit_sse_response, SsePreCommit,
+};
 
 pub struct AnonymousSpec {
     pub provider_kind: ProviderKind,
@@ -74,6 +78,29 @@ impl AnonymousEngine {
             active_requests: Arc::new(Mutex::new(HashMap::new())),
             last_signal: Arc::new(Mutex::new(None)),
             last_error: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn record_quota_hop(&self, egress: Option<&str>, detail: &str) {
+        if !is_quota_wall(429, detail) {
+            return;
+        }
+        let now_sec = now_ms().max(0) as u64 / 1000;
+        if let Ok(mut guard) = shared_hop_guard().lock() {
+            if let Some(ip) = egress
+                && ip.contains(':')
+            {
+                guard.blacklist_add(ip);
+            }
+            let lane = guard.hop(true, now_sec).clone();
+            let hops = guard.snapshot().hops;
+            tracing::debug!(
+                provider = self.spec.provider_id,
+                edge = %lane.edge,
+                prefix64 = %lane.prefix64,
+                hops,
+                "Anonymous quota wall; rotated unlimited lane identity"
+            );
         }
     }
 
@@ -178,6 +205,17 @@ impl AnonymousEngine {
                 "No healthy proxy or available quota for {model_label} ({} limit: {}). All proxies currently cooling down.",
                 self.spec.display_name, self.spec.limit_summary
             )));
+        }
+
+        if candidates.len() > 1 {
+            let min_reqs = candidates[0].quota.requests_in_window;
+            let top_tier_end = candidates
+                .iter()
+                .position(|c| c.quota.requests_in_window != min_reqs)
+                .unwrap_or(candidates.len());
+            let rest = candidates.split_off(top_tier_end);
+            candidates = interleave_candidates_by_subnet(candidates);
+            candidates.extend(rest);
         }
 
         if candidates.len() > 1 {
@@ -329,6 +367,7 @@ impl AnonymousEngine {
 
                 let err_bytes = resp.bytes().await.unwrap_or_default();
                 let err_text = String::from_utf8_lossy(&err_bytes).to_string();
+                self.record_quota_hop(egress_display.as_deref(), &err_text);
 
                 let cooldown_until = now_ms() + retry_after_sec * 1000;
                 let _ = self
@@ -379,6 +418,7 @@ impl AnonymousEngine {
                     && resp.headers().get("x-tesroute-proxy-used").is_none();
                 let err_bytes = resp.bytes().await.unwrap_or_default();
                 let err_text = String::from_utf8_lossy(&err_bytes).to_string();
+                self.record_quota_hop(egress_display.as_deref(), &err_text);
 
                 if is_dial_failed {
                     let phase = extract_dial_phase(&err_text);
@@ -447,15 +487,15 @@ impl AnonymousEngine {
                 continue;
             }
 
-            // Success (200 OK)
-            // Parse rate limit headers
-            let remaining_reqs = resp
+            // Success (200 OK): intercept quota/free-tier errors emitted inside the first
+            // SSE frame before committing anything downstream, then cool and fail over.
+            let stream_remaining_reqs = resp
                 .headers()
                 .get("ratelimit-remaining")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<i64>().ok());
             let now_s = now_ms() / 1000;
-            let reset_sec = resp
+            let stream_reset_sec = resp
                 .headers()
                 .get("ratelimit-reset")
                 .and_then(|v| v.to_str().ok())
@@ -463,21 +503,113 @@ impl AnonymousEngine {
                 .map(|r| if r > now_s { r - now_s } else { r })
                 .map(|r| r.clamp(1, self.spec.reset_clamp_sec));
 
-            return Ok(self.wrap_success_stream(
-                Box::pin(resp.bytes_stream()),
-                req,
-                parsed.model_id,
-                target_format,
-                wire_label,
-                reasoning_level,
-                candidate.proxy.name,
-                egress_display,
-                ip_key,
-                attempt_legs,
-                attempt_start,
-                remaining_reqs,
-                reset_sec,
-            ));
+            match pre_commit_sse_response(resp).await {
+                SsePreCommit::Ok { stream } => {
+                    let remaining_reqs = stream_remaining_reqs;
+                    let reset_sec = stream_reset_sec;
+                    return Ok(self.wrap_success_stream(
+                        stream,
+                        req,
+                        parsed.model_id,
+                        target_format,
+                        wire_label,
+                        reasoning_level,
+                        candidate.proxy.name,
+                        egress_display,
+                        ip_key,
+                        attempt_legs,
+                        attempt_start,
+                        remaining_reqs,
+                        reset_sec,
+                    ));
+                }
+                SsePreCommit::UpstreamError {
+                    is_quota,
+                    raw_detail,
+                } => {
+                    let lat = (now_ms() - attempt_start).max(1);
+                    let cooldown_sec = if is_quota {
+                        self.record_quota_hop(egress_display.as_deref(), &raw_detail);
+                        let now_s = now_ms() / 1000;
+                        let retry_after = parse_retry_after_seconds(
+                            &raw_detail,
+                            now_s,
+                            self.spec.window_duration_ms / 1000,
+                            self.spec.reset_clamp_sec,
+                        );
+                        let _ = self
+                            .store
+                            .quotas()
+                            .record_anonymous_rate_limit(
+                                self.spec.provider_id,
+                                &ip_key,
+                                now_ms() + retry_after * 1000,
+                                &raw_detail,
+                                self.spec.max_requests,
+                                now_ms(),
+                            )
+                            .await;
+                        retry_after
+                    } else {
+                        0
+                    };
+                    warn!(
+                        provider = self.spec.provider_id,
+                        proxy = %candidate.proxy.name,
+                        is_quota,
+                        body = %raw_detail,
+                        "Anonymous provider upstream SSE error; failing over"
+                    );
+                    attempt_legs.push(AttemptLeg {
+                        attempt: attempt_num,
+                        proxy: candidate.proxy.name.clone(),
+                        egress_ip: egress_display.clone(),
+                        status: if is_quota { 429 } else { 502 },
+                        latency_ms: lat,
+                        phase: if is_quota {
+                            "sse_quota_exhausted".into()
+                        } else {
+                            "sse_upstream_error".into()
+                        },
+                        model: Some(parsed.model_id.clone()),
+                        wire_model: Some(upstream_model_id.clone()),
+                        reasoning_level: reasoning_level.clone(),
+                        cooldown_applied: (cooldown_sec > 0)
+                            .then(|| format!("cooldown {cooldown_sec}s")),
+                        session_id: None,
+                        detail: Some(raw_detail.chars().take(256).collect()),
+                    });
+                    last_error = Some(summarize_upstream_error(&raw_detail));
+                    continue;
+                }
+                SsePreCommit::TransportError(msg) => {
+                    let lat = (now_ms() - attempt_start).max(1);
+                    self.mihomo
+                        .mark_proxy_unhealthy(&candidate.proxy.name, now_ms());
+                    warn!(
+                        provider = self.spec.provider_id,
+                        proxy = %candidate.proxy.name,
+                        error = %msg,
+                        "Anonymous provider SSE transport error; quarantining proxy and failing over"
+                    );
+                    attempt_legs.push(AttemptLeg {
+                        attempt: attempt_num,
+                        proxy: candidate.proxy.name.clone(),
+                        egress_ip: egress_display.clone(),
+                        status: 502,
+                        latency_ms: lat,
+                        phase: "sse_stream_transport".into(),
+                        model: Some(parsed.model_id.clone()),
+                        wire_model: Some(upstream_model_id.clone()),
+                        reasoning_level: reasoning_level.clone(),
+                        cooldown_applied: Some("quarantined until healthy".into()),
+                        session_id: None,
+                        detail: Some(msg.chars().take(256).collect()),
+                    });
+                    last_error = Some(msg);
+                    continue;
+                }
+            }
         }
 
         // All candidates failed
@@ -817,6 +949,26 @@ impl AnonymousEngine {
             stream: Box::pin(out_stream),
         }
     }
+}
+
+fn parse_retry_after_seconds(
+    body: &str,
+    now_s: i64,
+    window_sec: i64,
+    clamp_sec: i64,
+) -> i64 {
+    static RESET_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:retry[_-]?after|reset[_-]?after)[":\s]+(\d+)\s*s?"#).unwrap()
+    });
+    if let Some(caps) = RESET_RE.captures(body)
+        && let Some(m) = caps.get(1)
+        && let Ok(secs) = m.as_str().parse::<i64>()
+        && secs > 0
+    {
+        return secs.clamp(1, clamp_sec);
+    }
+    let _ = (now_s, is_upstream_quota_exhausted);
+    window_sec.clamp(1, clamp_sec)
 }
 
 /// Reduces a raw upstream body to a client-safe summary so an attempt-level transport

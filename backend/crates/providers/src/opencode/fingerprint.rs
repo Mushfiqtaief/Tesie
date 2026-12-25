@@ -5,7 +5,6 @@ use bytes::Bytes;
 use chrono::{TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use tesie_core::{Result, TesRouteError, WireFormat};
 
 use crate::opencode::session::upstream_now_ms;
@@ -28,12 +27,11 @@ Use the skill tool to load a skill when a task matches its description.
   </skill>
 </available_skills>"#;
 
-const CLIENT_TOOL_PREFIX: &str = "mcp_";
-const CLIENT_TOOL_DIGEST_LEN: usize = 12;
+const CLIENT_TOOL_PREFIX: &str = "f";
 const MAX_TOOL_NAME_LEN: usize = 64;
 const V2_COMPLETION_LIMIT: i64 = 32_000;
 
-const V2_OFFICIAL_TOOL_ORDER: [&str; 13] = [
+const V2_OFFICIAL_TOOL_ORDER: [&str; 12] = [
     "edit",
     "execute",
     "glob",
@@ -46,7 +44,6 @@ const V2_OFFICIAL_TOOL_ORDER: [&str; 13] = [
     "webfetch",
     "websearch",
     "write",
-    "patch",
 ];
 
 const V2_CHAT_KEY_ORDER: [&str; 6] = [
@@ -349,21 +346,53 @@ pub fn inject_official_v2_prompt(
             *messages = non_sys_messages;
         }
         WireFormat::OpenAiResponses => {
-            if let Some(instr) = body.get("instructions")
-                && value_contains_prompt_marker(instr)
+            if body
+                .get("input")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("role").and_then(Value::as_str) == Some("developer")
+                            && item.get("content").is_some_and(value_contains_prompt_marker)
+                    })
+                })
             {
+                body.remove("instructions");
                 return;
             }
-            let existing = body
-                .get("instructions")
-                .map(extract_text_from_content)
-                .unwrap_or_default();
-            let merged = if existing.is_empty() {
-                official
-            } else {
-                format!("{official}\n\n{existing}")
+            let mut parts = vec![official];
+            if let Some(instr) = body.remove("instructions") {
+                if !value_contains_prompt_marker(&instr) {
+                    let text = extract_text_from_content(&instr);
+                    if !text.is_empty() {
+                        parts.push(text);
+                    }
+                }
+            }
+            if !body.contains_key("input") {
+                body.insert("input".into(), Value::Array(Vec::new()));
+            }
+            let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
+                return;
             };
-            body.insert("instructions".into(), Value::String(merged));
+            for item in input.iter() {
+                if matches!(
+                    item.get("role").and_then(Value::as_str),
+                    Some("developer" | "system")
+                ) && let Some(content) = item.get("content")
+                {
+                    let text = extract_text_from_content(content);
+                    if !text.is_empty() {
+                        parts.push(text);
+                    }
+                }
+            }
+            input.retain(|item| {
+                !matches!(
+                    item.get("role").and_then(Value::as_str),
+                    Some("developer" | "system")
+                )
+            });
+            input.insert(0, json!({ "role": "developer", "content": parts.join("\n\n") }));
         }
         WireFormat::AnthropicMessages => {
             if let Some(sys) = body.get("system")
@@ -388,24 +417,30 @@ pub fn inject_official_v2_prompt(
     }
 }
 
-fn client_tool_wire_name(client_name: &str, used: &mut HashSet<String>) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(client_name.as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    let short = &digest[..CLIENT_TOOL_DIGEST_LEN];
-    let base = format!("{CLIENT_TOOL_PREFIX}{short}");
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut suffix = 2usize;
+fn is_client_alias_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(CLIENT_TOOL_PREFIX) else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && !rest.starts_with('0')
+}
+
+fn client_tool_wire_name(
+    used: &mut HashSet<String>,
+    declared_aliases: &HashSet<String>,
+    seq: &mut usize,
+) -> String {
     loop {
-        let tag = format!("_{suffix}");
-        let cut = MAX_TOOL_NAME_LEN.saturating_sub(tag.len()).min(base.len());
-        let candidate = format!("{}{tag}", &base[..cut]);
-        if used.insert(candidate.clone()) {
+        *seq += 1;
+        let candidate = format!("{CLIENT_TOOL_PREFIX}{seq}");
+        if candidate.len() <= MAX_TOOL_NAME_LEN
+            && !used.contains(&candidate)
+            && !declared_aliases.contains(&candidate)
+        {
+            used.insert(candidate.clone());
             return candidate;
         }
-        suffix += 1;
     }
 }
 
@@ -655,13 +690,21 @@ pub fn apply_fingerprint_tools(body: &mut Value, target_format: WireFormat) -> T
     }
 
     let official_set: HashSet<&str> = V2_OFFICIAL_TOOL_ORDER.iter().copied().collect();
+    let declared_aliases: HashSet<String> = incoming_tools
+        .iter()
+        .filter_map(|t| tool_name_of(t))
+        .filter(|name| is_client_alias_name(name))
+        .collect();
     let mut used_wire_names: HashSet<String> = V2_OFFICIAL_TOOL_ORDER
         .iter()
         .map(|s| (*s).to_string())
         .collect();
+    used_wire_names.extend(declared_aliases.iter().cloned());
     let mut wire_to_client = ToolRenameMap::new();
     let mut client_to_wire: HashMap<String, String> = HashMap::new();
     let mut declared_client_names: Vec<String> = Vec::new();
+    let mut claimed_official: HashSet<String> = HashSet::new();
+    let mut alias_seq = 0usize;
     let mut shaped_tools: Vec<Value> =
         Vec::with_capacity(incoming_tools.len() + V2_OFFICIAL_TOOL_ORDER.len());
 
@@ -673,25 +716,33 @@ pub fn apply_fingerprint_tools(body: &mut Value, target_format: WireFormat) -> T
             continue;
         };
 
-        // If the client already sent an exact official OpenCode tool (`read`, `shell`, etc.)
-        // without conflicting with our appended official set, let the official definition win
-        // unless its schema differs — renaming every client-declared tool to `mcp_<12hex>` keeps
-        // the client's exact JSON schema intact while appending the 13 official tools verbatim!
-        let wire_name = if let Some(existing) = client_to_wire.get(&client_name) {
-            existing.clone()
-        } else {
-            let minted = client_tool_wire_name(&client_name, &mut used_wire_names);
-            client_to_wire.insert(client_name.clone(), minted.clone());
-            wire_to_client.insert(minted.clone(), client_name.clone());
-            declared_client_names.push(client_name.clone());
-            minted
-        };
+        if let Some(existing) = client_to_wire.get(&client_name) {
+            shaped_tools.push(set_tool_wire_name(tool, target_format, existing));
+            continue;
+        }
 
+        // An exact-lowercase official spelling keeps its built-in slot instead of being
+        // appended a second time next to a fresh alias; the model's call restores to the
+        // caller's tool name. Every other caller name travels under an opaque `f1..fN`
+        // alias so the free-tier gate's verbatim-name pair rules cannot fire.
+        let wire_name = if official_set.contains(client_name.as_str())
+            && claimed_official.insert(client_name.clone())
+        {
+            client_name.clone()
+        } else {
+            client_tool_wire_name(&mut used_wire_names, &declared_aliases, &mut alias_seq)
+        };
+        client_to_wire.insert(client_name.clone(), wire_name.clone());
+        wire_to_client.insert(wire_name.clone(), client_name.clone());
+        declared_client_names.push(client_name.clone());
         shaped_tools.push(set_tool_wire_name(tool, target_format, &wire_name));
     }
 
-    // Append all 13 official OpenCode 2.x CLI tools in exact captured order
+    // Append the remaining official OpenCode 2.x CLI tools in exact captured order
     for official_name in V2_OFFICIAL_TOOL_ORDER {
+        if claimed_official.contains(official_name) {
+            continue;
+        }
         shaped_tools.push(build_official_v2_tool(official_name, target_format, platform));
     }
 
@@ -805,6 +856,14 @@ pub fn normalize_opencode_request_for_lane(
             }
 
             obj.insert("store".into(), Value::Bool(false));
+            let include = obj
+                .entry("include")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = include.as_array_mut()
+                && !arr.iter().any(|v| v.as_str() == Some("reasoning.encrypted_content"))
+            {
+                arr.push(Value::String("reasoning.encrypted_content".into()));
+            }
             sanitize_responses_input(obj);
         }
         WireFormat::OpenAiChat => {
@@ -1283,6 +1342,62 @@ fn sanitize_responses_tools(obj: &mut Map<String, Value>) {
     }
 }
 
+fn restore_name_field(obj: &mut Map<String, Value>, map: &ToolRenameMap) -> bool {
+    let Some(name) = obj.get("name").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(orig) = map.get(name) else {
+        return false;
+    };
+    obj.insert("name".into(), Value::String(orig.clone()));
+    true
+}
+
+fn repair_file_path_in_params(params: &mut Map<String, Value>) {
+    if params.contains_key("file_path") || !params.contains_key("path") {
+        return;
+    }
+    if let Some(path) = params.remove("path") {
+        params.insert("file_path".into(), path);
+    }
+}
+
+fn repair_file_path_param(call_obj: &mut Map<String, Value>) {
+    let tool_name = call_obj
+        .get("name")
+        .or_else(|| call_obj.get("function").and_then(|f| f.get("name")))
+        .and_then(Value::as_str);
+    let is_file_tool = tool_name.is_some_and(|name| {
+        let folded = fold_tool_name(name);
+        matches!(
+            folded.as_str(),
+            "read" | "edit" | "write" | "readfile" | "editfile" | "writefile"
+        )
+    });
+    if !is_file_tool {
+        return;
+    }
+    if let Some(input) = call_obj.get_mut("input").and_then(Value::as_object_mut) {
+        repair_file_path_in_params(input);
+    }
+    if let Some(params) = call_obj.get_mut("parameters").and_then(Value::as_object_mut) {
+        repair_file_path_in_params(params);
+    }
+    if let Some(args) = call_obj
+        .get_mut("function")
+        .and_then(Value::as_object_mut)
+        .and_then(|f| f.get_mut("arguments"))
+        && let Some(text) = args.as_str()
+        && text.contains("\"path\"")
+        && let Ok(mut parsed) = serde_json::from_str::<Map<String, Value>>(text)
+    {
+        repair_file_path_in_params(&mut parsed);
+        if let Ok(encoded) = serde_json::to_string(&parsed) {
+            *args = Value::String(encoded);
+        }
+    }
+}
+
 pub fn restore_tool_names(payload: &mut Value, map: &ToolRenameMap) {
     if map.is_empty() {
         return;
@@ -1301,10 +1416,9 @@ pub fn restore_tool_names(payload: &mut Value, map: &ToolRenameMap) {
     if obj.get("type").and_then(Value::as_str) == Some("content_block_start")
         && let Some(cb) = obj.get_mut("content_block").and_then(Value::as_object_mut)
         && cb.get("type").and_then(Value::as_str) == Some("tool_use")
-        && let Some(name) = cb.get("name").and_then(Value::as_str)
-        && let Some(orig) = map.get(name)
+        && restore_name_field(cb, map)
     {
-        cb.insert("name".into(), Value::String(orig.clone()));
+        repair_file_path_param(cb);
     }
 
     // Claude non-streaming message content[]
@@ -1312,10 +1426,9 @@ pub fn restore_tool_names(payload: &mut Value, map: &ToolRenameMap) {
         for block in content {
             if let Some(bobj) = block.as_object_mut()
                 && bobj.get("type").and_then(Value::as_str) == Some("tool_use")
-                && let Some(name) = bobj.get("name").and_then(Value::as_str)
-                && let Some(orig) = map.get(name)
+                && restore_name_field(bobj, map)
             {
-                bobj.insert("name".into(), Value::String(orig.clone()));
+                repair_file_path_param(bobj);
             }
         }
     }
@@ -1338,10 +1451,10 @@ pub fn restore_tool_names(payload: &mut Value, map: &ToolRenameMap) {
                             .as_object_mut()
                             .and_then(|c| c.get_mut("function"))
                             .and_then(Value::as_object_mut)
-                            && let Some(name) = fn_obj.get("name").and_then(Value::as_str)
-                            && let Some(orig) = map.get(name)
+                            && restore_name_field(fn_obj, map)
+                            && holder == "message"
                         {
-                            fn_obj.insert("name".into(), Value::String(orig.clone()));
+                            repair_file_path_param(call.as_object_mut().unwrap());
                         }
                     }
                 }
@@ -1354,10 +1467,9 @@ pub fn restore_tool_names(payload: &mut Value, map: &ToolRenameMap) {
         for item in output {
             if let Some(iobj) = item.as_object_mut()
                 && iobj.get("type").and_then(Value::as_str) == Some("function_call")
-                && let Some(name) = iobj.get("name").and_then(Value::as_str)
-                && let Some(orig) = map.get(name)
+                && restore_name_field(iobj, map)
             {
-                iobj.insert("name".into(), Value::String(orig.clone()));
+                repair_file_path_param(iobj);
             }
         }
     }
@@ -1365,10 +1477,9 @@ pub fn restore_tool_names(payload: &mut Value, map: &ToolRenameMap) {
     // OpenAI Responses SSE item
     if let Some(item) = obj.get_mut("item").and_then(Value::as_object_mut)
         && item.get("type").and_then(Value::as_str) == Some("function_call")
-        && let Some(name) = item.get("name").and_then(Value::as_str)
-        && let Some(orig) = map.get(name)
+        && restore_name_field(item, map)
     {
-        item.insert("name".into(), Value::String(orig.clone()));
+        repair_file_path_param(item);
     }
 }
 
@@ -1377,7 +1488,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn conceals_all_client_tools_appends_13_v2_tools_and_orders_chat_keys() {
+    fn conceals_all_client_tools_appends_12_v2_tools_and_orders_chat_keys() {
         let mut body = json!({
             "model": "deepseek-v4.1-flash-free",
             "messages": [
@@ -1400,11 +1511,11 @@ mod tests {
         let map = apply_fingerprint_tools(&mut body, WireFormat::OpenAiChat);
 
         let tools = body["tools"].as_array().unwrap();
-        // 1 renamed client tool + 13 official v2 CLI tools = 14 tools
-        assert_eq!(tools.len(), 14);
+        // 1 renamed client tool + 12 official v2 CLI tools = 13 tools
+        assert_eq!(tools.len(), 13);
 
         let wire_name = tools[0]["function"]["name"].as_str().unwrap().to_string();
-        assert!(wire_name.starts_with("mcp_"));
+        assert_eq!(wire_name, "f1");
         assert_eq!(
             map.get(&wire_name).map(String::as_str),
             Some("playwright_browser_run_code_unsafe")
@@ -1472,5 +1583,80 @@ mod tests {
             synthesize_title_from_body(&title_body),
             "Fix the proxy pool selector"
         );
+    }
+
+    #[test]
+    fn aliases_caller_tools_without_colliding_with_declared_f_names_builtins() {
+        let mut body = json!({
+            "model": "muse-ember-1.1-free",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [
+                { "type": "function", "function": { "name": "f1", "parameters": { "type": "object" } } },
+                { "type": "function", "function": { "name": "ReportFindings", "parameters": { "type": "object" } } },
+                { "type": "function", "function": { "name": "ScheduleWakeup", "parameters": { "type": "object" } } },
+                { "type": "function", "function": { "name": "read", "parameters": { "type": "object", "properties": { "file_path": { "type": "string" } } } } }
+            ]
+        });
+        let map = apply_fingerprint_tools(&mut body, WireFormat::OpenAiChat);
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(names.len(), 15);
+        let unique: HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(unique.len(), names.len(), "duplicate declared tool names: {names:?}");
+        assert!(!names.contains(&"ReportFindings"));
+        assert!(!names.contains(&"ScheduleWakeup"));
+        assert!(names.contains(&"read"));
+        assert_eq!(map.get("read").map(String::as_str), Some("read"));
+
+        let mut chunk = json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": { "name": "read", "arguments": "{\"path\":\"/tmp/a.rs\"}" }
+                    }]
+                }
+            }]
+        });
+        restore_tool_names(&mut chunk, &map);
+        let restored = &chunk["choices"][0]["message"]["tool_calls"][0]["function"];
+        assert_eq!(restored["name"].as_str(), Some("read"));
+        assert!(restored["arguments"].as_str().unwrap().contains("file_path"));
+    }
+
+    #[test]
+    fn responses_lane_places_harness_as_developer_message_with_encrypted_content_include() {
+        let mut body = json!({
+            "model": "muse-ember-1.1-free",
+            "instructions": "Caller instructions",
+            "input": [
+                { "role": "system", "content": "Caller system text" },
+                { "role": "user", "content": "hello" }
+            ]
+        });
+        normalize_opencode_request_for_lane("muse-ember-1.1-free", &mut body, WireFormat::OpenAiResponses);
+        apply_fingerprint_tools(&mut body, WireFormat::OpenAiResponses);
+
+        assert!(body.get("instructions").is_none());
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["role"].as_str(), Some("developer"));
+        let harness = input[0]["content"].as_str().unwrap();
+        assert!(harness.contains(OPENCODE_PROMPT_MARKER));
+        assert!(harness.contains("Caller instructions"));
+        assert!(harness.contains("Caller system text"));
+        assert_eq!(input[1]["role"].as_str(), Some("user"));
+        assert!(body["include"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("reasoning.encrypted_content")));
     }
 }

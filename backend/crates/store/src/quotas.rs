@@ -1314,7 +1314,7 @@ fn ipv4_slash24_bucket(ip_key: &str) -> String {
 /// Interleaves healthy candidates across distinct IPv4 `/24` subnets so Round-Robin selection
 /// and failover immediately hop across separate network blocks instead of walking sequential
 /// siblings inside a single rate-limited `/24` datacenter subnet.
-fn interleave_candidates_by_subnet(candidates: Vec<IpCandidate>) -> Vec<IpCandidate> {
+pub fn interleave_candidates_by_subnet(candidates: Vec<IpCandidate>) -> Vec<IpCandidate> {
     if candidates.len() <= 2 {
         return candidates;
     }

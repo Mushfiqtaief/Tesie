@@ -37,8 +37,10 @@ use crate::opencode::fingerprint::{
 use crate::opencode::session::{
     OPENCODE_CLIENT, OPENCODE_V2_UA, canonical_session_id, extract_child_session,
     extract_conversation_hint, extract_native_opencode_session, extract_parent_session,
-    generate_session_id, has_valid_opencode_v2_ua, header_ci, is_valid_v2_project_id,
-    observe_upstream_date_header, random_project_id, upstream_now_ms,
+    generate_session_id, has_valid_opencode_v2_ua, header_ci, installation_project_id,
+    invalidate_opencode_project_for_session, is_valid_v2_project_id,
+    observe_upstream_date_header, opencode_project_for_session,
+    rotate_opencode_project_for_session, upstream_now_ms,
 };
 use crate::translator::sse::{
     is_upstream_quota_exhausted, pre_commit_sse_response, SsePreCommit,
@@ -1245,6 +1247,7 @@ impl OpenCodeEngine {
                 .or_else(|| candidate.proxy.ip.clone())
                 .or_else(|| Some(ip_key.clone()));
             let mut retried_fresh_session = false;
+            let mut retried_project_rotation = false;
             let mut overload_attempt = 0usize;
 
             loop {
@@ -1467,6 +1470,35 @@ impl OpenCodeEngine {
                             let lat = (now_ms() - attempt_start).max(0);
                             let queue_interval_ms = oc_cfg.probe_interval_sec.clamp(5, 86_400) * 1000;
                             if is_quota {
+                                if !retried_project_rotation
+                                    && let Some(_fresh_session) = self
+                                        .rotate_session_and_project(
+                                            &ip_key,
+                                            conv_hint.as_deref(),
+                                            native_session.as_deref(),
+                                            &session,
+                                            &req.headers,
+                                            oc_cfg.session_ttl_ms,
+                                        )
+                                        .await?
+                                {
+                                    retried_project_rotation = true;
+                                    attempt_legs.push(AttemptLeg {
+                                        attempt: attempt_num,
+                                        proxy: candidate.proxy.name.clone(),
+                                        egress_ip: egress_display.clone(),
+                                        status: 429,
+                                        latency_ms: lat,
+                                        phase: "sse_project_rotation_replay".into(),
+                                        model: Some(parsed.model_id.clone()),
+                                        wire_model: None,
+                                        reasoning_level: reasoning_level.clone(),
+                                        cooldown_applied: None,
+                                        session_id: Some(session.clone()),
+                                        detail: Some(truncate_snippet(&raw_detail, 240)),
+                                    });
+                                    continue;
+                                }
                                 self.invalidate_session(&ip_key, conv_hint.as_deref(), &session)
                                     .await;
                                 saw_rate_limit = true;
@@ -1645,6 +1677,46 @@ impl OpenCodeEngine {
                 }
 
                 let is_quota_exceeded = is_upstream_quota_exhausted(&err_body);
+
+                // The free gate accounts quota per x-opencode-project as well as per session:
+                // replaying on a fresh session bound to the spent installation project is refused
+                // again. Rotate the project together with the session once before cooling this exit.
+                if status == 429
+                    && is_quota_exceeded
+                    && !retried_project_rotation
+                    && let Some(_fresh_session) = self
+                        .rotate_session_and_project(
+                            &ip_key,
+                            conv_hint.as_deref(),
+                            native_session.as_deref(),
+                            &session,
+                            &req.headers,
+                            oc_cfg.session_ttl_ms,
+                        )
+                        .await?
+                {
+                    retried_project_rotation = true;
+                    attempt_legs.push(AttemptLeg {
+                        attempt: attempt_num,
+                        proxy: candidate.proxy.name.clone(),
+                        egress_ip: egress_display.clone(),
+                        status: 429,
+                        latency_ms: lat,
+                        phase: "project_rotation_replay".into(),
+                        model: Some(parsed.model_id.clone()),
+                        wire_model: None,
+                        reasoning_level: reasoning_level.clone(),
+                        cooldown_applied: None,
+                        session_id: Some(session),
+                        detail: Some(truncate_snippet(&err_body, 240)),
+                    });
+                    debug!(
+                        proxy = %candidate.proxy.name,
+                        "OpenCode free usage-limit 429; rotated project with session and replaying once"
+                    );
+                    continue;
+                }
+
                 if status == 429 || status == 402 || status == 403 || (status == 400 && is_quota_exceeded) {
                     self.invalidate_session(&ip_key, conv_hint.as_deref(), &session)
                         .await;
@@ -2146,7 +2218,58 @@ impl OpenCodeEngine {
                 guard.remove(&key);
             }
         }
+        invalidate_opencode_project_for_session(session);
         let _ = self.store.quotas().invalidate_session(ip_key, session).await;
+    }
+
+    /// Rotates a router-owned stable session and its `x-opencode-project` together on a
+    /// usage-limit 429: a fresh session on a spent installation project is refused again.
+    /// Returns the fresh session id, or `None` when the caller pinned the identity/project.
+    async fn rotate_session_and_project(
+        &self,
+        ip_key: &str,
+        conv_hint: Option<&str>,
+        native_session: Option<&str>,
+        failed_session: &str,
+        downstream_headers: &[(String, String)],
+        ttl_ms: i64,
+    ) -> Result<Option<String>> {
+        if native_session.is_some()
+            || header_ci(downstream_headers, "x-opencode-project")
+                .map(str::trim)
+                .is_some_and(|p| is_valid_v2_project_id(p))
+        {
+            return Ok(None);
+        }
+        self.invalidate_session(ip_key, conv_hint, failed_session)
+            .await;
+        let now = now_ms();
+        let calibrated_now = upstream_now_ms().max(0) as u64;
+        let fresh = self
+            .store
+            .quotas()
+            .get_or_mint_session(ip_key, ttl_ms, now, || {
+                generate_session_id(Some(calibrated_now))
+            })
+            .await?;
+        if fresh == failed_session {
+            return Ok(None);
+        }
+        if let Some(hint) = conv_hint {
+            let key = format!("{ip_key}\0{hint}");
+            let mut guard = self.conv_sessions.lock().unwrap();
+            if guard.len() >= MAX_CONV_SESSIONS
+                && let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+            guard.insert(key, (fresh.clone(), now));
+        }
+        rotate_opencode_project_for_session(failed_session, &fresh);
+        Ok(Some(fresh))
     }
 
     fn build_free_headers(
@@ -2178,7 +2301,8 @@ impl OpenCodeEngine {
             .filter(|s| is_valid_v2_project_id(s))
         {
             Some(p) => p.to_string(),
-            None => random_project_id(),
+            None => opencode_project_for_session(session)
+                .unwrap_or_else(installation_project_id),
         };
 
         let root_session = parent_session.unwrap_or(session);

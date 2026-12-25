@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -33,8 +34,138 @@ static BOOT_NONCE: LazyLock<[u8; 16]> = LazyLock::new(|| {
 static SESSION_CLOCK: Mutex<(u64, u32)> = Mutex::new((0, 0));
 static UPSTREAM_CLOCK_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
 
-pub const OPENCODE_V2_UA: &str = "opencode/latest/2.1.1/cli";
+pub const OPENCODE_V2_UA: &str = "opencode/latest/2.5.1/cli";
 pub const OPENCODE_CLIENT: &str = "cli";
+
+const ROTATED_PROJECT_LIMIT: usize = 1024;
+static ROTATED_PROJECTS: LazyLock<Mutex<(HashMap<String, String>, VecDeque<String>)>> =
+    LazyLock::new(|| Mutex::new((HashMap::new(), VecDeque::new())));
+static INSTALLATION_PROJECT: LazyLock<String> =
+    LazyLock::new(|| project_id_for_directory(&current_working_directory()));
+
+fn current_working_directory() -> String {
+    std::env::current_dir()
+        .ok()
+        .and_then(|p| p.canonicalize().ok().or(Some(p)))
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "/workspace".to_string())
+}
+
+fn sha1_hex(input: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn normalize_git_remote_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(".git");
+    let (host, path) = if let Some(rest) = trimmed.strip_prefix("git@") {
+        let (host, path) = rest.split_once(':')?;
+        (host.to_string(), path.trim_start_matches('/').to_string())
+    } else if let Ok(url) = url::Url::parse(trimmed) {
+        (
+            url.host_str()?.to_string(),
+            url.path().trim_start_matches('/').to_string(),
+        )
+    } else {
+        return None;
+    };
+    if host.is_empty() || path.is_empty() {
+        return None;
+    }
+    Some(format!("{}/{}", host.to_ascii_lowercase(), path))
+}
+
+/// Mirrors anomalyco/opencode `Project.resolve`: sha1(`git-remote:<host>/<path>`)
+/// inside a git checkout, else sha1(`directory:<abs path>`). No shell or exec.
+pub fn project_id_for_directory(dir: &str) -> String {
+    let path = std::path::Path::new(dir);
+    let git_dir = path.join(".git");
+    if git_dir.exists() {
+        let head = git_dir.join("HEAD");
+        if let Ok(content) = std::fs::read_to_string(&head)
+            && let Some(branch) = content.trim().strip_prefix("ref: ")
+        {
+            let ref_path = git_dir.join(branch);
+            if let Ok(remote_name) = std::fs::read_to_string(&ref_path) {
+                let cfg_path = git_dir.join("config");
+                if let Ok(cfg) = std::fs::read_to_string(&cfg_path) {
+                    let remote = remote_name.trim().rsplit('/').next().unwrap_or("origin");
+                    let section = format!("[remote \"{remote}\"]");
+                    if let Some(block) = cfg.split(&section).nth(1)
+                        && let Some(line) = block
+                            .lines()
+                            .take_while(|l| !l.trim_start().starts_with('['))
+                            .find(|l| l.trim_start().starts_with("url"))
+                        && let Some((_, raw_url)) = line.split_once('=')
+                        && let Some(normalized) = normalize_git_remote_url(raw_url)
+                    {
+                        return sha1_hex(&format!("git-remote:{normalized}"));
+                    }
+                }
+            }
+        }
+        if let Ok(cfg) = std::fs::read_to_string(git_dir.join("config"))
+            && let Some(line) = cfg.lines().find(|l| l.trim_start().starts_with("url"))
+            && let Some((_, raw_url)) = line.split_once('=')
+            && let Some(normalized) = normalize_git_remote_url(raw_url)
+        {
+            return sha1_hex(&format!("git-remote:{normalized}"));
+        }
+    }
+    sha1_hex(&format!("directory:{dir}"))
+}
+
+pub fn installation_project_id() -> String {
+    INSTALLATION_PROJECT.clone()
+}
+
+/// Returns the rotated project registered for a session, or `None` when the
+/// session has no rotation registered.
+pub fn opencode_project_for_session(session: &str) -> Option<String> {
+    let key = session.trim();
+    if key.is_empty() {
+        return None;
+    }
+    ROTATED_PROJECTS.lock().unwrap().0.get(key).cloned()
+}
+
+/// Mints a fresh project for `fresh_session`, drops any project registered for
+/// `failed_session`, and returns the fresh project's id. Re-rotating onto a
+/// session that already has one keeps it so a lost race does not burn a bucket.
+pub fn rotate_opencode_project_for_session(failed_session: &str, fresh_session: &str) -> String {
+    let failed_key = failed_session.trim().to_string();
+    let fresh_key = fresh_session.trim().to_string();
+    let mut guard = ROTATED_PROJECTS.lock().unwrap();
+    let (map, order) = &mut *guard;
+    if !failed_key.is_empty() {
+        order.retain(|k| k != &failed_key);
+        map.remove(&failed_key);
+    }
+    if let Some(existing) = map.get(&fresh_key) {
+        return existing.clone();
+    }
+    let project = random_project_id();
+    map.insert(fresh_key.clone(), project.clone());
+    order.push_back(fresh_key);
+    while order.len() > ROTATED_PROJECT_LIMIT {
+        if let Some(oldest) = order.pop_front() {
+            map.remove(&oldest);
+        }
+    }
+    project
+}
+
+pub fn invalidate_opencode_project_for_session(session: &str) {
+    let key = session.trim().to_string();
+    if key.is_empty() {
+        return;
+    }
+    let mut guard = ROTATED_PROJECTS.lock().unwrap();
+    guard.1.retain(|k| k != &key);
+    guard.0.remove(&key);
+}
 
 /// Calibrates our session/prompt clock against `opencode.ai`'s HTTP `Date` response header.
 /// Free-tier risk checks reject `ses_` timestamps skewed significantly from upstream UTC time
@@ -340,5 +471,35 @@ mod tests {
         }
         assert!(has_valid_opencode_v2_ua(OPENCODE_V2_UA));
         assert!(!has_valid_opencode_v2_ua("opencode/1.18.31"));
+    }
+
+    #[test]
+    fn derives_project_id_and_rotates_with_session() {
+        let derived = project_id_for_directory("/tmp/tesie-no-git-project");
+        assert!(is_valid_v2_project_id(&derived));
+        assert_eq!(derived, sha1_hex("directory:/tmp/tesie-no-git-project"));
+        assert_eq!(
+            derive_git_remote_for_test(),
+            Some("github.com/user/repo".into())
+        );
+
+        let first = "ses_000000000001aaaaaaaaaaaaaa";
+        let fresh = "ses_000000000002bbbbbbbbbbbbbb";
+        invalidate_opencode_project_for_session(first);
+        invalidate_opencode_project_for_session(fresh);
+        assert!(opencode_project_for_session(first).is_none());
+        let rotated = rotate_opencode_project_for_session(first, fresh);
+        assert!(is_valid_v2_project_id(&rotated));
+        assert_eq!(
+            opencode_project_for_session(fresh).as_deref(),
+            Some(rotated.as_str())
+        );
+        assert_eq!(rotate_opencode_project_for_session(first, fresh), rotated);
+        invalidate_opencode_project_for_session(fresh);
+        assert!(opencode_project_for_session(fresh).is_none());
+    }
+
+    fn derive_git_remote_for_test() -> Option<String> {
+        normalize_git_remote_url("git@github.com:user/repo.git")
     }
 }

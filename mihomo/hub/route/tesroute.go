@@ -118,6 +118,8 @@ func newOpenCodeClientHelloSpec() utls.ClientHelloSpec {
 				utls.ECDSAWithP384AndSHA384,
 				utls.PSSWithSHA384,
 				utls.PKCS1WithSHA384,
+				utls.Ed25519,
+				utls.ECDSAWithP521AndSHA512,
 				utls.PSSWithSHA512,
 				utls.PKCS1WithSHA512,
 				utls.PKCS1WithSHA1,

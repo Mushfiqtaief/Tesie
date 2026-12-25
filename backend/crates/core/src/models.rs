@@ -119,17 +119,32 @@ impl ProxyNode {
         if let Some(ip) = self.egress_ip.as_deref().map(str::trim)
             && !ip.is_empty()
         {
-            return ip.to_string();
+            return normalize_proxy_ip_key(ip);
         }
         if let Some(ip) = self.ip.as_deref().map(str::trim)
             && let Ok(parsed) = ip.parse::<IpAddr>()
             && !parsed.is_loopback()
             && !parsed.is_unspecified()
         {
-            return ip.to_string();
+            return normalize_proxy_ip_key(ip);
         }
         format!("unprobed:{}", self.name)
     }
+}
+
+/// IPv6 egress quota is accounted per /64 prefix, so collapse global-unicast
+/// IPv6 addresses to their /64 bucket in the same way IPv4 uses /24 subnets.
+fn normalize_proxy_ip_key(ip: &str) -> String {
+    if let Ok(IpAddr::V6(addr)) = ip.parse::<IpAddr>() {
+        let segs = addr.segments();
+        if (segs[0] & 0xe000) == 0x2000 {
+            return format!(
+                "{:x}:{:x}:{:x}:{:x}",
+                segs[0], segs[1], segs[2], segs[3]
+            );
+        }
+    }
+    ip.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
