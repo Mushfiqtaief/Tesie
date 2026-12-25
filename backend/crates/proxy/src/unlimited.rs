@@ -81,7 +81,10 @@ impl WarpEndpoint {
         obj.insert("udp".into(), json!(true));
         obj.insert("mtu".into(), json!(1280));
         obj.insert("persistent-keepalive".into(), json!(15));
-        obj.insert("ip-version".into(), json!("ipv4"));
+        // WARP should egress over its own IPv6 /64: the tunnel only carries the
+        // IPv6 local address (mihomo emits `allowed_ip=::/0`), so IPv4 dials have
+        // no route. Force AAAA resolution for the inner target.
+        obj.insert("ip-version".into(), json!("ipv6"));
         if let Some(relay) = self.dialer_proxy.as_deref() {
             obj.insert("dialer-proxy".into(), json!(relay));
         }
@@ -522,17 +525,19 @@ fn parse_warp_registration(
     let peer = body
         .pointer("/config/peers/0")
         .ok_or("WARP response missing peer")?;
+    // Prefer numeric edge addresses over the hostname: the outer WireGuard UDP
+    // transport then needs no DNS lookup inside the container.
     let raw_endpoint = peer
-        .pointer("/endpoint/host")
+        .pointer("/endpoint/v4")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
-            peer.pointer("/endpoint/v4")
+            peer.pointer("/endpoint/v6")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
         })
         .or_else(|| {
-            peer.pointer("/endpoint/v6")
+            peer.pointer("/endpoint/host")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
         })
@@ -663,6 +668,12 @@ pub async fn ensure_warp_pool(
 
 static WARP_OUTBOUNDS: std::sync::OnceLock<Mutex<Vec<Value>>> = std::sync::OnceLock::new();
 
+fn warp_node_index(name: &str) -> Option<usize> {
+    name.strip_prefix("WARP_IPV6_")
+        .and_then(|suffix| suffix.parse::<usize>().ok())
+        .filter(|idx| *idx > 0)
+}
+
 pub fn cached_warp_outbounds() -> Vec<Value> {
     WARP_OUTBOUNDS
         .get_or_init(|| Mutex::new(Vec::new()))
@@ -675,6 +686,40 @@ pub fn set_cached_warp_outbounds(outbounds: Vec<Value>) {
     if let Ok(mut g) = WARP_OUTBOUNDS.get_or_init(|| Mutex::new(Vec::new())).lock() {
         *g = outbounds;
     }
+}
+
+/// Repairs outbounds persisted by earlier builds (IPv4 DNS preference and a
+/// hostname edge endpoint) so already-registered WARP nodes keep working
+/// without a full re-registration.
+async fn repair_stored_warp_outbound(obj: &mut serde_json::Map<String, Value>) -> bool {
+    let mut dirty = false;
+    if obj.get("ip-version").and_then(Value::as_str) != Some("ipv6") {
+        obj.insert("ip-version".into(), json!("ipv6"));
+        dirty = true;
+    }
+    let server = obj
+        .get("server")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !server.is_empty() && server.parse::<std::net::IpAddr>().is_err() {
+        let resolved = tokio::net::lookup_host((server.as_str(), 2408))
+            .await
+            .ok()
+            .and_then(|addrs| {
+                addrs
+                    .filter_map(|addr| match addr.ip() {
+                        std::net::IpAddr::V4(ip) => Some(ip.to_string()),
+                        std::net::IpAddr::V6(_) => None,
+                    })
+                    .next()
+            });
+        if let Some(ip) = resolved {
+            obj.insert("server".into(), json!(ip));
+            dirty = true;
+        }
+    }
+    dirty
 }
 
 /// Applies the configured anonymous WARP IPv6 pool to the proxy store.
@@ -780,6 +825,17 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
 
     let mut enabled_count = 0usize;
     for node in &warp_nodes {
+        let Some(index) = warp_node_index(&node.name) else {
+            continue;
+        };
+        if index > pool_size {
+            // Shrinking the pool must also retire excess nodes, otherwise the
+            // selector keeps routing through endpoints the user disabled.
+            if node.enabled {
+                let _ = store.proxies().set_proxy_enabled(&node.name, false).await;
+            }
+            continue;
+        }
         let Some(raw) = node.raw_outbound_json.as_deref() else {
             continue;
         };
@@ -793,6 +849,7 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
             .get("dialer-proxy")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let mut dirty = repair_stored_warp_outbound(obj).await;
         match &relay_name {
             Some(name) => {
                 obj.insert("dialer-proxy".into(), json!(name));
@@ -801,7 +858,10 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
                 obj.remove("dialer-proxy");
             }
         }
-        if before != relay_name
+        if before != relay_name {
+            dirty = true;
+        }
+        if dirty
             && let Ok(encoded) = serde_json::to_string(&parsed)
         {
             let _ = store
@@ -824,7 +884,7 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
     let used_names: HashSet<String> = warp_nodes.iter().map(|p| p.name.clone()).collect();
     let mut pending_names: Vec<String> = Vec::with_capacity(need);
     let mut idx = 1usize;
-    while pending_names.len() < need && idx <= 1024 {
+    while pending_names.len() < need && idx <= pool_size {
         let name = format!("WARP_IPV6_{idx}");
         if !used_names.contains(&name) {
             pending_names.push(name);
@@ -1029,7 +1089,7 @@ mod tests {
         assert!(outbound.get("ip").is_none());
         assert_eq!(outbound["dialer-proxy"].as_str(), Some("WARP_UDP_RELAY"));
         assert_eq!(outbound["persistent-keepalive"].as_i64(), Some(15));
-        assert_eq!(outbound["ip-version"].as_str(), Some("ipv4"));
+        assert_eq!(outbound["ip-version"].as_str(), Some("ipv6"));
         assert_eq!(outbound["port"].as_i64(), Some(2408));
     }
 
@@ -1056,7 +1116,7 @@ mod tests {
         });
         let ep = parse_warp_registration(&body, "WARP_IPV6_1".into(), "priv".into(), "pub".into())
             .expect("live registration shape must parse");
-        assert_eq!(ep.endpoint_host, "engage.cloudflareclient.com");
+        assert_eq!(ep.endpoint_host, "162.159.192.10");
         assert_eq!(ep.endpoint_port, 2408);
         assert_eq!(
             ep.endpoint_public_key,
@@ -1080,5 +1140,14 @@ mod tests {
             parse_warp_registration(&alt, "WARP_IPV6_2".into(), "p".into(), "q".into()).unwrap();
         assert_eq!(ep2.endpoint_host, "162.159.192.10");
         assert_eq!(ep2.endpoint_port, 2408);
+    }
+
+    #[test]
+    fn parses_warp_node_index() {
+        assert_eq!(warp_node_index("WARP_IPV6_1"), Some(1));
+        assert_eq!(warp_node_index("WARP_IPV6_98"), Some(98));
+        assert_eq!(warp_node_index("WARP_IPV6_0"), None);
+        assert_eq!(warp_node_index("WARP_IPV6_x"), None);
+        assert_eq!(warp_node_index("WARP_UDP_RELAY"), None);
     }
 }

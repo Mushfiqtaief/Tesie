@@ -88,6 +88,7 @@ pub struct MihomoController {
     states_cache: tokio::sync::RwLock<Option<(i64, Arc<HashMap<String, MihomoProxyState>>)>>,
     states_refresh_lock: tokio::sync::Mutex<()>,
     health_cache: tokio::sync::RwLock<Option<(i64, MihomoHealth)>>,
+    reload_inflight: AtomicBool,
 }
 
 fn spawn_core_log_readers(child: &mut Child) {
@@ -156,6 +157,7 @@ impl MihomoController {
             states_cache: tokio::sync::RwLock::new(None),
             states_refresh_lock: tokio::sync::Mutex::new(()),
             health_cache: tokio::sync::RwLock::new(None),
+            reload_inflight: AtomicBool::new(false),
         })
     }
 
@@ -170,8 +172,10 @@ impl MihomoController {
             .map_err(|e| TesRouteError::ProxyRelay(format!("resolve work_dir: {e}")))?;
         let config_path = abs_work_dir.join("config.yaml");
 
-        let nodes = store.proxies().list_proxies().await?;
+        // Register/warm the WARP pool before reading nodes so the generated config
+        // contains every endpoint that the selector can pick from the store.
         crate::unlimited::sync_warp_pool(store).await;
+        let nodes = store.proxies().list_proxies().await?;
         let configured_url = store
             .settings()
             .get_settings()
@@ -248,6 +252,7 @@ impl MihomoController {
             states_cache: tokio::sync::RwLock::new(None),
             states_refresh_lock: tokio::sync::Mutex::new(()),
             health_cache: tokio::sync::RwLock::new(None),
+            reload_inflight: AtomicBool::new(false),
         });
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -340,6 +345,7 @@ impl MihomoController {
             warn!("TesieCore child process is not running; regenerating config and respawning");
             // A failed query must abort the respawn: writing an empty config.yaml here
             // silently drops the whole proxy pool.
+            crate::unlimited::sync_warp_pool(store).await;
             let nodes = store.proxies().list_proxies().await?;
             let configured_url = store
                 .settings()
@@ -384,6 +390,7 @@ impl MihomoController {
                     }
                     info!("respawned TesieCore process successfully");
                     *self.health_cache.write().await = None;
+                    self.invalidate_proxy_states_cache().await;
                     tokio::time::sleep(Duration::from_millis(600)).await;
                 }
                 Err(err) => {
@@ -762,6 +769,7 @@ impl MihomoController {
                         warn!(error = %err, "scheduled mihomo pool delay test failed");
                         let _ = ctl.ensure_child_running(&store).await;
                     }
+                    ctl.reconcile_core_with_store(&store).await;
                     continue;
                 }
 
@@ -774,10 +782,69 @@ impl MihomoController {
         });
     }
 
+    /// Spawns a coalesced background config reload so a request path can heal
+    /// store/core drift without blocking on the reload lock or WARP registration.
+    pub fn request_background_reload(self: &Arc<Self>, store: &Store) {
+        if self.reload_inflight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let ctl = Arc::clone(self);
+        let store = store.clone();
+        tokio::spawn(async move {
+            let result = ctl.reload_from_store(&store).await;
+            ctl.reload_inflight.store(false, Ordering::Release);
+            if let Err(err) = result {
+                warn!(error = %err, "background TesieCore reload failed");
+            }
+        });
+    }
+
+    /// Detects store-enabled proxies that the running TesieCore does not know about
+    /// (the source of `proxy "X" not found in TesieCore` 404s), reloads the config,
+    /// and disables any node the core still rejects so the drift converges.
+    pub async fn reconcile_core_with_store(self: &Arc<Self>, store: &Store) {
+        let Ok(states) = self.fetch_proxy_states_internal(false).await else {
+            return;
+        };
+        let Ok(nodes) = store.proxies().list_proxies_lean().await else {
+            return;
+        };
+        let missing: Vec<String> = nodes
+            .iter()
+            .filter(|n| !n.is_direct && n.enabled && !states.contains_key(&n.name))
+            .map(|n| n.name.clone())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        warn!(
+            missing = missing.len(),
+            sample = %missing.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+            "TesieCore is missing store-enabled proxies; reloading configuration"
+        );
+        if let Err(err) = self.reload_from_store(store).await {
+            warn!(error = %err, "reconcile reload failed");
+            return;
+        }
+        let Ok(states_after) = self.fetch_proxy_states_internal(false).await else {
+            return;
+        };
+        for name in missing.iter().filter(|name| !states_after.contains_key(*name)) {
+            if store.proxies().set_proxy_enabled(name, false).await.is_ok() {
+                warn!(
+                    proxy = %name,
+                    "TesieCore rejected this proxy node; disabled it in the store to avoid relay 404s"
+                );
+            }
+        }
+    }
+
     pub async fn reload_from_store(&self, store: &Store) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
-        let nodes = store.proxies().list_proxies().await?;
+        // Sync the WARP pool BEFORE reading nodes: newly registered endpoints must
+        // land in the same config we are about to push to TesieCore.
         crate::unlimited::sync_warp_pool(store).await;
+        let nodes = store.proxies().list_proxies().await?;
         let configured_url = store
             .settings()
             .get_settings()
@@ -824,6 +891,7 @@ impl MihomoController {
             )));
         }
         *self.health_cache.write().await = None;
+        self.invalidate_proxy_states_cache().await;
         info!(
             target: "tesie_proxy::reload",
             proxies = nodes.len(),

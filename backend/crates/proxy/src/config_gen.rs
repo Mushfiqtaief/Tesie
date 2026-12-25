@@ -194,6 +194,9 @@ pub fn node_to_mihomo_outbound(node: &ProxyNode) -> Result<Option<Value>> {
             ))
         })?;
         obj.insert("name".into(), Value::String(node.name.clone()));
+        if obj.get("type").and_then(Value::as_str) == Some("wireguard") {
+            validate_wireguard_outbound(&node.name, &val)?;
+        }
         return Ok(Some(val));
     }
 
@@ -204,6 +207,48 @@ pub fn node_to_mihomo_outbound(node: &ProxyNode) -> Result<Option<Value>> {
     }
 
     Ok(None)
+}
+
+/// Rejects malformed WireGuard outbounds (e.g. a half-registered WARP node) up
+/// front: mihomo aborts the whole `/configs` reload if one proxy fails to parse,
+/// which would leave every other proxy in the store missing from the core.
+fn validate_wireguard_outbound(name: &str, outbound: &Value) -> Result<()> {
+    let bad = |reason: &str| {
+        Err(TesRouteError::BadRequest(format!(
+            "invalid wireguard outbound for {name}: {reason}"
+        )))
+    };
+    for key in ["private-key", "public-key"] {
+        let raw = outbound.get(key).and_then(Value::as_str).unwrap_or("").trim();
+        let decoded = URL_SAFE_NO_PAD
+            .decode(raw)
+            .or_else(|_| STANDARD.decode(raw));
+        if !matches!(decoded, Ok(bytes) if bytes.len() == 32) {
+            return bad(&format!("{key} must be a 32-byte base64 x25519 key"));
+        }
+    }
+    let server = outbound
+        .get("server")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if server.is_empty() || server.chars().any(char::is_whitespace) {
+        return bad("server must be a non-empty host or IP literal");
+    }
+    let port = outbound.get("port").and_then(Value::as_u64).unwrap_or(0);
+    if !(1..=65_535).contains(&port) {
+        return bad("port must be 1..65535");
+    }
+    let has_address = ["ip", "ipv6"].iter().any(|key| {
+        outbound
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty())
+    });
+    if !has_address {
+        return bad("requires an ip or ipv6 local address");
+    }
+    Ok(())
 }
 
 pub fn generate_mihomo_yaml(
@@ -354,5 +399,38 @@ mod tests {
         assert!(yaml.contains("name: p1"));
         assert!(yaml.contains("TESIE_POOL"));
         assert!(!yaml.contains("name: DIRECT"));
+    }
+
+    #[test]
+    fn skips_malformed_wireguard_but_keeps_valid_and_other_nodes() {
+        let valid_key = STANDARD.encode([7u8; 32]);
+        let valid_wg = json!({
+            "name": "WARP_IPV6_1",
+            "type": "wireguard",
+            "server": "engage.cloudflareclient.com",
+            "port": 2408,
+            "ipv6": "2606:4700:110:83c7::1",
+            "private-key": valid_key,
+            "public-key": valid_key,
+        });
+        let broken_wg = json!({
+            "name": "WARP_IPV6_2",
+            "type": "wireguard",
+            "server": "engage.cloudflareclient.com",
+            "port": 2408,
+            "ipv6": "2606:4700:110:83c7::2",
+            "private-key": "not-a-key",
+            "public-key": valid_key,
+        });
+        let nodes = vec![
+            mk_node("WARP_IPV6_1", None, Some(&valid_wg.to_string()), false),
+            mk_node("WARP_IPV6_2", None, Some(&broken_wg.to_string()), false),
+            mk_node("p1", Some("http://127.0.0.1:8080"), None, false),
+        ];
+        let yaml = generate_mihomo_yaml("127.0.0.1:29090", "secret", &nodes).unwrap();
+        assert!(yaml.contains("WARP_IPV6_1"));
+        assert!(!yaml.contains("WARP_IPV6_2"));
+        assert!(yaml.contains("p1"));
+        assert!(yaml.contains("ipv6: true"));
     }
 }

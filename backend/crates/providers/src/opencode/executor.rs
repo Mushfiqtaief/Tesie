@@ -1831,6 +1831,39 @@ impl OpenCodeEngine {
                     break;
                 }
 
+                // TesieCore answered 404 because the proxy name is absent from the running
+                // core (store/core drift). That is a local fault, not an upstream reply:
+                // drop the stale state snapshot, schedule a config reload, and fail over.
+                if status == 404 && err_body.contains("not found in TesieCore") {
+                    self.quarantine_broken_proxy(&candidate.proxy.id, &candidate.proxy.name)
+                        .await;
+                    self.mihomo.invalidate_proxy_states_cache().await;
+                    self.mihomo.request_background_reload(&self.store);
+                    warn!(
+                        proxy = %candidate.proxy.name,
+                        "TesieCore proxy missing; refreshing core config and failing over"
+                    );
+                    attempt_legs.push(AttemptLeg {
+                        attempt: attempt_num,
+                        proxy: candidate.proxy.name.clone(),
+                        egress_ip: egress_display.clone(),
+                        status,
+                        latency_ms: lat,
+                        phase: "relay_proxy_missing".into(),
+                        model: Some(parsed.model_id.clone()),
+                        wire_model: None,
+                        reasoning_level: reasoning_level.clone(),
+                        cooldown_applied: Some("quarantined until core reload".into()),
+                        session_id: Some(session),
+                        detail: Some(truncate_snippet(&err_body, 240)),
+                    });
+                    last_error = Some(format!(
+                        "proxy {} is missing from TesieCore; reloading core config",
+                        candidate.proxy.name
+                    ));
+                    break;
+                }
+
                 if tesie_core::is_context_length_error(status, &err_body) {
                     info!(
                         model = %parsed.model_id,

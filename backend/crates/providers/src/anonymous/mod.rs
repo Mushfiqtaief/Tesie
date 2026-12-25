@@ -459,6 +459,34 @@ impl AnonymousEngine {
                     continue;
                 }
 
+                if status_code == 404 && err_text.contains("not found in TesieCore") {
+                    let ts = now_ms();
+                    self.mihomo.mark_proxy_unhealthy(&candidate.proxy.name, ts);
+                    self.mihomo.invalidate_proxy_states_cache().await;
+                    self.mihomo.request_background_reload(&self.store);
+                    warn!(
+                        provider = self.spec.provider_id,
+                        proxy = %candidate.proxy.name,
+                        "TesieCore proxy missing; refreshing core config and failing over"
+                    );
+                    attempt_legs.push(AttemptLeg {
+                        attempt: attempt_num,
+                        proxy: candidate.proxy.name.clone(),
+                        egress_ip: egress_display.clone(),
+                        status: status_code,
+                        latency_ms: lat,
+                        phase: "relay_proxy_missing".into(),
+                        model: Some(parsed.model_id.clone()),
+                        wire_model: Some(upstream_model_id.clone()),
+                        reasoning_level: reasoning_level.clone(),
+                        cooldown_applied: Some("quarantined until core reload".into()),
+                        session_id: None,
+                        detail: Some(err_text.chars().take(256).collect()),
+                    });
+                    last_error = Some("TesieCore proxy missing; reloading core config".into());
+                    continue;
+                }
+
                 warn!(
                     provider = self.spec.provider_id,
                     proxy = %candidate.proxy.name,
