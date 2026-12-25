@@ -228,6 +228,86 @@ pub struct OpenCodeEngine {
     probe_notify: Notify,
     last_bridge_event: Arc<Mutex<Option<tesie_core::BridgeEvent>>>,
     bridge_stats: Arc<Mutex<tesie_core::BridgeStats>>,
+    /// Anonymous-lane circuit breaker state (consecutive failures, open
+    /// until, half-open probe flag). See `LaneBreaker`.
+    lane_breaker: Arc<Mutex<LaneBreaker>>,
+}
+
+/// Per-lane circuit breaker for the OpenCode free lane: after
+/// `LANE_BREAKER_THRESHOLD` consecutive quota failures the lane pauses for a
+/// doubling window (30s base, 30m cap); after expiry exactly one half-open
+/// probe is admitted. Success closes it; deterministic request errors close
+/// it neutrally (no strike); another quota failure re-opens at the next
+/// window. Prevents retry storms against a globally exhausted egress set.
+#[derive(Debug)]
+struct LaneBreaker {
+    consecutive_failures: u32,
+    open_until_ms: i64,
+    strikes: u32,
+    probe_in_flight: bool,
+}
+
+const LANE_BREAKER_THRESHOLD: u32 = 6;
+const LANE_BREAKER_BASE_MS: i64 = 30_000;
+const LANE_BREAKER_MAX_MS: i64 = 30 * 60 * 1000;
+
+impl LaneBreaker {
+    fn new() -> Self {
+        Self {
+            consecutive_failures: 0,
+            open_until_ms: 0,
+            strikes: 0,
+            probe_in_flight: false,
+        }
+    }
+
+    /// Returns true when a request may proceed. When the breaker is open but
+    /// expired, admits exactly one half-open probe.
+    fn allow(&mut self, now: i64) -> bool {
+        if self.open_until_ms == 0 {
+            return true;
+        }
+        if now < self.open_until_ms {
+            return false;
+        }
+        if self.probe_in_flight {
+            return false;
+        }
+        self.probe_in_flight = true;
+        true
+    }
+
+    fn on_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.strikes = 0;
+        self.open_until_ms = 0;
+        self.probe_in_flight = false;
+    }
+
+    /// Deterministic (request-level) errors: close without a strike.
+    fn on_neutral(&mut self) {
+        self.probe_in_flight = false;
+        if self.open_until_ms != 0 && now_ms() >= self.open_until_ms {
+            self.open_until_ms = 0;
+            self.consecutive_failures = 0;
+        }
+    }
+
+    fn on_quota_failure(&mut self, now: i64) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.probe_in_flight = false;
+        if self.consecutive_failures >= LANE_BREAKER_THRESHOLD {
+            self.strikes = self.strikes.saturating_add(1);
+            let shift = (self.strikes - 1).min(6);
+            let window = (LANE_BREAKER_BASE_MS << shift).min(LANE_BREAKER_MAX_MS);
+            self.open_until_ms = now.saturating_add(window);
+            self.consecutive_failures = 0;
+        }
+    }
+
+    fn remaining_ms(&self, now: i64) -> i64 {
+        (self.open_until_ms - now).max(0)
+    }
 }
 
 impl OpenCodeEngine {
@@ -266,6 +346,7 @@ impl OpenCodeEngine {
             probe_notify: Notify::new(),
             last_bridge_event: Arc::new(Mutex::new(None)),
             bridge_stats: Arc::new(Mutex::new(tesie_core::BridgeStats::default())),
+            lane_breaker: Arc::new(Mutex::new(LaneBreaker::new())),
         }
     }
 
@@ -1298,6 +1379,18 @@ impl OpenCodeEngine {
         is_title_call: bool,
         now: i64,
     ) -> Result<ProviderStreamResponse> {
+        // Lane breaker: after repeated quota exhaustion the whole free lane
+        // pauses instead of burning every candidate per request.
+        {
+            let mut breaker = self.lane_breaker.lock().unwrap();
+            if !breaker.allow(now) {
+                let remaining = breaker.remaining_ms(now);
+                return Err(TesRouteError::ModelQuotaExhausted(format!(
+                    "No quota available for {}. Free lane paused ({remaining}ms); retry shortly.",
+                    display_name_for_model(provider, &parsed.model_id)
+                )));
+            }
+        }
         let conv_hint = extract_conversation_hint(&req.headers, &req.body);
         let native_session = extract_native_opencode_session(&req.headers);
         let parent_session = extract_parent_session(&req.headers, &req.body);
@@ -1563,6 +1656,7 @@ impl OpenCodeEngine {
                                 .proxies()
                                 .reset_proxy_failures(&candidate.proxy.id, now_ms())
                                 .await;
+                            self.lane_breaker.lock().unwrap().on_success();
                             return Ok(self.wrap_success_stream(
                                 stream,
                                 req,
@@ -2067,6 +2161,7 @@ impl OpenCodeEngine {
 
         // Cosmetic OpenCode CLI title calls synthesize a clean local title if all tried exits 429'd
         if is_title_call {
+            self.lane_breaker.lock().unwrap().on_neutral();
             return Ok(synthesize_title_stream(
                 provider,
                 &parsed.model_id,
@@ -2081,10 +2176,12 @@ impl OpenCodeEngine {
                 .map(is_upstream_quota_exhausted)
                 .unwrap_or(false)
         {
+            self.lane_breaker.lock().unwrap().on_quota_failure(now);
             Err(TesRouteError::ModelQuotaExhausted(format!(
                 "No quota available for {model_label}."
             )))
         } else {
+            self.lane_breaker.lock().unwrap().on_neutral();
             Err(TesRouteError::ProxyRelay(
                 last_error.unwrap_or_else(|| "All proxy attempts failed".into()),
             ))
@@ -2694,6 +2791,73 @@ mod tests {
                 r#"{"error":{"message":"Rate limit exceeded, reset after 95s"}}"#
             ),
             Some(95_000)
+        );
+    }
+
+    #[test]
+    fn lane_breaker_trips_half_opens_and_recovers() {
+        let mut b = LaneBreaker::new();
+        let t0 = 1_000_000i64;
+        assert!(b.allow(t0));
+        for _ in 0..LANE_BREAKER_THRESHOLD {
+            b.on_quota_failure(t0);
+        }
+        // Open: requests refused until the window expires.
+        assert!(!b.allow(t0 + 1_000));
+        assert!(b.remaining_ms(t0 + 1_000) > 0);
+        // After expiry exactly one probe is admitted.
+        let t1 = t0 + LANE_BREAKER_BASE_MS + 1;
+        assert!(b.allow(t1));
+        assert!(!b.allow(t1));
+        // Probe success closes the breaker.
+        b.on_success();
+        assert!(b.allow(t1));
+        // Neutral outcome neither strikes nor keeps the lane open.
+        for _ in 0..LANE_BREAKER_THRESHOLD {
+            b.on_quota_failure(t1);
+        }
+        assert!(!b.allow(t1 + 1));
+        b.on_neutral();
+        let t2 = t1 + LANE_BREAKER_BASE_MS + 1;
+        assert!(b.allow(t2));
+    }
+
+    #[test]
+    fn lane_breaker_window_doubles_and_caps() {
+        let mut b = LaneBreaker::new();
+        let t0 = 5_000_000i64;
+        let mut now = t0;
+        let mut prev_window = 0i64;
+        for _ in 0..8 {
+            for _ in 0..LANE_BREAKER_THRESHOLD {
+                b.on_quota_failure(now);
+            }
+            let window = b.remaining_ms(now);
+            assert!(window <= LANE_BREAKER_MAX_MS, "window {window} exceeds cap");
+            assert!(window >= prev_window, "window must not shrink while tripping");
+            prev_window = window;
+            now += window; // expire
+            assert!(b.allow(now)); // half-open probe admitted
+            // leave probe_in_flight set; next on_quota_failure clears it
+        }
+    }
+
+    #[test]
+    fn quota_cooldown_honors_retry_after_within_bounds() {
+        let mut hm = HeaderMap::new();
+        hm.insert("Retry-After", "180".parse().unwrap());
+        assert_eq!(OpenCodeEngine::quota_cooldown_ms(Some(&hm), "", 30), 180_000);
+        // No hint -> probe interval.
+        assert_eq!(
+            OpenCodeEngine::quota_cooldown_ms(None, "no hint", 45),
+            45_000
+        );
+        // Tiny hint clamps up to the probe interval.
+        let mut tiny = HeaderMap::new();
+        tiny.insert("Retry-After", "1".parse().unwrap());
+        assert_eq!(
+            OpenCodeEngine::quota_cooldown_ms(Some(&tiny), "", 30),
+            30_000
         );
     }
 
