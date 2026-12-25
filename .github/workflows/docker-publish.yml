@@ -31,6 +31,7 @@ jobs:
     outputs:
       tags: ${{ steps.resolve.outputs.tags }}
       version: ${{ steps.resolve.outputs.version }}
+      tag_list: ${{ steps.resolve.outputs.tag_list }}
     steps:
       - name: Compute tags
         id: resolve
@@ -62,21 +63,85 @@ jobs:
             echo "tags<<EOF"
             for t in $TAGS; do echo "type=raw,value=$t"; done
             echo "EOF"
+            echo "tag_list=$TAGS"
             echo "version=$VERSION"
           } >> "$GITHUB_OUTPUT"
 
           echo "version: $VERSION"
           echo "tags:    $TAGS"
 
-  docker:
-    name: Build and push
-    needs: channel
+  frontend:
+    name: Build Dashboard SPA
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Upload built dashboard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tesie-www
+          path: frontend/dist
+          if-no-files-found: error
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+  # Per-arch native build: compile the Rust gateway + Go core on the target
+  # architecture (no QEMU), then package them into a thin runtime image.
+  image:
+    name: Image (${{ matrix.arch }})
+    needs: [channel, frontend]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            goarch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            goarch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+          cache-dependency-path: mihomo/go.sum
+
+      - name: Build TesieCore (linux/${{ matrix.goarch }})
+        working-directory: mihomo
+        run: |
+          mkdir -p ../dist/bin
+          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} \
+            go build -trimpath -ldflags="-s -w" -o ../dist/bin/tesie-core .
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo workspace
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+          key: docker-${{ matrix.arch }}
+
+      - name: Build Tesie gateway
+        working-directory: backend
+        run: |
+          cargo build --release --locked --bin tesie --manifest-path Cargo.toml
+          cp target/release/tesie ../dist/bin/tesie
+          chmod +x ../dist/bin/tesie ../dist/bin/tesie-core
+
+      - name: Download built dashboard SPA
+        uses: actions/download-artifact@v4
+        with:
+          name: tesie-www
+          path: dist/www
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -88,24 +153,69 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
         with:
-          images: ${{ env.REGISTRY_IMAGE }}
-          tags: ${{ needs.channel.outputs.tags }}
+          context: dist
+          file: Dockerfile.runtime
+          platforms: linux/${{ matrix.arch }}
           labels: |
             org.opencontainers.image.title=Tesie
             org.opencontainers.image.description=AI routing gateway with per-IP proxy pool and quota tracking
             org.opencontainers.image.version=${{ needs.channel.outputs.version }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          outputs: type=image,name=${{ env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=true
 
-      - name: Build and push
-        uses: docker/build-push-action@v6
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
         with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  manifest:
+    name: Publish multi-arch manifest
+    needs: [channel, image]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch manifest
+        env:
+          TAG_LIST: ${{ needs.channel.outputs.tag_list }}
+        run: |
+          set -euo pipefail
+          cd /tmp/digests
+          sources=""
+          for file in *; do
+            sources="$sources ${{ env.REGISTRY_IMAGE }}@sha256:$file"
+          done
+          tag_args=""
+          for t in $TAG_LIST; do
+            tag_args="$tag_args --tag ${{ env.REGISTRY_IMAGE }}:$t"
+          done
+          docker buildx imagetools create $tag_args $sources
+          docker buildx imagetools inspect ${{ env.REGISTRY_IMAGE }}:${{ needs.channel.outputs.version }}

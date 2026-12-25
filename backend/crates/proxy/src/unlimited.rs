@@ -409,6 +409,48 @@ impl Default for WarpPoolConfig {
     }
 }
 
+fn build_warp_client(proxy_url: Option<&str>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10));
+    if let Some(url) = proxy_url
+        && let Ok(proxy) = reqwest::Proxy::all(url)
+    {
+        builder = builder.proxy(proxy);
+    }
+    builder.build().unwrap_or_default()
+}
+
+fn collect_registration_proxies(proxies: &[tesie_core::ProxyNode]) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(raw) = std::env::var("TESIE_WARP_REGISTER_PROXY") {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    for p in proxies {
+        if p.is_direct || !p.enabled || p.proxy_type.eq_ignore_ascii_case("wireguard") {
+            continue;
+        }
+        if p.name.starts_with("WARP_IPV6_") {
+            continue;
+        }
+        if let Some(url) = p.proxy_url.as_deref() {
+            let lower = url.to_ascii_lowercase();
+            if (lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("socks5://")
+                || lower.starts_with("socks5h://"))
+                && !out.iter().any(|existing| existing == url)
+            {
+                out.push(url.to_string());
+            }
+        }
+    }
+    out
+}
+
 fn random_x25519_keypair() -> (StaticSecret, String, String) {
     let mut seed = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut seed);
@@ -467,6 +509,15 @@ pub async fn register_warp_endpoint(
         .json()
         .await
         .map_err(|e| format!("WARP registration parse failed: {e}"))?;
+    parse_warp_registration(&body, name, private_key, public_key)
+}
+
+fn parse_warp_registration(
+    body: &Value,
+    name: String,
+    private_key: String,
+    public_key: String,
+) -> Result<WarpEndpoint, String> {
     let peer = body
         .pointer("/config/peers/0")
         .ok_or("WARP response missing peer")?;
@@ -485,22 +536,34 @@ pub async fn register_warp_endpoint(
                 .filter(|s| !s.trim().is_empty())
         })
         .ok_or("WARP response missing endpoint host")?;
-    let (endpoint_host, host_port) = match raw_endpoint.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() && !h.contains(':') => (
-            h.trim_matches(['[', ']']).to_string(),
-            p.parse::<u16>().ok(),
-        ),
-        _ => (raw_endpoint.trim_matches(['[', ']']).to_string(), None),
+    let (endpoint_host, host_port) = if let Some(rest) = raw_endpoint.strip_prefix('[')
+        && let Some((h, tail)) = rest.split_once(']')
+    {
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&port| port > 0);
+        (h.to_string(), port)
+    } else if let Some((h, p)) = raw_endpoint.rsplit_once(':')
+        && !h.contains(':')
+    {
+        let port = p.parse::<u16>().ok().filter(|&port| port > 0);
+        (h.to_string(), port)
+    } else {
+        (raw_endpoint.trim_matches(['[', ']']).to_string(), None)
     };
     let endpoint_port = peer
         .pointer("/endpoint/ports/0")
         .and_then(Value::as_u64)
         .and_then(|p| u16::try_from(p).ok())
+        .filter(|&port| port > 0)
         .or(host_port)
         .unwrap_or(2408);
     let endpoint_public_key = peer
-        .pointer("/endpoint/public_key")
+        .pointer("/public_key")
+        .or_else(|| peer.pointer("/endpoint/public_key"))
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
         .ok_or("WARP response missing endpoint public key")?
         .to_string();
     let ipv6 = body
@@ -756,13 +819,16 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
         return;
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .unwrap_or_default();
+    let registration_proxies = collect_registration_proxies(&proxies);
+    let mut clients: Vec<(String, reqwest::Client)> =
+        vec![("direct".to_string(), build_warp_client(None))];
+    for url in &registration_proxies {
+        clients.push((url.clone(), build_warp_client(Some(url))));
+    }
 
     let used_names: HashSet<String> = warp_nodes.iter().map(|p| p.name.clone()).collect();
     let mut registered = 0usize;
+    let mut consecutive_failures = 0usize;
     for idx in 1..=32usize {
         if registered >= need {
             break;
@@ -771,31 +837,58 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
         if used_names.contains(&name) {
             continue;
         }
-        match register_warp_endpoint(&client, name.clone(), 10_000).await {
-            Ok(mut endpoint) => {
-                endpoint.dialer_proxy = relay_name.clone();
-                let outbound = endpoint.mihomo_outbound();
-                let input = tesie_store::proxies::CreateProxyInput {
-                    name: name.clone(),
-                    proxy_type: Some("wireguard".to_string()),
-                    raw_outbound_json: Some(outbound.to_string()),
-                    ..Default::default()
-                };
-                match store.proxies().upsert_proxy(input).await {
-                    Ok(_) => {
-                        let _ = store
-                            .proxies()
-                            .set_proxy_egress_ip(&name, &endpoint.ipv6)
-                            .await;
-                        registered += 1;
+        let mut succeeded = false;
+        for (label, client) in &clients {
+            match register_warp_endpoint(client, name.clone(), 10_000).await {
+                Ok(mut endpoint) => {
+                    endpoint.dialer_proxy = relay_name.clone();
+                    let outbound = endpoint.mihomo_outbound();
+                    let input = tesie_store::proxies::CreateProxyInput {
+                        name: name.clone(),
+                        proxy_type: Some("wireguard".to_string()),
+                        raw_outbound_json: Some(outbound.to_string()),
+                        ..Default::default()
+                    };
+                    match store.proxies().upsert_proxy(input).await {
+                        Ok(_) => {
+                            let _ = store
+                                .proxies()
+                                .set_proxy_egress_ip(&name, &endpoint.ipv6)
+                                .await;
+                            registered += 1;
+                            succeeded = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!(name = %name, error = %err, "failed to register WARP proxy node");
+                        }
                     }
-                    Err(err) => {
-                        tracing::warn!(name = %name, error = %err, "failed to register WARP proxy node");
+                    break;
+                }
+                Err(err) => {
+                    let rate_limited = err.contains("429") || err.contains("1015");
+                    tracing::warn!(
+                        name = %name,
+                        via = %label,
+                        rate_limited,
+                        error = %err,
+                        "WARP endpoint registration failed"
+                    );
+                    if !rate_limited {
+                        break;
                     }
                 }
             }
-            Err(err) => {
-                tracing::warn!(name = %name, error = %err, "WARP endpoint registration failed");
+        }
+        if succeeded {
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures += 1;
+            if consecutive_failures >= 2 {
+                tracing::warn!(
+                    registered,
+                    "stopping WARP registration loop after failures; will retry on next reload"
+                );
+                break;
             }
         }
     }
@@ -917,5 +1010,54 @@ mod tests {
         assert_eq!(outbound["persistent-keepalive"].as_i64(), Some(15));
         assert_eq!(outbound["ip-version"].as_str(), Some("ipv4"));
         assert_eq!(outbound["port"].as_i64(), Some(2408));
+    }
+
+    #[test]
+    fn parses_live_warp_registration_shape() {
+        let body = json!({
+            "id": "840cd434-a603-485f-8101-2978ae07b0b4",
+            "token": "tok-123",
+            "config": {
+                "client_id": "/kwM",
+                "peers": [{
+                    "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+                    "endpoint": {
+                        "v4": "162.159.192.10:0",
+                        "v6": "[2606:4700:d0::a29f:c00a]:0",
+                        "host": "engage.cloudflareclient.com:2408",
+                        "ports": [2408, 500, 1701, 4500]
+                    }
+                }],
+                "interface": {
+                    "addresses": { "v6": "2606:4700:110:83c7:de69:e50f:9567:34c3" }
+                }
+            }
+        });
+        let ep = parse_warp_registration(&body, "WARP_IPV6_1".into(), "priv".into(), "pub".into())
+            .expect("live registration shape must parse");
+        assert_eq!(ep.endpoint_host, "engage.cloudflareclient.com");
+        assert_eq!(ep.endpoint_port, 2408);
+        assert_eq!(
+            ep.endpoint_public_key,
+            "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+        );
+        assert_eq!(ep.ipv6, "2606:4700:110:83c7:de69:e50f:9567:34c3");
+        assert_eq!(ep.client_id, "/kwM");
+        assert_eq!(ep.access_token, "tok-123");
+
+        // v4 fallback with port 0 must not produce port 0.
+        let mut alt = body.clone();
+        alt["config"]["peers"][0]["endpoint"]
+            .as_object_mut()
+            .unwrap()
+            .remove("host");
+        alt["config"]["peers"][0]["endpoint"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ports");
+        let ep2 =
+            parse_warp_registration(&alt, "WARP_IPV6_2".into(), "p".into(), "q".into()).unwrap();
+        assert_eq!(ep2.endpoint_host, "162.159.192.10");
+        assert_eq!(ep2.endpoint_port, 2408);
     }
 }

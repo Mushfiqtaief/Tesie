@@ -1,0 +1,36 @@
+# Artifact-based runtime image: expects prebuilt linux binaries and the built
+# dashboard SPA in the build context (see .github/workflows/docker-publish.yml).
+# Keeps the published image tiny and the multi-arch publish near-instant.
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 10001 tesie \
+ && useradd --system --uid 10001 --gid tesie --home-dir /data tesie
+
+COPY bin/tesie /app/bin/tesie
+COPY bin/tesie-core /app/bin/tesie-core
+COPY www /app/www
+
+ENV HOST=0.0.0.0 \
+    PORT=20129 \
+    TESIE_DATA_DIR=/data \
+    FRONTEND_DIR=/app/www \
+    TESIE_NO_OPEN=1 \
+    TESIE_REQUIRE_ADMIN_AUTH=1 \
+    RUST_LOG=info
+
+RUN chmod +x /app/bin/tesie /app/bin/tesie-core \
+ && mkdir -p /data && chown -R tesie:tesie /data /app
+USER tesie
+WORKDIR /data
+VOLUME ["/data"]
+
+EXPOSE 20129
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["/app/bin/tesie", "--port", "20129", "status"]
+
+ENTRYPOINT ["/app/bin/tesie", "--serve"]
