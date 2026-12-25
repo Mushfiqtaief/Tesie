@@ -51,6 +51,7 @@ import type {
 const ROUTE_LOADERS = {
   "/": () => import("./views/DashboardView"),
   "/logs": () => import("./views/LogsView"),
+  "/console": () => import("./views/ConsoleView"),
   "/providers": () => import("./views/ProvidersModelsView"),
   "/combos": () => import("./views/CombosView"),
   "/token-saver": () => import("./views/TokenSaverView"),
@@ -84,6 +85,9 @@ const EndpointKeysView = lazy(() =>
 );
 const LogsView = lazy(() =>
   ROUTE_LOADERS["/logs"]().then((m) => ({ default: m.LogsView })),
+);
+const ConsoleView = lazy(() =>
+  ROUTE_LOADERS["/console"]().then((m) => ({ default: m.ConsoleView })),
 );
 const PlaygroundView = lazy(() =>
   ROUTE_LOADERS["/playground"]().then((m) => ({ default: m.PlaygroundView })),
@@ -159,6 +163,7 @@ function normalizeRoutePath(pathname: string): RoutePath {
   const valid: RoutePath[] = [
     "/",
     "/logs",
+    "/console",
     "/providers",
     "/combos",
     "/token-saver",
@@ -558,6 +563,9 @@ export function App() {
           setIfChanged(setProxies, pxMeta.proxies);
           setProxyTestIntervalSec(pxMeta.test_interval_sec);
           setLastAutoTestAt(pxMeta.last_auto_test_at);
+        } else if (targetRoute === "/console") {
+          const st = await api.getStatus();
+          setIfChanged(setStatus, st);
         } else if (targetRoute === "/quotas") {
           const [st, pxMeta, ipRes, pqRes, provCat] = await Promise.all([
             api.getStatus(),
@@ -718,7 +726,7 @@ export function App() {
     const intervalMs =
       route === "/" || route === "/proxies"
         ? 5000
-        : route === "/quotas" || route === "/providers" || route === "/logs"
+        : route === "/quotas" || route === "/providers" || route === "/logs" || route === "/console"
           ? 10_000
           : route === "/combos" || route === "/cli-tools" || route === "/endpoint"
             ? 15_000
@@ -1618,6 +1626,8 @@ export function App() {
                 onNotify={notify}
               />
             )}
+
+            {route === "/console" && <ConsoleView onNotify={notify} />}
 
             {route === "/providers" && (
               <ProvidersModelsView

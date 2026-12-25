@@ -3910,17 +3910,19 @@ struct SystemLogsQuery {
     source: Option<String>,
     trigger: Option<String>,
     q: Option<String>,
+    after_id: Option<u64>,
 }
 
 async fn query_system_logs(
     Query(q): Query<SystemLogsQuery>,
 ) -> std::result::Result<Json<Value>, Response> {
-    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let limit = q.limit.unwrap_or(200).clamp(1, 2000);
     let (logs, summary) = tesie_core::global_system_logs().query(
         q.level.as_deref(),
         q.source.as_deref(),
         q.trigger.as_deref(),
         q.q.as_deref(),
+        q.after_id,
         limit,
     );
     Ok(Json(json!({

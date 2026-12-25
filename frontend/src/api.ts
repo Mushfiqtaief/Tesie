@@ -603,6 +603,7 @@ export const api = {
     if (params.source) sp.set("source", params.source);
     if (params.trigger) sp.set("trigger", params.trigger);
     if (params.q) sp.set("q", params.q);
+    if (params.after_id !== undefined) sp.set("after_id", String(params.after_id));
     const qs = sp.toString();
     return requestJson<SystemLogsResponse>(`/api/admin/system-logs${qs ? `?${qs}` : ""}`);
   },

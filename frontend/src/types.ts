@@ -1161,7 +1161,16 @@ export interface SystemLogEntry {
   id: number;
   timestamp: number;
   level: "error" | "warn" | "info" | "debug" | string;
-  source: "tesie_core" | "action" | "proxy" | "provider" | "updater" | "gateway" | "system" | string;
+  source:
+    | "tesie_core"
+    | "action"
+    | "proxy"
+    | "warp"
+    | "provider"
+    | "updater"
+    | "gateway"
+    | "system"
+    | string;
   trigger: "manual" | "auto" | "core" | "system" | string;
   target: string;
   message: string;
@@ -1189,5 +1198,6 @@ export interface SystemLogQueryParams {
   source?: string;
   trigger?: string;
   q?: string;
+  after_id?: number;
 }
 

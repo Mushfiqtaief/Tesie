@@ -107,12 +107,16 @@ impl SystemLogBuffer {
         });
     }
 
+    /// Query the ring buffer. `after_id` switches to *incremental* mode: only
+    /// entries newer than it are returned, oldest-first, so a console view can
+    /// tail the stream without re-downloading the whole buffer each poll.
     pub fn query(
         &self,
         level: Option<&str>,
         source: Option<&str>,
         trigger: Option<&str>,
         q: Option<&str>,
+        after_id: Option<u64>,
         limit: usize,
     ) -> (Vec<SystemLogEntry>, SystemLogSummary) {
         let level_f = level.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
@@ -149,22 +153,21 @@ impl SystemLogBuffer {
             }
         }
 
-        let mut matched = Vec::with_capacity(max_rows.min(guard.entries.len()));
-        for entry in guard.entries.iter().rev() {
+        let matches = |entry: &SystemLogEntry| -> bool {
             if let Some(ref lf) = level_f
                 && entry.level != *lf
             {
-                continue;
+                return false;
             }
             if let Some(ref sf) = source_f
                 && entry.source != *sf
             {
-                continue;
+                return false;
             }
             if let Some(ref tf) = trigger_f
                 && entry.trigger != *tf
             {
-                continue;
+                return false;
             }
             if let Some(ref qstr) = q_f {
                 let in_msg = entry.message.to_ascii_lowercase().contains(qstr);
@@ -177,12 +180,35 @@ impl SystemLogBuffer {
                     })
                 });
                 if !in_msg && !in_target && !in_source && !in_fields {
-                    continue;
+                    return false;
                 }
             }
-            matched.push(entry.clone());
-            if matched.len() >= max_rows {
-                break;
+            true
+        };
+
+        let mut matched = Vec::with_capacity(max_rows.min(guard.entries.len()));
+        if let Some(after) = after_id {
+            for entry in guard.entries.iter() {
+                if entry.id <= after {
+                    continue;
+                }
+                if !matches(entry) {
+                    continue;
+                }
+                matched.push(entry.clone());
+                if matched.len() >= max_rows {
+                    break;
+                }
+            }
+        } else {
+            for entry in guard.entries.iter().rev() {
+                if !matches(entry) {
+                    continue;
+                }
+                matched.push(entry.clone());
+                if matched.len() >= max_rows {
+                    break;
+                }
             }
         }
 
@@ -414,7 +440,9 @@ where
 }
 
 fn classify_target(target: &str) -> (&'static str, &'static str) {
-    if target.starts_with("tesie_proxy") {
+    if target.starts_with("tesie_proxy::unlimited") {
+        ("warp", "auto")
+    } else if target.starts_with("tesie_proxy") {
         ("proxy", "auto")
     } else if target.starts_with("tesie_providers") {
         ("provider", "auto")
@@ -587,19 +615,19 @@ mod tests {
             buf.push(lvl, src, trig, "test::target", format!("event-{i}"), None);
         }
 
-        let (all, summary) = buf.query(None, None, None, None, 50);
+        let (all, summary) = buf.query(None, None, None, None, None, 50);
         assert_eq!(summary.total, 20);
         assert_eq!(all.len(), 20);
         assert_eq!(all[0].message, "event-29");
         assert_eq!(all[19].message, "event-10");
 
-        let (warns, _) = buf.query(Some("warn"), Some("tesie_core"), None, Some("20"), 10);
+        let (warns, _) = buf.query(Some("warn"), Some("tesie_core"), None, Some("20"), None, 10);
         assert_eq!(warns.len(), 1);
         assert_eq!(warns[0].message, "event-20");
 
         let cleared = buf.clear();
         assert_eq!(cleared, 20);
-        let (after, after_summary) = buf.query(None, None, None, None, 10);
+        let (after, after_summary) = buf.query(None, None, None, None, None, 10);
         assert!(after.is_empty());
         assert_eq!(after_summary.total, 0);
     }
@@ -632,5 +660,23 @@ mod tests {
             bracketed.message,
             "RESTful API listening at: 127.0.0.1:29090"
         );
+    }
+
+    #[test]
+    fn incremental_query_returns_only_new_entries_oldest_first() {
+        let buf = SystemLogBuffer::with_capacity(20);
+        for i in 0..5 {
+            buf.push("info", "warp", "auto", "tesie_proxy::unlimited", format!("w-{i}"), None);
+        }
+        let (first, _) = buf.query(None, None, None, None, None, 50);
+        let newest_id = first[0].id;
+
+        buf.push("warn", "warp", "auto", "tesie_proxy::unlimited", "w-5", None);
+        buf.push("warn", "warp", "auto", "tesie_proxy::unlimited", "w-6", None);
+        let (tail, _) = buf.query(None, None, None, None, Some(newest_id), 50);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].message, "w-5");
+        assert_eq!(tail[1].message, "w-6");
+        assert!(tail[0].id < tail[1].id);
     }
 }

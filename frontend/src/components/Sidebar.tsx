@@ -27,12 +27,13 @@ import {
   Sparkle24Filled,
   Sparkle24Regular,
 } from "@fluentui/react-icons";
-import { X } from "lucide-react";
+import { Terminal, X } from "lucide-react";
 import { TesieLogo } from "./TesieLogo";
 
 export type RoutePath =
   | "/"
   | "/logs"
+  | "/console"
   | "/providers"
   | "/combos"
   | "/token-saver"
@@ -79,6 +80,13 @@ export const NAV_GROUPS: NavGroup[] = [
         subtitle: "Routed requests & failover inspector",
         icon: DocumentText24Regular,
         activeIcon: DocumentText24Filled,
+      },
+      {
+        path: "/console",
+        label: "Console",
+        subtitle: "Live gateway, WARP & TesieCore console output",
+        icon: Terminal,
+        activeIcon: Terminal,
       },
     ],
   },

@@ -30,6 +30,7 @@ const SOURCE_PILLS: Array<{ value: string; label: string }> = [
   { value: "tesie_core", label: "TesieCore" },
   { value: "action", label: "Actions" },
   { value: "proxy", label: "Proxy Pool" },
+  { value: "warp", label: "WARP" },
   { value: "provider", label: "Providers" },
   { value: "updater", label: "Updater" },
   { value: "system", label: "System" },
@@ -66,6 +67,8 @@ function sourceLabel(source: string): string {
       return "Action";
     case "proxy":
       return "Proxy Pool";
+    case "warp":
+      return "WARP";
     case "provider":
       return "Provider";
     case "updater":
