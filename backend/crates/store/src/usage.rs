@@ -746,12 +746,28 @@ impl UsageRepo {
         let first_ts = slots.first().map(|(ts, _)| *ts).unwrap_or(now);
         let query_since = since.map(|s| s.max(first_ts)).unwrap_or(first_ts);
 
+        // Aggregate in SQL per bucket instead of materializing every row in
+        // the window (up to the full 25k-row log table) and bucketing in
+        // Rust: `(created_at - first_ts) / bucket_ms` is the same integer
+        // division the Rust loop used, and the `since` bound keeps the
+        // `idx_usage_logs_created_at`/`_created_*` indexes usable.
         let rows = sqlx::query(
-            "SELECT created_at, status_code, prompt_tokens, cached_tokens, completion_tokens,
-                    total_tokens, tokens_per_sec, ttft_ms
+            "SELECT CAST((created_at - ?) / ? AS INTEGER) AS bucket_idx,
+                    COUNT(1) AS requests,
+                    COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END), 0) AS success,
+                    COALESCE(SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END), 0) AS rl,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt,
+                    COALESCE(SUM(cached_tokens), 0) AS cached,
+                    COALESCE(SUM(completion_tokens), 0) AS completion,
+                    COALESCE(SUM(total_tokens), 0) AS total,
+                    CAST(COALESCE(AVG(CASE WHEN tokens_per_sec IS NOT NULL AND tokens_per_sec > 0 THEN tokens_per_sec END), 0.0) AS REAL) AS avg_tps,
+                    CAST(COALESCE(AVG(CASE WHEN ttft_ms IS NOT NULL AND ttft_ms > 0 THEN ttft_ms END), 0.0) AS REAL) AS avg_ttft
              FROM usage_logs
-             WHERE created_at >= ?",
+             WHERE created_at >= ?
+             GROUP BY bucket_idx",
         )
+        .bind(first_ts)
+        .bind(bucket_ms)
         .bind(query_since)
         .fetch_all(&self.pool)
         .await
@@ -766,10 +782,8 @@ impl UsageRepo {
             cached: i64,
             completion: i64,
             total: i64,
-            tps_sum: f64,
-            tps_cnt: i64,
-            ttft_sum: i64,
-            ttft_cnt: i64,
+            avg_tps: f64,
+            avg_ttft: f64,
         }
 
         let mut accs = vec![(); slots.len()]
@@ -778,42 +792,20 @@ impl UsageRepo {
             .collect::<Vec<_>>();
 
         for row in rows {
-            let created_at: i64 = row.try_get("created_at").map_err(map_sqlx_err)?;
-            let idx = ((created_at - first_ts) / bucket_ms) as isize;
+            let idx: i64 = row.try_get("bucket_idx").map_err(map_sqlx_err)?;
             if idx < 0 || idx as usize >= accs.len() {
                 continue;
             }
             let a = &mut accs[idx as usize];
-            let status: i64 = row.try_get("status_code").map_err(map_sqlx_err)?;
-            let ptok: i64 = row.try_get("prompt_tokens").map_err(map_sqlx_err)?;
-            let cachetok: i64 = row.try_get("cached_tokens").map_err(map_sqlx_err)?;
-            let ctok: i64 = row.try_get("completion_tokens").map_err(map_sqlx_err)?;
-            let ttok: i64 = row.try_get("total_tokens").map_err(map_sqlx_err)?;
-            let tps: Option<f64> = row.try_get("tokens_per_sec").map_err(map_sqlx_err)?;
-            let ttft: Option<i64> = row.try_get("ttft_ms").map_err(map_sqlx_err)?;
-
-            a.requests += 1;
-            if (200..300).contains(&status) {
-                a.success += 1;
-            } else if status == 429 {
-                a.rl += 1;
-            }
-            a.prompt += ptok;
-            a.cached += cachetok;
-            a.completion += ctok;
-            a.total += ttok;
-            if let Some(v) = tps
-                && v > 0.0
-            {
-                a.tps_sum += v;
-                a.tps_cnt += 1;
-            }
-            if let Some(t) = ttft
-                && t > 0
-            {
-                a.ttft_sum += t;
-                a.ttft_cnt += 1;
-            }
+            a.requests = row.try_get("requests").map_err(map_sqlx_err)?;
+            a.success = row.try_get("success").map_err(map_sqlx_err)?;
+            a.rl = row.try_get("rl").map_err(map_sqlx_err)?;
+            a.prompt = row.try_get("prompt").map_err(map_sqlx_err)?;
+            a.cached = row.try_get("cached").map_err(map_sqlx_err)?;
+            a.completion = row.try_get("completion").map_err(map_sqlx_err)?;
+            a.total = row.try_get("total").map_err(map_sqlx_err)?;
+            a.avg_tps = row.try_get("avg_tps").map_err(map_sqlx_err)?;
+            a.avg_ttft = row.try_get("avg_ttft").map_err(map_sqlx_err)?;
         }
 
         Ok(slots
@@ -829,16 +821,8 @@ impl UsageRepo {
                 cached_tokens: a.cached,
                 completion_tokens: a.completion,
                 total_tokens: a.total,
-                avg_tokens_per_sec: if a.tps_cnt > 0 {
-                    round2(a.tps_sum / a.tps_cnt as f64)
-                } else {
-                    0.0
-                },
-                avg_ttft_ms: if a.ttft_cnt > 0 {
-                    round2(a.ttft_sum as f64 / a.ttft_cnt as f64)
-                } else {
-                    0.0
-                },
+                avg_tokens_per_sec: round2(a.avg_tps),
+                avg_ttft_ms: round2(a.avg_ttft),
             })
             .collect())
     }

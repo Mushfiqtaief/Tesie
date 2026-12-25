@@ -21,7 +21,8 @@ pub use system_log::{
 };
 pub use models::{
     anonymous_ip_limits_for, default_routing_sticky_requests, default_routing_strategy_for,
-    normalize_routing_sticky_requests, normalize_routing_strategy, sticky_round_robin_offset,
+    normalize_routing_sticky_requests, normalize_routing_strategy, normalize_warp_pool_slice,
+    proxies_for_mode, sticky_round_robin_offset, MAX_WARP_POOL_SIZE, MIN_WARP_POOL_SIZE,
     AntigravityMitmConfig,
     AntigravityModelQuotaEntry, AntigravityPoolWindow, AntigravityQuotaSnapshot, ApiKeyRecord,
     BridgeEvent, BridgeStats, CodexModelQuotaEntry, CodexQuotaSnapshot, CodexWindowQuota,

@@ -2,6 +2,7 @@ import { memo, useDeferredValue, useMemo, useState } from "react";
 import {
   CheckSquare,
   Globe,
+  Layers,
   LayoutGrid,
   List,
   Network,
@@ -11,9 +12,23 @@ import {
 import type { ProxyBrief } from "../types";
 import { Button, INPUT_CLASS } from "./UiPrimitives";
 
+export type ProxyMode =
+  | "all"
+  | "selected"
+  | "direct"
+  | "warp_only"
+  | "pool_excluding_warp"
+  | "warp_with_direct";
+
 export interface ProxySelectionValue {
-  proxyMode: "all" | "selected" | "direct";
+  proxyMode: ProxyMode;
   selectedProxyIds: string[];
+}
+
+/** WARP unlimited-egress endpoints (`WARP_IPV6_<n>`); the relay hop is excluded. */
+export function isWarpEgressName(name: string): boolean {
+  const m = /^WARP_IPV6_(\d+)$/.exec(name);
+  return !!m && Number(m[1]) > 0;
 }
 
 export const ProviderProxySelector = memo(function ProviderProxySelector({
@@ -22,12 +37,16 @@ export const ProviderProxySelector = memo(function ProviderProxySelector({
   onChange,
   strategyHint,
   onOpenProxyPool,
+  warpPoolSlice = null,
+  onWarpPoolSliceChange,
 }: {
   proxies: ProxyBrief[];
   value: ProxySelectionValue;
   onChange: (next: ProxySelectionValue) => void;
   strategyHint: string;
   onOpenProxyPool: () => void;
+  warpPoolSlice?: number | null;
+  onWarpPoolSliceChange?: (next: number | null) => void;
 }) {
   const [filterText, setFilterText] = useState("");
   const deferredFilterText = useDeferredValue(filterText);
@@ -41,11 +60,45 @@ export const ProviderProxySelector = memo(function ProviderProxySelector({
   const allIds = useMemo(() => externalProxies.map((p) => p.id), [externalProxies]);
   const allIdSet = useMemo(() => new Set<string>(allIds), [allIds]);
 
+  const warpIds = useMemo(
+    () => externalProxies.filter((p) => isWarpEgressName(p.name)).map((p) => p.id),
+    [externalProxies],
+  );
+  const nonWarpIds = useMemo(
+    () => externalProxies.filter((p) => !isWarpEgressName(p.name)).map((p) => p.id),
+    [externalProxies],
+  );
+  const directIds = useMemo(
+    () => proxies.filter((p) => p.is_direct).map((p) => p.id),
+    [proxies],
+  );
+
   const selectedSet = useMemo(() => {
-    if (value.proxyMode === "direct") return new Set<string>();
-    if (value.proxyMode === "all") return new Set<string>(allIds);
-    return new Set<string>(value.selectedProxyIds.filter((id) => allIdSet.has(id)));
-  }, [value.proxyMode, value.selectedProxyIds, allIds, allIdSet]);
+    switch (value.proxyMode) {
+      case "direct":
+        return new Set<string>();
+      case "all":
+        return new Set<string>(allIds);
+      case "warp_only":
+        return new Set(warpIds);
+      case "pool_excluding_warp":
+        return new Set(nonWarpIds);
+      case "warp_with_direct":
+        return new Set([...warpIds, ...directIds]);
+      default:
+        return new Set<string>(
+          value.selectedProxyIds.filter((id) => allIdSet.has(id)),
+        );
+    }
+  }, [
+    value.proxyMode,
+    value.selectedProxyIds,
+    allIds,
+    allIdSet,
+    warpIds,
+    nonWarpIds,
+    directIds,
+  ]);
 
   const filteredProxies = useMemo(() => {
     const q = deferredFilterText.trim().toLowerCase();
@@ -79,6 +132,18 @@ export const ProviderProxySelector = memo(function ProviderProxySelector({
     }
     const ordered = allIds.filter((id) => nextSet.has(id));
     onChange({ proxyMode: "selected", selectedProxyIds: ordered });
+  }
+
+  function handleWarpOnly() {
+    onChange({ proxyMode: "warp_only", selectedProxyIds: [] });
+  }
+
+  function handlePoolExcludingWarp() {
+    onChange({ proxyMode: "pool_excluding_warp", selectedProxyIds: [] });
+  }
+
+  function handleWarpWithDirect() {
+    onChange({ proxyMode: "warp_with_direct", selectedProxyIds: [] });
   }
 
   function handleSelectAllPool() {
@@ -124,6 +189,26 @@ export const ProviderProxySelector = memo(function ProviderProxySelector({
   const isAllSelected =
     externalProxies.length > 0 &&
     (value.proxyMode === "all" || selectedCount === externalProxies.length);
+  const presetActive: Record<Exclude<ProxyMode, "selected">, boolean> = {
+    all:
+      value.proxyMode === "all" ||
+      (value.proxyMode === "selected" && selectedCount === externalProxies.length && externalProxies.length > 0),
+    direct: value.proxyMode === "direct",
+    warp_only: value.proxyMode === "warp_only",
+    pool_excluding_warp: value.proxyMode === "pool_excluding_warp",
+    warp_with_direct: value.proxyMode === "warp_with_direct",
+  };
+  const warpActive = warpIds.length > 0 &&
+    (value.proxyMode === "all" ||
+      value.proxyMode === "warp_only" ||
+      value.proxyMode === "warp_with_direct" ||
+      value.proxyMode === "selected");
+  const presetBtn = (active: boolean) =>
+    `rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:opacity-45 ${
+      active
+        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
+        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+    }`;
   const filteredSelectedCount = useMemo(
     () => filteredProxies.reduce((acc, p) => acc + (selectedSet.has(p.id) ? 1 : 0), 0),
     [filteredProxies, selectedSet],
@@ -157,6 +242,29 @@ export const ProviderProxySelector = memo(function ProviderProxySelector({
           <span className="hidden text-xs text-[var(--text-muted)] md:inline">
             &middot; {strategyHint}
           </span>
+          {warpActive && (
+            <span className="hidden items-center gap-1.5 text-xs text-[var(--text-muted)] sm:inline-flex">
+              <Layers className="h-3.5 w-3.5" />
+              WARP exits used:
+              <input
+                aria-label="WARP pool slice for this provider"
+                type="number"
+                min={1}
+                max={warpIds.length}
+                placeholder="all"
+                value={warpPoolSlice ?? ""}
+                onChange={(e) => {
+                  const raw = e.target.value.trim();
+                  const next =
+                    raw === "" ? null : Math.max(1, Math.min(4096, Number(raw) || 1));
+                  onWarpPoolSliceChange?.(next);
+                }}
+                className="w-16 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-xs tabular-nums text-[var(--text-primary)] outline-none"
+                title="Use only WARP_IPV6_1..N for this provider. Empty = the whole pool. Lets you divide the shared WARP pool between providers."
+              />
+              / {warpIds.length}
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -165,23 +273,43 @@ export const ProviderProxySelector = memo(function ProviderProxySelector({
               type="button"
               disabled={externalProxies.length === 0}
               onClick={handleSelectAllPool}
-              className={`rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:opacity-45 ${
-                isAllSelected
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
+              className={presetBtn(presetActive.all)}
+              title="All external proxies — manual pool mixed with WARP unlimited egress"
             >
-              All ({externalProxies.length})
+              All Pool + WARP ({externalProxies.length})
+            </button>
+            <button
+              type="button"
+              disabled={warpIds.length === 0}
+              onClick={handleWarpOnly}
+              className={presetBtn(presetActive.warp_only)}
+              title="Only WARP_IPV6 unlimited-egress nodes. New WARP nodes join automatically; never falls back to DIRECT"
+            >
+              WARP Only ({warpIds.length})
+            </button>
+            <button
+              type="button"
+              disabled={nonWarpIds.length === 0}
+              onClick={handlePoolExcludingWarp}
+              className={presetBtn(presetActive.pool_excluding_warp)}
+              title="Manual proxy pool without any WARP nodes"
+            >
+              Pool excl. WARP ({nonWarpIds.length})
+            </button>
+            <button
+              type="button"
+              disabled={warpIds.length === 0}
+              onClick={handleWarpWithDirect}
+              className={presetBtn(presetActive.warp_with_direct)}
+              title="WARP unlimited egress, with DIRECT as last resort"
+            >
+              WARP + Direct
             </button>
             <button
               type="button"
               onClick={handleClearToDirect}
               title="Deselect all proxies to route directly without proxying"
-              className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
-                isDirectFallback
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
+              className={presetBtn(presetActive.direct)}
             >
               None (Direct)
             </button>
@@ -211,7 +339,7 @@ export const ProviderProxySelector = memo(function ProviderProxySelector({
               <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-[var(--text-muted)]" />
               <input
                 type="text"
-                placeholder="Filter NODE, IP, or type…"
+                placeholder="Filter NODE, WARP, IP, or type…"
                 value={filterText}
                 onChange={(e) => {
                   setFilterText(e.target.value);

@@ -107,7 +107,7 @@ export interface ProxyBrief {
   host: string | null;
   port: number | null;
   username: string | null;
-  password: string | null;
+  password?: string | null;
   proxy_url: string | null;
   is_direct: boolean;
   enabled: boolean;
@@ -573,7 +573,16 @@ export interface ProviderQuotaSummary {
 export interface ProviderConfig {
   provider_id: string;
   enabled: boolean;
-  proxy_mode: "all" | "selected" | "direct" | "pool_strict" | "pool_with_direct" | string;
+  proxy_mode:
+    | "all"
+    | "selected"
+    | "direct"
+    | "pool_strict"
+    | "pool_with_direct"
+    | "warp_only"
+    | "pool_excluding_warp"
+    | "warp_with_direct"
+    | string;
   selected_proxy_ids: string[];
   window_duration_ms: number;
   max_requests_per_window: number | null;
@@ -584,6 +593,8 @@ export interface ProviderConfig {
   probe_interval_sec?: number;
   routing_strategy?: RoutingStrategy | string;
   routing_sticky_requests?: number;
+  max_attempts?: number | null;
+  warp_pool_slice?: number | null;
   updated_at: number;
 }
 
@@ -600,6 +611,8 @@ export interface UpdateProviderConfigPayload {
   probe_interval_sec?: number;
   routing_strategy?: RoutingStrategy | string;
   routing_sticky_requests?: number;
+  max_attempts?: number;
+  warp_pool_size?: number | null;
 }
 
 export interface CustomProvider {
@@ -743,6 +756,9 @@ export interface OpenCodeCliStatus {
   models: string[];
   active_model: string | null;
   subagent_model: string | null;
+  unlimited_configured: boolean;
+  unlimited_base_url: string | null;
+  unlimited_models: string[];
 }
 
 export interface ClaudeCliStatus {
@@ -777,6 +793,8 @@ export interface ApplyOpenCodeCliPayload {
   models: string[];
   active_model?: string;
   subagent_model?: string;
+  unlimited?: boolean;
+  unlimited_models?: string[];
 }
 
 export interface ApplyClaudeCliPayload {
@@ -850,7 +868,6 @@ export interface ApiKeyView {
   id: string;
   name: string;
   key_prefix: string;
-  raw_key?: string | null;
   quota_tokens_limit: number | null;
   quota_tokens_used: number;
   quota_requests_limit: number | null;

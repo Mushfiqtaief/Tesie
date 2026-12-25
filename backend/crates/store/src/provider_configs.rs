@@ -38,6 +38,9 @@ pub struct UpdateProviderConfigInput {
     pub probe_interval_sec: Option<i64>,
     pub routing_strategy: Option<String>,
     pub routing_sticky_requests: Option<usize>,
+    /// Per-provider WARP share: only `WARP_IPV6_1..=N` are used. `None` leaves
+    /// the current value; `0` (or negative) clears it back to the whole pool.
+    pub warp_pool_size: Option<i64>,
 }
 
 impl ProviderConfigsRepo {
@@ -54,11 +57,32 @@ impl ProviderConfigsRepo {
             "SELECT provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
                     max_requests_per_window, max_tokens_per_window, session_ttl_ms,
                     thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy,
-                    routing_sticky_requests, updated_at
+                    routing_sticky_requests, warp_pool_size, updated_at
              FROM provider_configs
              ORDER BY provider_id ASC",
         )
         .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_config).collect()
+    }
+
+    /// Lists configs from an externally supplied connection (e.g. inside a
+    /// backup-export read snapshot) instead of the pool.
+    pub async fn list_configs_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<ProviderConfig>> {
+        let rows = sqlx::query(
+            "SELECT provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
+                    max_requests_per_window, max_tokens_per_window, session_ttl_ms,
+                    thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy,
+                    routing_sticky_requests, warp_pool_size, updated_at
+             FROM provider_configs
+             ORDER BY provider_id ASC",
+        )
+        .fetch_all(&mut *conn)
         .await
         .map_err(map_sqlx_err)?;
 
@@ -76,7 +100,7 @@ impl ProviderConfigsRepo {
             "SELECT provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
                     max_requests_per_window, max_tokens_per_window, session_ttl_ms,
                     thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy,
-                    routing_sticky_requests, updated_at
+                    routing_sticky_requests, warp_pool_size, updated_at
              FROM provider_configs
              WHERE provider_id = ?",
         )
@@ -113,6 +137,7 @@ impl ProviderConfigsRepo {
                 probe_interval_sec: default_probe_interval,
                 routing_strategy: default_routing_strategy_for(provider_id).to_string(),
                 routing_sticky_requests: default_routing_sticky_requests(),
+                warp_pool_slice: None,
                 updated_at: now_ms(),
             }
         };
@@ -190,7 +215,13 @@ impl ProviderConfigsRepo {
             .as_deref()
             .map(normalize_thinking_level)
             .unwrap_or_else(|| normalize_thinking_level(&current.thinking_level));
-        let next_max_attempts = input.max_attempts.or(current.max_attempts);
+        // `Some(0)` is the explicit "auto" sentinel: clear back to the
+        // provider/engine default instead of pinning an attempt count.
+        let next_max_attempts = match input.max_attempts {
+            Some(0) => None,
+            Some(v) => Some(v),
+            None => current.max_attempts,
+        };
         let next_probe_enabled = input.probe_enabled.unwrap_or(current.probe_enabled);
         let next_probe_interval = input
             .probe_interval_sec
@@ -212,14 +243,18 @@ impl ProviderConfigsRepo {
             .unwrap_or_else(|| {
                 normalize_routing_sticky_requests(current.routing_sticky_requests)
             });
+        let next_warp_slice = input
+            .warp_pool_size
+            .map(tesie_core::normalize_warp_pool_slice)
+            .unwrap_or(current.warp_pool_slice);
 
         sqlx::query(
             "INSERT INTO provider_configs (
                 provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
                 max_requests_per_window, max_tokens_per_window, session_ttl_ms,
                 thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy,
-                routing_sticky_requests, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                routing_sticky_requests, warp_pool_size, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(provider_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 proxy_mode = excluded.proxy_mode,
@@ -234,6 +269,7 @@ impl ProviderConfigsRepo {
                 probe_interval_sec = excluded.probe_interval_sec,
                 routing_strategy = excluded.routing_strategy,
                 routing_sticky_requests = excluded.routing_sticky_requests,
+                warp_pool_size = excluded.warp_pool_size,
                 updated_at = excluded.updated_at",
         )
         .bind(provider_id)
@@ -250,13 +286,14 @@ impl ProviderConfigsRepo {
         .bind(next_probe_interval)
         .bind(&next_strategy)
         .bind(next_sticky_requests as i64)
+        .bind(next_warp_slice.map(|v| v as i64))
         .bind(now)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
 
         if provider_id == "opencode" {
-            let strict_str = if matches!(next_mode.as_str(), "pool_strict" | "all" | "selected") {
+            let strict_str = if matches!(next_mode.as_str(), "pool_strict" | "all" | "selected" | "warp_only" | "pool_excluding_warp") {
                 "true"
             } else {
                 "false"
@@ -296,11 +333,70 @@ impl ProviderConfigsRepo {
         self.get_or_default(provider_id).await
     }
 
+    /// Loads many configs with one SELECT, falling back to
+    /// [`Self::get_or_default`] semantics (runtime-cache first, then the
+    /// default config) for ids with no stored row, preserving input order.
+    pub async fn get_or_defaults(&self, provider_ids: &[String]) -> Result<Vec<ProviderConfig>> {
+        if provider_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut missing: Vec<String> = Vec::new();
+        let mut by_id: std::collections::HashMap<String, ProviderConfig> =
+            std::collections::HashMap::new();
+        if let Ok(guard) = self.cache.provider_configs.read() {
+            for id in provider_ids {
+                if let Some(cfg) = guard.get(id.as_str()) {
+                    by_id.entry(id.clone()).or_insert_with(|| cfg.clone());
+                } else if !missing.contains(id) {
+                    missing.push(id.clone());
+                }
+            }
+        } else {
+            missing = provider_ids.to_vec();
+        }
+        if !missing.is_empty() {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms, \
+                        max_requests_per_window, max_tokens_per_window, session_ttl_ms, \
+                        thinking_level, max_attempts, probe_enabled, probe_interval_sec, routing_strategy, \
+                        routing_sticky_requests, warp_pool_size, updated_at \
+                 FROM provider_configs WHERE provider_id IN (",
+            );
+            qb.push_values(missing.iter(), |mut b, id| {
+                b.push_bind(id);
+            });
+            qb.push(")");
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
+            for row in &rows {
+                let cfg = row_to_config(row)?;
+                by_id.insert(cfg.provider_id.clone(), cfg);
+            }
+        }
+        let mut result = Vec::with_capacity(provider_ids.len());
+        for id in provider_ids {
+            if let Some(cfg) = by_id.get(id) {
+                result.push(cfg.clone());
+            } else {
+                // No stored row and not cached: synthesize the same default
+                // `get_or_default` would return (without the query/cache write).
+                let cfg = self.get_or_default(id).await?;
+                by_id.insert(id.clone(), cfg.clone());
+                result.push(cfg);
+            }
+        }
+        Ok(result)
+    }
+
     pub async fn prune_deleted_proxy_ids(&self, deleted_ids: &[String]) -> Result<()> {
         if deleted_ids.is_empty() {
             return Ok(());
         }
         let drop_set: HashSet<&str> = deleted_ids.iter().map(String::as_str).collect();
+        let mut updates: Vec<(String, String, String)> = Vec::new();
         for cfg in self.list_configs().await? {
             if cfg.selected_proxy_ids.is_empty() {
                 continue;
@@ -313,19 +409,58 @@ impl ProviderConfigsRepo {
                 .collect();
             if filtered.len() != cfg.selected_proxy_ids.len() {
                 let next_mode = if cfg.proxy_mode == "selected" && filtered.is_empty() {
-                    Some("direct".to_string())
+                    "direct".to_string()
                 } else {
-                    None
+                    cfg.proxy_mode.clone()
                 };
-                self.update_config(
-                    &cfg.provider_id,
-                    UpdateProviderConfigInput {
-                        proxy_mode: next_mode,
-                        selected_proxy_ids: Some(filtered),
-                        ..Default::default()
-                    },
-                )
-                .await?;
+                let selected_json =
+                    serde_json::to_string(&filtered).unwrap_or_else(|_| "[]".to_string());
+                updates.push((cfg.provider_id, next_mode, selected_json));
+            }
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        for (provider_id, next_mode, selected_json) in &updates {
+            sqlx::query(
+                "UPDATE provider_configs
+                 SET proxy_mode = ?, selected_proxy_ids_json = ?, updated_at = ?
+                 WHERE provider_id = ?",
+            )
+            .bind(next_mode)
+            .bind(selected_json)
+            .bind(now)
+            .bind(provider_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        // Preserve `update_config`'s mirror for the opencode provider, which
+        // the bulk path bypasses: `strict_proxy_mode` reflects whether the
+        // opencode mode routes through proxies at all.
+        if let Some((_, oc_mode, _)) = updates.iter().find(|(id, ..)| id == "opencode") {
+            let strict_str = if matches!(oc_mode.as_str(), "pool_strict" | "all" | "selected" | "warp_only" | "pool_excluding_warp") {
+                "true"
+            } else {
+                "false"
+            };
+            sqlx::query(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            )
+            .bind("strict_proxy_mode")
+            .bind(strict_str)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+        if let Ok(mut guard) = self.cache.provider_configs.write() {
+            for (provider_id, ..) in &updates {
+                guard.remove(provider_id);
             }
         }
         Ok(())
@@ -345,13 +480,18 @@ pub fn normalize_thinking_level(raw: &str) -> String {
     }
 }
 
-fn normalize_proxy_mode(raw: &str) -> String {
+pub(crate) fn normalize_proxy_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "all" => "all".to_string(),
         "selected" | "custom" => "selected".to_string(),
         "none" | "direct" => "direct".to_string(),
         "pool_strict" | "strict" => "pool_strict".to_string(),
         "pool_with_direct" | "pool_fallback" => "pool_with_direct".to_string(),
+        "warp_only" | "warp" => "warp_only".to_string(),
+        "pool_excluding_warp" | "no_warp" | "non_warp" | "exclude_warp" => {
+            "pool_excluding_warp".to_string()
+        }
+        "warp_with_direct" | "warp_fallback" | "warp_pool" => "warp_with_direct".to_string(),
         "pool" => "all".to_string(),
         _ => "all".to_string(),
     }
@@ -401,6 +541,11 @@ fn row_to_config(row: &sqlx::sqlite::SqliteRow) -> Result<ProviderConfig> {
         probe_enabled,
         probe_interval_sec,
         routing_strategy: normalize_routing_strategy(&raw_strategy, default_strategy),
+        warp_pool_slice: row
+            .try_get::<Option<i64>, _>("warp_pool_size")
+            .ok()
+            .flatten()
+            .and_then(tesie_core::normalize_warp_pool_slice),
         routing_sticky_requests: row
             .try_get::<i64, _>("routing_sticky_requests")
             .map(|v| normalize_routing_sticky_requests(v.max(0) as usize))

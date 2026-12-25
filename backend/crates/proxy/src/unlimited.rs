@@ -859,7 +859,10 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
                 .and_then(|v| v.parse::<usize>().ok())
         })
         .unwrap_or(4)
-        .clamp(1, 512);
+        .clamp(
+            tesie_core::MIN_WARP_POOL_SIZE as usize,
+            tesie_core::MAX_WARP_POOL_SIZE,
+        );
     let relay_raw = store
         .settings()
         .get_raw("warp_socks_udp_relay")
@@ -895,9 +898,15 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
         .collect();
 
     if !enabled {
-        for node in warp_nodes.iter().filter(|p| p.enabled) {
-            let _ = store.proxies().set_proxy_enabled(&node.name, false).await;
-        }
+        let names: Vec<String> = warp_nodes
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.name.clone())
+            .collect();
+        let _ = store
+            .proxies()
+            .set_proxies_enabled_by_name(&names, false)
+            .await;
         let _ = store
             .proxies()
             .set_proxy_enabled("WARP_UDP_RELAY", false)
@@ -929,6 +938,11 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
     }
 
     let mut enabled_count = 0usize;
+    // Collect every per-node write first, then flush each kind in one
+    // transaction instead of one statement per WARP node (pool can be 512).
+    let mut disable_names: Vec<String> = Vec::new();
+    let mut enable_names: Vec<String> = Vec::new();
+    let mut outbound_updates: Vec<(String, String)> = Vec::new();
     for node in &warp_nodes {
         let Some(index) = warp_node_index(&node.name) else {
             continue;
@@ -937,7 +951,7 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
             // Shrinking the pool must also retire excess nodes, otherwise the
             // selector keeps routing through endpoints the user disabled.
             if node.enabled {
-                let _ = store.proxies().set_proxy_enabled(&node.name, false).await;
+                disable_names.push(node.name.clone());
             }
             continue;
         }
@@ -969,16 +983,25 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
         if dirty
             && let Ok(encoded) = serde_json::to_string(&parsed)
         {
-            let _ = store
-                .proxies()
-                .update_proxy_raw_outbound(&node.name, &encoded)
-                .await;
+            outbound_updates.push((node.name.clone(), encoded));
         }
         if !node.enabled {
-            let _ = store.proxies().set_proxy_enabled(&node.name, true).await;
+            enable_names.push(node.name.clone());
         }
         enabled_count += 1;
     }
+    let _ = store
+        .proxies()
+        .set_proxies_enabled_by_name(&disable_names, false)
+        .await;
+    let _ = store
+        .proxies()
+        .set_proxies_enabled_by_name(&enable_names, true)
+        .await;
+    let _ = store
+        .proxies()
+        .update_proxies_raw_outbound_bulk(&outbound_updates)
+        .await;
 
     let need = pool_size.saturating_sub(enabled_count);
     if need == 0 {
@@ -1015,73 +1038,42 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
     let clients = Arc::new(clients);
     let proxy_count = registration_proxies.len();
 
-    let relay_name = relay_name.clone();
-    let store_ref = store;
-    let results = futures::stream::iter(pending_names.into_iter().enumerate())
-        .map(|(pos, name)| {
-            let clients = Arc::clone(&clients);
-            let relay_name = relay_name.clone();
-            async move {
-                // Disjoint proxy windows keep concurrent attempts off the same
-                // egress IP so Cloudflare's per-IP registration limit is spread out.
-                let mut attempts: Vec<usize> = Vec::new();
-                if proxy_count > 0 {
-                    let take = proxy_count.min(4);
-                    let start = (pos * take) % proxy_count;
-                    for offset in 0..take {
-                        attempts.push((start + offset) % proxy_count);
-                    }
-                }
-                attempts.push(clients.len() - 1); // direct fallback
-
-                let mut last_err: Option<WarpRegisterError> = None;
-                let mut last_via = String::from("direct");
-                for idx in attempts {
-                    let (label, _proxy_url, client) = &clients[idx];
-                    last_via = label.clone();
-                    match register_warp_endpoint(client, name.clone(), 12_000).await {
-                        Ok(mut endpoint) => {
-                            endpoint.dialer_proxy = relay_name.clone();
-                            let outbound = endpoint.mihomo_outbound();
-                            let input = tesie_store::proxies::CreateProxyInput {
-                                name: name.clone(),
-                                proxy_type: Some("wireguard".to_string()),
-                                raw_outbound_json: Some(outbound.to_string()),
-                                ..Default::default()
-                            };
-                            return match store_ref.proxies().upsert_proxy(input).await {
-                                Ok(_) => {
-                                    let _ = store_ref
-                                        .proxies()
-                                        .set_proxy_egress_ip(&name, &endpoint.ipv6)
-                                        .await;
-                                    (name, true, label.clone(), None)
-                                }
-                                Err(err) => (
-                                    name,
-                                    false,
-                                    label.clone(),
-                                    Some(WarpRegisterError::Parse(format!(
-                                        "store upsert failed: {err}"
-                                    ))),
-                                ),
-                            };
-                        }
-                        Err(err) => {
-                            let retry = err.retry_with_next_proxy();
-                            last_err = Some(err);
-                            if !retry {
-                                break;
-                            }
-                        }
-                    }
-                }
-                (name, false, last_via, last_err)
-            }
-        })
-        .buffer_unordered(16)
-        .collect::<Vec<_>>()
+    // Spread every pending node across its own window of registration egress
+    // paths, then RETRY the leftovers for several passes. Cloudflare rate-limits
+    // registration per source IP (429/1015), so a single pass over a large pool
+    // silently under-fills it; extra passes let the pool actually reach the
+    // configured size as individual proxies free up.
+    let mut remaining: Vec<String> = pending_names;
+    let mut results: Vec<(String, bool, String, Option<WarpRegisterError>)> = Vec::new();
+    for pass in 0..REGISTER_PASSES {
+        if remaining.is_empty() {
+            break;
+        }
+        if pass > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                REGISTER_RETRY_BACKOFF_MS * pass as u64,
+            ))
+            .await;
+        }
+        let batch = register_warp_batch(
+            remaining,
+            &clients,
+            proxy_count,
+            &relay_name,
+            store,
+            pass,
+        )
         .await;
+        remaining = batch
+            .iter()
+            .filter(|(_, ok, _, _)| !ok)
+            .map(|(name, ..)| name.clone())
+            .collect();
+        results.extend(batch);
+        if remaining.is_empty() {
+            break;
+        }
+    }
 
     let mut registered = 0usize;
     let mut failed = 0usize;
@@ -1114,6 +1106,94 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
         top_failures = %top_failures,
         "WARP endpoint registration batch finished"
     );
+}
+
+/// Registration passes per sync. Each pass retries only the nodes that are
+/// still missing, so a transient 429 on one proxy does not permanently shrink
+/// the pool.
+const REGISTER_PASSES: usize = 3;
+/// How many registration egress paths one node may try within a pass.
+const REGISTER_PROXY_WINDOW: usize = 8;
+const REGISTER_RETRY_BACKOFF_MS: u64 = 900;
+
+type RegistrationOutcome = (String, bool, String, Option<WarpRegisterError>);
+
+/// One registration pass. Nodes are spread over disjoint windows of the
+/// available proxy clients so concurrent attempts never pile onto the same
+/// egress IP, and the window rotates by pass so retries hit fresh proxies.
+async fn register_warp_batch(
+    names: Vec<String>,
+    clients: &Arc<Vec<(String, Option<String>, reqwest::Client)>>,
+    proxy_count: usize,
+    relay_name: &Option<String>,
+    store: &tesie_store::Store,
+    pass: usize,
+) -> Vec<RegistrationOutcome> {
+    futures::stream::iter(names.into_iter().enumerate())
+        .map(|(pos, name)| {
+            let clients = Arc::clone(clients);
+            let relay_name = relay_name.clone();
+            async move {
+                // Disjoint proxy windows keep concurrent attempts off the same
+                // egress IP so Cloudflare's per-IP registration limit is spread out.
+                let mut attempts: Vec<usize> = Vec::new();
+                if proxy_count > 0 {
+                    let take = proxy_count.min(REGISTER_PROXY_WINDOW);
+                    let start = (pos * take + pass * take * 3) % proxy_count;
+                    for offset in 0..take {
+                        attempts.push((start + offset) % proxy_count);
+                    }
+                }
+                attempts.push(clients.len() - 1); // direct fallback
+
+                let mut last_err: Option<WarpRegisterError> = None;
+                let mut last_via = String::from("direct");
+                for idx in attempts {
+                    let (label, _proxy_url, client) = &clients[idx];
+                    last_via = label.clone();
+                    match register_warp_endpoint(client, name.clone(), 12_000).await {
+                        Ok(mut endpoint) => {
+                            endpoint.dialer_proxy = relay_name.clone();
+                            let outbound = endpoint.mihomo_outbound();
+                            let input = tesie_store::proxies::CreateProxyInput {
+                                name: name.clone(),
+                                proxy_type: Some("wireguard".to_string()),
+                                raw_outbound_json: Some(outbound.to_string()),
+                                ..Default::default()
+                            };
+                            return match store.proxies().upsert_proxy(input).await {
+                                Ok(_) => {
+                                    let _ = store
+                                        .proxies()
+                                        .set_proxy_egress_ip(&name, &endpoint.ipv6)
+                                        .await;
+                                    (name, true, label.clone(), None)
+                                }
+                                Err(err) => (
+                                    name,
+                                    false,
+                                    label.clone(),
+                                    Some(WarpRegisterError::Parse(format!(
+                                        "store upsert failed: {err}"
+                                    ))),
+                                ),
+                            };
+                        }
+                        Err(err) => {
+                            let retry = err.retry_with_next_proxy();
+                            last_err = Some(err);
+                            if !retry {
+                                break;
+                            }
+                        }
+                    }
+                }
+                (name, false, last_via, last_err)
+            }
+        })
+        .buffer_unordered(16)
+        .collect::<Vec<_>>()
+        .await
 }
 
 pub fn shared_hop_guard() -> Arc<Mutex<HopGuard>> {

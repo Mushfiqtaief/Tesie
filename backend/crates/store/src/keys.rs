@@ -112,6 +112,26 @@ impl KeysRepo {
         rows.iter().map(row_to_key).collect()
     }
 
+    /// Lists API keys from an externally supplied connection (e.g. inside a
+    /// backup-export read snapshot) instead of the pool.
+    pub async fn list_keys_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<ApiKeyRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, name, key_hash, key_prefix, raw_key,
+                    quota_tokens_limit, quota_tokens_used,
+                    quota_requests_limit, quota_requests_used,
+                    enabled, created_at, last_used_at
+             FROM api_keys
+             ORDER BY created_at DESC",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_key).collect()
+    }
+
     pub async fn has_any_enabled_keys(&self) -> Result<bool> {
         if let Ok(guard) = self.cache.has_enabled_keys.read()
             && let Some(cached) = *guard

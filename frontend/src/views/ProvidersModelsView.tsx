@@ -163,6 +163,13 @@ function configToProxySelection(cfg: ProviderConfig): ProxySelectionValue {
   if (mode === "direct" || mode === "none") {
     return { proxyMode: "direct", selectedProxyIds: [] };
   }
+  if (
+    mode === "warp_only" ||
+    mode === "pool_excluding_warp" ||
+    mode === "warp_with_direct"
+  ) {
+    return { proxyMode: mode, selectedProxyIds: [] };
+  }
   if (mode === "selected") {
     if (!cfg.selected_proxy_ids || cfg.selected_proxy_ids.length === 0) {
       return { proxyMode: "direct", selectedProxyIds: [] };
@@ -334,6 +341,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   const [winMinutes, setWinMinutes] = useState("60");
   const [maxReqs, setMaxReqs] = useState("");
   const [maxToks, setMaxToks] = useState("");
+  const [maxAttempts, setMaxAttempts] = useState("");
   const [sessionTtlHours, setSessionTtlHours] = useState("4");
   const [savingCfg, setSavingCfg] = useState(false);
   const [isProxyRoutingOpen, setIsProxyRoutingOpen] = useState<boolean>(() => {
@@ -623,6 +631,9 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
       activeProvider.config.max_tokens_per_window
         ? String(activeProvider.config.max_tokens_per_window)
         : "",
+    );
+    setMaxAttempts(
+      activeProvider.config.max_attempts ? String(activeProvider.config.max_attempts) : "",
     );
     setSessionTtlHours(
       String(Math.max(1, Math.round(activeProvider.config.session_ttl_ms / 3_600_000))),
@@ -1828,6 +1839,8 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
         payload.max_requests_per_window = maxReqs.trim() ? Number(maxReqs) : null;
         payload.max_tokens_per_window = maxToks.trim() ? Number(maxToks) : null;
         payload.session_ttl_ms = Math.max(1, Number(sessionTtlHours) || 4) * 3_600_000;
+        // 0 clears back to the engine default (backend treats it as "auto").
+        payload.max_attempts = maxAttempts.trim() ? Number(maxAttempts) : 0;
       }
       await onUpdateProviderConfig(activeProvider.id, payload);
     } finally {
@@ -3151,6 +3164,12 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                 : `${routingStrategyLabel(currentRoutingStrategy)} across healthy selected nodes`
             }
             onOpenProxyPool={onOpenProxyPool}
+            warpPoolSlice={activeProvider.config.warp_pool_slice ?? null}
+            onWarpPoolSliceChange={(next) => {
+              void onUpdateProviderConfig(activeProvider.id, {
+                warp_pool_size: next,
+              });
+            }}
           />
 
           {!isAntigravity && !isCustom && !isOpenAi && !isCodex && (
@@ -3162,7 +3181,8 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                 </span>
                 <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                   {winMinutes}m window &middot; {sessionTtlHours}h TTL &middot;{" "}
-                  {maxReqs.trim() || "Unlimited"} req &middot; {maxToks.trim() || "Unlimited"} tok
+                  {maxReqs.trim() || "Unlimited"} req &middot; {maxToks.trim() || "Unlimited"} tok &middot;{" "}
+                  {maxAttempts.trim() || "5"} tries
                 </span>
               </summary>
 
@@ -3214,6 +3234,22 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                     placeholder="Unlimited"
                     value={maxToks}
                     onChange={(e) => setMaxToks(e.target.value)}
+                    className={`${INPUT_CLASS} font-mono`}
+                  />
+                </div>
+                <div>
+                  <label
+                    className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                    title="Relay attempts per request before failing over to the next provider/exit. Empty = engine default (5)."
+                  >
+                    Max attempts
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    placeholder="Default (5)"
+                    value={maxAttempts}
+                    onChange={(e) => setMaxAttempts(e.target.value)}
                     className={`${INPUT_CLASS} font-mono`}
                   />
                 </div>

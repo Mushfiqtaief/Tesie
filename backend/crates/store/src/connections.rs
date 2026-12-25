@@ -60,6 +60,25 @@ impl ConnectionsRepo {
         rows.iter().map(row_to_connection).collect()
     }
 
+    /// Lists connections from an externally supplied connection (e.g. inside
+    /// a backup-export read snapshot) instead of the pool.
+    pub async fn list_connections_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<ProviderConnection>> {
+        let rows = sqlx::query(
+            "SELECT id, provider_id, name, email, api_key, auth_data_json, quota_json,
+                    proxy_node_id, sticky_proxy_id, enabled,
+                    cooldown_until, backoff_level, last_error, created_at, updated_at
+             FROM provider_connections
+             ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_connection).collect()
+    }
+
     pub async fn list_for_provider(&self, provider_id: &str) -> Result<Vec<ProviderConnection>> {
         let rows = sqlx::query(
             "SELECT id, provider_id, name, email, api_key, auth_data_json, quota_json,
@@ -81,17 +100,8 @@ impl ConnectionsRepo {
         provider_id: &str,
         now: i64,
     ) -> Result<Vec<ProviderConnection>> {
-        sqlx::query(
-            "UPDATE provider_connections
-             SET cooldown_until = NULL, updated_at = ?
-             WHERE cooldown_until IS NOT NULL AND cooldown_until <= ?",
-        )
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-
+        // Expired cooldowns are handled by the predicate below; no need to take the
+        // SQLite write lock on every read just to clear them.
         let rows = sqlx::query(
             "SELECT id, provider_id, name, email, api_key, auth_data_json, quota_json,
                     proxy_node_id, sticky_proxy_id, enabled,

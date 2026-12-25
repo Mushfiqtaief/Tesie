@@ -357,6 +357,14 @@ export function proxyModeLabel(mode: string | null | undefined, selectedCount?: 
     case "pool_with_direct":
     case "pool":
       return "All Pool Proxies";
+    case "warp_only":
+    case "warp":
+      return "WARP Unlimited Only";
+    case "pool_excluding_warp":
+    case "no_warp":
+      return "Proxy Pool (No WARP)";
+    case "warp_with_direct":
+      return "WARP + Direct Fallback";
     case "selected":
       if (selectedCount === 1) return "1 Selected Proxy";
       return selectedCount && selectedCount > 1

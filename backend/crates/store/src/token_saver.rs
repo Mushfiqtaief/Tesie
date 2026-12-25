@@ -80,6 +80,27 @@ impl TokenSaverRepo {
         Ok(cfg)
     }
 
+    /// Reads the token-saver config from an externally supplied connection
+    /// (e.g. inside a backup-export read snapshot), bypassing the cache.
+    pub async fn get_config_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<TokenSaverConfig> {
+        let row = sqlx::query("SELECT value FROM settings WHERE key = ?")
+            .bind(TOKEN_SAVER_CONFIG_KEY)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        let cfg = if let Some(r) = row {
+            let raw: String = r.try_get("value").map_err(map_sqlx_err)?;
+            serde_json::from_str::<TokenSaverConfig>(&raw).unwrap_or_default()
+        } else {
+            TokenSaverConfig::default()
+        };
+        Ok(cfg)
+    }
+
     pub async fn save_config(&self, cfg: &TokenSaverConfig) -> Result<TokenSaverConfig> {
         let now = now_ms();
         let json_str = serde_json::to_string(cfg).unwrap_or_else(|_| "{}".to_string());

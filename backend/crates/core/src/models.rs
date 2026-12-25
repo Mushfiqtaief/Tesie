@@ -115,6 +115,22 @@ pub struct ProxyNode {
 }
 
 impl ProxyNode {
+    /// True for endpoints minted by the built-in WARP pool
+    /// (`WARP_IPV6_<n>` wireguard outbounds). The `WARP_UDP_RELAY` socks5
+    /// hop is deliberately excluded: it is a dialer chained under the
+    /// WARP nodes, never an egress candidate itself.
+    /// 1-based WARP pool index for `WARP_IPV6_<n>` endpoints.
+    pub fn warp_egress_index(&self) -> Option<usize> {
+        self.name
+            .strip_prefix("WARP_IPV6_")
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+    }
+
+    pub fn is_warp_egress(&self) -> bool {
+        self.warp_egress_index().is_some()
+    }
+
     pub fn ip_key(&self) -> String {
         if let Some(ip) = self.egress_ip.as_deref().map(str::trim)
             && !ip.is_empty()
@@ -329,6 +345,9 @@ pub struct ProviderConfig {
     /// Proxy selection mode across the global TesieCore proxy pool:
     /// - `"all"`: use all external proxies in the global pool (auto-falls back to direct if pool is empty)
     /// - `"selected"`: use only proxies listed in `selected_proxy_ids` (0 selected => direct)
+    /// - `"warp_only"`: only `WARP_IPV6_*` unlimited-egress nodes (never direct)
+    /// - `"pool_excluding_warp"`: external pool without WARP nodes (never direct; direct only if empty)
+    /// - `"warp_with_direct"`: WARP nodes plus the DIRECT outbound last
     /// - `"none"` / `"direct"`: direct host egress only (no proxy)
     pub proxy_mode: String,
     #[serde(default)]
@@ -357,6 +376,11 @@ pub struct ProviderConfig {
     /// (default `1`; clamped `1..=1000`). Ignored by `fallback` / `random`.
     #[serde(default = "default_routing_sticky_requests")]
     pub routing_sticky_requests: usize,
+    /// Per-provider slice of the WARP pool: use only `WARP_IPV6_1..=N`.
+    /// `None` = the whole pool. Lets one provider take 32 exits while another
+    /// takes 8, instead of the global `warp_pool_size` applying to everyone.
+    #[serde(default)]
+    pub warp_pool_slice: Option<usize>,
     pub updated_at: i64,
 }
 
@@ -367,8 +391,114 @@ pub fn default_routing_sticky_requests() -> usize {
 pub const MIN_ROUTING_STICKY_REQUESTS: usize = 1;
 pub const MAX_ROUTING_STICKY_REQUESTS: usize = 1000;
 
+pub const MIN_WARP_POOL_SLICE: usize = 1;
+pub const MAX_WARP_POOL_SLICE: usize = MAX_WARP_POOL_SIZE;
+
+/// Bounds on the global WARP pool. Each registration yields its own IPv6
+/// /64 (and therefore its own quota bucket), so the ceiling is set by how
+/// many distinct registration egress paths you can route through.
+pub const MIN_WARP_POOL_SIZE: i64 = 1;
+pub const MAX_WARP_POOL_SIZE: usize = 4096;
+
+/// Normalizes a per-provider WARP slice: `<= 0` clears it (use the whole
+/// pool), otherwise clamp to `1..=512`.
+pub fn normalize_warp_pool_slice(raw: i64) -> Option<usize> {
+    (raw > 0).then(|| (raw as usize).clamp(MIN_WARP_POOL_SLICE, MAX_WARP_POOL_SLICE))
+}
+
 pub fn normalize_routing_sticky_requests(raw: usize) -> usize {
     raw.clamp(MIN_ROUTING_STICKY_REQUESTS, MAX_ROUTING_STICKY_REQUESTS)
+}
+
+/// Applies a provider's proxy-selection mode to an already-loaded pool.
+/// Single source of truth shared by the store resolver
+/// (`ProxiesRepo::list_for_provider_config`) and the admin handlers, which
+/// load the pool once and derive every provider view from it.
+///
+/// Modes: `direct`/`none`, `selected` (fall back to direct when nothing
+/// selected matches), `warp_only` (never direct), `pool_excluding_warp`
+/// (falls back to direct only when the non-WARP pool is empty),
+/// `warp_with_direct` (WARP egress plus DIRECT last), legacy
+/// `pool_strict` / `pool_with_direct`, and `all` (default).
+pub fn proxies_for_mode(
+    pool: &[ProxyNode],
+    mode: &str,
+    selected_proxy_ids: &[String],
+    warp_pool_slice: Option<usize>,
+) -> Vec<ProxyNode> {
+    let warp_ok = |p: &ProxyNode| match (p.warp_egress_index(), warp_pool_slice) {
+        (Some(idx), Some(limit)) => idx <= limit,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let direct_nodes: Vec<ProxyNode> = pool
+        .iter()
+        .filter(|p| p.enabled && p.is_direct)
+        .cloned()
+        .collect();
+    let external: Vec<ProxyNode> = pool
+        .iter()
+        .filter(|p| p.enabled && !p.is_direct)
+        .cloned()
+        .collect();
+
+    match mode {
+        "direct" | "none" => direct_nodes,
+        "selected" => {
+            if selected_proxy_ids.is_empty() {
+                return direct_nodes;
+            }
+            let wanted: std::collections::HashSet<&str> =
+                selected_proxy_ids.iter().map(String::as_str).collect();
+            let selected: Vec<ProxyNode> = external
+                .into_iter()
+                .filter(|p| wanted.contains(p.id.as_str()))
+                .collect();
+            if selected.is_empty() {
+                direct_nodes
+            } else {
+                selected
+            }
+        }
+        "warp_only" | "warp" => external.into_iter().filter(warp_ok).collect(),
+        "pool_excluding_warp" | "no_warp" => {
+            let non_warp: Vec<ProxyNode> = external
+                .into_iter()
+                .filter(|p| !p.is_warp_egress())
+                .collect();
+            if non_warp.is_empty() {
+                direct_nodes
+            } else {
+                non_warp
+            }
+        }
+        "warp_with_direct" => {
+            let mut out: Vec<ProxyNode> = external.into_iter().filter(warp_ok).collect();
+            out.extend(direct_nodes);
+            out
+        }
+        "pool_strict" => external
+            .into_iter()
+            .filter(|p| !p.is_warp_egress() || warp_ok(p))
+            .collect(),
+        "pool_with_direct" | "pool" => pool
+            .iter()
+            .filter(|p| p.enabled && (!p.is_warp_egress() || warp_ok(p)))
+            .cloned()
+            .collect(),
+        // Default / "all": the slice still bounds this provider's WARP share.
+        _ => {
+            let filtered: Vec<ProxyNode> = external
+                .into_iter()
+                .filter(|p| !p.is_warp_egress() || warp_ok(p))
+                .collect();
+            if filtered.is_empty() {
+                direct_nodes
+            } else {
+                filtered
+            }
+        }
+    }
 }
 
 /// Index offset into a candidate list for `round-robin` routing that keeps

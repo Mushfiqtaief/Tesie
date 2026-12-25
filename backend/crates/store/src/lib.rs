@@ -22,7 +22,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::sqlite::{
+    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+};
 use sqlx::{Row, SqlitePool};
 use tesie_core::{
     ComboRecord, GatewaySettings, MultimodalBridgeConfig, ProviderConfig, Result, TesRouteError,
@@ -113,6 +115,7 @@ impl Store {
             .filename(path)
             .create_if_missing(true)
             .foreign_keys(true)
+            .auto_vacuum(SqliteAutoVacuum::Incremental)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .pragma("cache_size", "-32000")
@@ -144,6 +147,7 @@ impl Store {
             .busy_timeout(Duration::from_secs(30));
         if !is_memory {
             opts = opts
+                .auto_vacuum(SqliteAutoVacuum::Incremental)
                 .journal_mode(SqliteJournalMode::Wal)
                 .synchronous(SqliteSynchronous::Normal)
                 .pragma("cache_size", "-32000")
@@ -197,6 +201,7 @@ impl Store {
         self.ensure_model_overrides_table().await?;
         self.ensure_response_cache_table().await?;
         self.ensure_usage_composite_indexes().await?;
+        self.apply_auto_vacuum_once().await?;
         self.sanitize_outlier_tps_records().await?;
         Ok(())
     }
@@ -204,14 +209,48 @@ impl Store {
     async fn ensure_usage_composite_indexes(&self) -> Result<()> {
         for ddl in [
             "CREATE INDEX IF NOT EXISTS idx_usage_logs_created_provider ON usage_logs(created_at DESC, provider_id)",
+            "CREATE INDEX IF NOT EXISTS idx_usage_logs_created_at ON usage_logs(created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_usage_logs_created_model ON usage_logs(created_at DESC, model)",
             "CREATE INDEX IF NOT EXISTS idx_usage_logs_status_created ON usage_logs(status_code, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_usage_logs_proxy_created ON usage_logs(proxy_name, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_usage_logs_api_key_created ON usage_logs(api_key_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_provider_connections_provider ON provider_connections(provider_id)",
             "CREATE INDEX IF NOT EXISTS idx_ip_quotas_provider_status ON ip_quotas(provider_id, status)",
         ] {
             let _ = sqlx::query(ddl).execute(&self.pool).await;
         }
+        Ok(())
+    }
+
+    async fn apply_auto_vacuum_once(&self) -> Result<()> {
+        let already = sqlx::query(
+            "SELECT value FROM settings WHERE key = 'auto_vacuum_incremental_v1'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if already.is_some() {
+            return Ok(());
+        }
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx_err)?;
+        // SQLite only applies auto_vacuum to an existing database after a VACUUM.
+        sqlx::query("PRAGMA auto_vacuum = INCREMENTAL")
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+        sqlx::query("VACUUM")
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+        let now = now_ms();
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('auto_vacuum_incremental_v1', '1', ?)
+             ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+        )
+        .bind(now)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -366,6 +405,16 @@ impl Store {
     }
 
     async fn ensure_proxy_node_columns(&self) -> Result<()> {
+        let already = sqlx::query(
+            "SELECT value FROM settings WHERE key = 'proxy_node_types_v1'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if already.is_some() {
+            return Ok(());
+        }
+
         let rows = sqlx::query(
             "SELECT id, is_direct, proxy_type, proxy_url, raw_outbound_json FROM proxy_nodes",
         )
@@ -373,6 +422,7 @@ impl Store {
         .await
         .map_err(map_sqlx_err)?;
 
+        let mut updates: Vec<(String, String)> = Vec::new();
         for row in rows {
             let id: String = row.try_get("id").map_err(map_sqlx_err)?;
             let is_direct = row.try_get::<i64, _>("is_direct").map_err(map_sqlx_err)? != 0;
@@ -384,15 +434,33 @@ impl Store {
                 proxy_url.as_deref(),
                 raw_json.as_deref(),
             );
-            if current_type != inferred_type {
-                sqlx::query("UPDATE proxy_nodes SET proxy_type = ? WHERE id = ?")
-                    .bind(&inferred_type)
-                    .bind(&id)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(map_sqlx_err)?;
+            // Preserve curated types (e.g. wireguard rows created from raw outbounds)
+            // that structural inference cannot reproduce.
+            let curated = current_type == "wireguard" && raw_json.is_some();
+            if current_type != inferred_type && !curated {
+                updates.push((id, inferred_type));
             }
         }
+
+        let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        for (id, inferred_type) in updates {
+            sqlx::query("UPDATE proxy_nodes SET proxy_type = ? WHERE id = ?")
+                .bind(&inferred_type)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        }
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('proxy_node_types_v1', '1', ?)
+             ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+        )
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -433,6 +501,7 @@ impl Store {
             ("probe_interval_sec", "INTEGER NOT NULL DEFAULT 30"),
             ("routing_strategy", "TEXT NOT NULL DEFAULT ''"),
             ("routing_sticky_requests", "INTEGER NOT NULL DEFAULT 1"),
+            ("warp_pool_size", "INTEGER"),
         ] {
             if !existing.contains(col) {
                 let stmt = format!("ALTER TABLE provider_configs ADD COLUMN {col} {sql_type}");
@@ -524,10 +593,28 @@ impl Store {
     }
 
     async fn ensure_global_proxies_enabled(&self) -> Result<()> {
+        let already = sqlx::query(
+            "SELECT value FROM settings WHERE key = 'global_proxies_enabled_v1'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if already.is_some() {
+            return Ok(());
+        }
+        let now = now_ms();
         sqlx::query("UPDATE proxy_nodes SET enabled = 1 WHERE enabled = 0")
             .execute(&self.pool)
             .await
             .map_err(map_sqlx_err)?;
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('global_proxies_enabled_v1', '1', ?)
+             ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+        )
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -706,6 +793,15 @@ impl Store {
     }
 
     async fn clamp_excessive_cooldowns_on_startup(&self) -> Result<()> {
+        let already = sqlx::query(
+            "SELECT value FROM settings WHERE key = 'clamp_excessive_cooldowns_v1'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if already.is_some() {
+            return Ok(());
+        }
         let now = now_ms();
         let max_cooldown_until = now + 30 * 60 * 1000;
         sqlx::query(
@@ -716,6 +812,14 @@ impl Store {
         .bind(max_cooldown_until)
         .bind(now)
         .bind(max_cooldown_until)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('clamp_excessive_cooldowns_v1', '1', ?)
+             ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+        )
+        .bind(now)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

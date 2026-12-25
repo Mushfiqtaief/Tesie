@@ -867,17 +867,38 @@ impl OpenCodeEngine {
             .map(|q| q.quota.ip_key)
             .collect();
 
-        let mut anonymous_reset = 0;
-        for provider_id in ["ovh", "kilocode"] {
-            if let Ok(cfg) = self.store.provider_configs().get_or_default(provider_id).await {
-                if let Ok(quotas) = self.store.quotas().list_ip_quotas_for_config(&cfg).await {
-                    for q in quotas {
-                        if q.quota.status == IpQuotaStatus::Cooldown {
-                            let _ = self.store.quotas().reset_ip_quota(&q.quota.ip_key, now_ms()).await;
-                            anonymous_reset += 1;
-                        }
-                    }
-                }
+        // One IN(...) config read (was: one get_or_default + one quota scan +
+        // one UPDATE per cooling IP per anonymous provider).
+        let anon_cfgs = self
+            .store
+            .provider_configs()
+            .get_or_defaults(&["ovh".to_string(), "kilocode".to_string()])
+            .await?;
+        let mut anonymous_keys: Vec<String> = Vec::new();
+        for cfg in &anon_cfgs {
+            if let Ok(quotas) = self
+                .store
+                .quotas()
+                .list_ip_quotas_for_config(cfg)
+                .await
+            {
+                anonymous_keys.extend(
+                    quotas
+                        .into_iter()
+                        .filter(|q| q.quota.status == IpQuotaStatus::Cooldown)
+                        .map(|q| q.quota.ip_key),
+                );
+            }
+        }
+        let mut anonymous_reset = 0usize;
+        if !anonymous_keys.is_empty() {
+            if let Ok(n) = self
+                .store
+                .quotas()
+                .reset_ip_quotas_bulk(&anonymous_keys, now_ms())
+                .await
+            {
+                anonymous_reset = n as usize;
             }
         }
 
@@ -925,23 +946,34 @@ impl OpenCodeEngine {
             .buffer_unordered(QUOTA_PROBE_MANUAL_CONCURRENCY);
 
         let mut checked = 0usize;
-        let mut reset = 0usize;
+        let mut ready_keys: Vec<String> = Vec::new();
         let mut still_cooling = 0usize;
         let mut unhealthy = 0usize;
 
         while let Some((ip_key, outcome)) = probe_stream.next().await {
             checked += 1;
             match outcome {
-                SingleProbeOutcome::Ready => {
-                    let ts = now_ms();
-                    let _ = self.store.quotas().reset_ip_quota(&ip_key, ts).await;
-                    let _ = self.store.quotas().record_probe_available(&ip_key, ts).await;
-                    reset += 1;
-                }
+                SingleProbeOutcome::Ready => ready_keys.push(ip_key),
                 SingleProbeOutcome::Cooling => still_cooling += 1,
                 SingleProbeOutcome::Unhealthy => unhealthy += 1,
                 SingleProbeOutcome::Inconclusive => still_cooling += 1,
             }
+        }
+
+        // Two bulk UPDATEs instead of two round-trips per ready IP.
+        let mut reset = ready_keys.len();
+        if !ready_keys.is_empty() {
+            let ts = now_ms();
+            let _ = self
+                .store
+                .quotas()
+                .reset_ip_quotas_bulk(&ready_keys, ts)
+                .await;
+            let _ = self
+                .store
+                .quotas()
+                .record_probe_available_bulk(&ready_keys, ts)
+                .await;
         }
 
         checked += anonymous_reset;

@@ -853,7 +853,10 @@ async fn warp_settings_roundtrip_clamp_and_validate_relay() {
         .await
         .unwrap();
     assert!(updated.warp_enabled);
-    assert_eq!(updated.warp_pool_size, 512);
+    // Ceiling raised to 4096: each registration gets its own IPv6 /64 and
+    // therefore its own quota bucket, so the pool scales with registration
+    // egress paths.
+    assert_eq!(updated.warp_pool_size, tesie_core::MAX_WARP_POOL_SIZE as i64);
     assert_eq!(updated.warp_socks_udp_relay, "relay.internal:1080");
     assert_eq!(
         store.settings().get_raw("warp_enabled").await.unwrap().as_deref(),
@@ -869,4 +872,246 @@ async fn warp_settings_roundtrip_clamp_and_validate_relay() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("host:port"));
+}
+
+#[tokio::test]
+async fn warp_and_pool_excluding_warp_modes_resolve_dynamically() {
+    use tesie_store::provider_configs::UpdateProviderConfigInput;
+
+    let store = Store::connect_in_memory().await.unwrap();
+
+    let node = store
+        .proxies()
+        .upsert_proxy(CreateProxyInput {
+            name: "NODE - 1".into(),
+            proxy_url: Some("http://127.0.0.1:8001".into()),
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let warp1 = store
+        .proxies()
+        .upsert_proxy(CreateProxyInput {
+            name: "WARP_IPV6_1".into(),
+            proxy_type: Some("wireguard".into()),
+            raw_outbound_json: Some(r#"{"name":"WARP_IPV6_1","type":"wireguard"}"#.into()),
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let relay = store
+        .proxies()
+        .upsert_proxy(CreateProxyInput {
+            name: "WARP_UDP_RELAY".into(),
+            proxy_type: Some("socks5".into()),
+            raw_outbound_json: Some(r#"{"name":"WARP_UDP_RELAY","type":"socks5"}"#.into()),
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // warp_only: only WARP_IPV6_* egress — never the manual node, the relay
+    // hop, or DIRECT.
+    let cfg = store
+        .provider_configs()
+        .update_config(
+            "opencode",
+            UpdateProviderConfigInput {
+                proxy_mode: Some("warp_only".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg.proxy_mode, "warp_only");
+    let names: Vec<String> = store
+        .proxies()
+        .list_for_provider_config(&cfg)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(names, vec!["WARP_IPV6_1".to_string()]);
+
+    // A newly registered WARP node is picked up automatically (no stored
+    // ID snapshot to go stale).
+    let warp2 = store
+        .proxies()
+        .upsert_proxy(CreateProxyInput {
+            name: "WARP_IPV6_2".into(),
+            proxy_type: Some("wireguard".into()),
+            raw_outbound_json: Some(r#"{"name":"WARP_IPV6_2","type":"wireguard"}"#.into()),
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut names: Vec<String> = store
+        .proxies()
+        .list_for_provider_config(&cfg)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["WARP_IPV6_1".to_string(), "WARP_IPV6_2".to_string()]);
+
+    // pool_excluding_warp: manual pool + relay hop, no WARP egress.
+    let cfg = store
+        .provider_configs()
+        .update_config(
+            "ovh",
+            UpdateProviderConfigInput {
+                proxy_mode: Some("pool_excluding_warp".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut names: Vec<String> = store
+        .proxies()
+        .list_for_provider_config(&cfg)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["NODE - 1".to_string(), "WARP_UDP_RELAY".to_string()]);
+
+    // warp_with_direct: WARP egress first, DIRECT outbound last.
+    let cfg = store
+        .provider_configs()
+        .update_config(
+            "kilocode",
+            UpdateProviderConfigInput {
+                proxy_mode: Some("warp_with_direct".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let nodes = store
+        .proxies()
+        .list_for_provider_config(&cfg)
+        .await
+        .unwrap();
+    assert_eq!(nodes.len(), 3);
+    assert!(nodes[..2].iter().all(|p| p.is_warp_egress()));
+    assert!(nodes[2].is_direct);
+
+    // Per-provider WARP slice: provider uses only WARP_IPV6_1..=N, so the
+    // shared pool can be divided between providers.
+    let cfg = store
+        .provider_configs()
+        .update_config(
+            "opencode",
+            UpdateProviderConfigInput {
+                proxy_mode: Some("warp_only".into()),
+                warp_pool_size: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg.warp_pool_slice, Some(1));
+    let names: Vec<String> = store
+        .proxies()
+        .list_for_provider_config(&cfg)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(names, vec!["WARP_IPV6_1".to_string()]);
+
+    // 0 clears the slice back to the whole pool.
+    let cfg = store
+        .provider_configs()
+        .update_config(
+            "opencode",
+            UpdateProviderConfigInput {
+                warp_pool_size: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg.warp_pool_slice, None);
+    assert_eq!(
+        store
+            .proxies()
+            .list_for_provider_config(&cfg)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // The slice bounds the provider's share in "all" mode too, without
+    // hiding non-WARP pool members.
+    let cfg = store
+        .provider_configs()
+        .update_config(
+            "opencode",
+            UpdateProviderConfigInput {
+                proxy_mode: Some("all".into()),
+                warp_pool_size: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut names: Vec<String> = store
+        .proxies()
+        .list_for_provider_config(&cfg)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "NODE - 1".to_string(),
+            "WARP_IPV6_1".to_string(),
+            "WARP_UDP_RELAY".to_string()
+        ]
+    );
+
+    // Aliases normalize to the canonical mode names.
+    let cfg = store
+        .provider_configs()
+        .update_config(
+            "openai",
+            UpdateProviderConfigInput {
+                proxy_mode: Some("warp".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg.proxy_mode, "warp_only");
+
+    // Unknown modes still degrade to "all".
+    let cfg = store
+        .provider_configs()
+        .update_config(
+            "codex",
+            UpdateProviderConfigInput {
+                proxy_mode: Some("nonsense".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg.proxy_mode, "all");
+
+    let _ = (node, warp1, warp2, relay);
 }

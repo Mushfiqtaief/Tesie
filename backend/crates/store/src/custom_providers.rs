@@ -81,6 +81,25 @@ impl CustomProvidersRepo {
         rows.iter().map(row_to_custom_provider).collect()
     }
 
+    /// Lists custom providers from an externally supplied connection (e.g.
+    /// inside a backup-export read snapshot) instead of the pool.
+    pub async fn list_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<CustomProvider>> {
+        let rows = sqlx::query(
+            "SELECT id, name, prefix, protocol, api_type, base_url,
+                    api_keys_json, models_json, custom_headers_json,
+                    favicon_url, color, enabled, created_at, updated_at
+             FROM custom_providers
+             ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_custom_provider).collect()
+    }
+
     pub async fn list_enabled(&self) -> Result<Vec<CustomProvider>> {
         let rows = sqlx::query(
             "SELECT id, name, prefix, protocol, api_type, base_url,

@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -79,6 +77,30 @@ impl ProxiesRepo {
              FROM proxy_nodes",
         )
         .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let mut nodes: Vec<ProxyNode> = rows
+            .into_iter()
+            .map(|r| row_to_proxy(&r))
+            .collect::<Result<_>>()?;
+        sort_proxies_naturally(&mut nodes);
+        Ok(nodes)
+    }
+
+    /// Lists proxies from an externally supplied connection (e.g. inside a
+    /// backup-export read snapshot) instead of the pool.
+    pub async fn list_proxies_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<ProxyNode>> {
+        let rows = sqlx::query(
+            "SELECT id, name, proxy_type, proxy_url, raw_outbound_json, is_direct, enabled, alive,
+                    egress_ip, last_delay_ms, last_probed_at, consecutive_failures,
+                    created_at, updated_at
+             FROM proxy_nodes",
+        )
+        .fetch_all(&mut *conn)
         .await
         .map_err(map_sqlx_err)?;
 
@@ -219,58 +241,21 @@ impl ProxiesRepo {
         }
     }
 
-    /// Resolves the active proxy list for a provider configuration:
-    /// - `"all"`: all external proxies in the global pool (falls back to `DIRECT` if pool is empty)
-    /// - `"selected"`: only proxies in `cfg.selected_proxy_ids` (0 selected => `DIRECT`)
-    /// - `"direct"` / `"none"`: `DIRECT` outbound only (no proxy)
-    /// - Legacy `"pool_strict"` / `"pool_with_direct"`: preserved for backwards compatibility
+    /// Resolves the active proxy list for a provider configuration.
+    /// See `tesie_core::proxies_for_mode` for the full mode table
+    /// (including the `warp_only` / `pool_excluding_warp` /
+    /// `warp_with_direct` dynamic modes).
     pub async fn list_for_provider_config(&self, cfg: &ProviderConfig) -> Result<Vec<ProxyNode>> {
         // Routing/quota consumers only need identity fields; only mihomo config
         // generation (which uses `list_proxies`) reads raw_outbound_json. Keep a
         // 12k+ pool scan off megabytes of outbound JSON per call.
         let all = self.list_proxies_lean().await?;
-        let direct_nodes: Vec<ProxyNode> = all
-            .iter()
-            .filter(|p| p.enabled && p.is_direct)
-            .cloned()
-            .collect();
-
-        match cfg.proxy_mode.as_str() {
-            "direct" | "none" => Ok(direct_nodes),
-            "selected" => {
-                if cfg.selected_proxy_ids.is_empty() {
-                    return Ok(direct_nodes);
-                }
-                let wanted: HashSet<&str> =
-                    cfg.selected_proxy_ids.iter().map(String::as_str).collect();
-                let selected: Vec<ProxyNode> = all
-                    .into_iter()
-                    .filter(|p| p.enabled && !p.is_direct && wanted.contains(p.id.as_str()))
-                    .collect();
-                if selected.is_empty() {
-                    Ok(direct_nodes)
-                } else {
-                    Ok(selected)
-                }
-            }
-            "pool_strict" => Ok(all
-                .into_iter()
-                .filter(|p| p.enabled && !p.is_direct)
-                .collect()),
-            "pool_with_direct" | "pool" => Ok(all.into_iter().filter(|p| p.enabled).collect()),
-            // Default / "all"
-            _ => {
-                let external: Vec<ProxyNode> = all
-                    .into_iter()
-                    .filter(|p| p.enabled && !p.is_direct)
-                    .collect();
-                if external.is_empty() {
-                    Ok(direct_nodes)
-                } else {
-                    Ok(external)
-                }
-            }
-        }
+        Ok(tesie_core::proxies_for_mode(
+            &all,
+            cfg.proxy_mode.as_str(),
+            &cfg.selected_proxy_ids,
+            cfg.warp_pool_slice,
+        ))
     }
 
     pub async fn get_proxy(&self, id_or_name: &str) -> Result<Option<ProxyNode>> {
@@ -292,10 +277,12 @@ impl ProxiesRepo {
 
     /// Computes the next sequential `NODE - <N>` number from existing external proxies.
     pub async fn next_node_index(&self) -> Result<usize> {
-        let rows = sqlx::query("SELECT name FROM proxy_nodes WHERE is_direct = 0")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?;
+        let rows = sqlx::query(
+            "SELECT name FROM proxy_nodes WHERE is_direct = 0 AND name LIKE 'NODE%'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
         let mut max_num = 0usize;
         for r in rows {
             if let Ok(name) = r.try_get::<String, _>("name")
@@ -308,14 +295,7 @@ impl ProxiesRepo {
     }
 
     pub async fn upsert_proxy(&self, input: CreateProxyInput) -> Result<ProxyNode> {
-        let name = if input.name.trim().is_empty() {
-            let idx = self.next_node_index().await?;
-            format!("NODE - {idx}")
-        } else {
-            input.name.trim().to_string()
-        };
-
-        if name.eq_ignore_ascii_case("DIRECT") {
+        if input.name.trim().eq_ignore_ascii_case("DIRECT") {
             return Err(TesRouteError::BadRequest(
                 "DIRECT is reserved for the built-in direct outbound".into(),
             ));
@@ -356,8 +336,35 @@ impl ProxiesRepo {
 
         let parsed = parse_proxy_endpoint(false, built_url.as_deref(), raw_json.as_deref());
         let now = now_ms();
-        let enabled = true;
+        let enabled = input.enabled.unwrap_or(true);
         let id = Uuid::new_v4().to_string();
+
+        // Allocate the auto name inside an IMMEDIATE write transaction so two concurrent
+        // unnamed creates cannot pick the same `NODE - N` and overwrite each other.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_sqlx_err)?;
+        let name = if input.name.trim().is_empty() {
+            let rows = sqlx::query(
+                "SELECT name FROM proxy_nodes WHERE is_direct = 0 AND name LIKE 'NODE%'",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            let mut max_num = 0usize;
+            for r in rows {
+                if let Ok(existing_name) = r.try_get::<String, _>("name")
+                    && let Some(n) = parse_node_number(&existing_name)
+                {
+                    max_num = max_num.max(n);
+                }
+            }
+            format!("NODE - {}", max_num + 1)
+        } else {
+            input.name.trim().to_string()
+        };
 
         sqlx::query(
             "INSERT INTO proxy_nodes (
@@ -382,9 +389,10 @@ impl ProxiesRepo {
         .bind(if enabled { 1_i64 } else { 0_i64 })
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
 
         let node = self
             .get_proxy(&name)
@@ -419,6 +427,90 @@ impl ProxiesRepo {
             .await
             .map_err(map_sqlx_err)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    /// Sets enabled state for many proxies by name in one transaction.
+    /// Returns the number of rows matched.
+    pub async fn set_proxies_enabled_by_name(
+        &self,
+        names: &[String],
+        enabled: bool,
+    ) -> Result<u64> {
+        if names.is_empty() {
+            return Ok(0);
+        }
+        let now = now_ms();
+        let mut affected = 0u64;
+        for chunk in names.chunks(Self::BULK_WRITE_CHUNK) {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            for name in chunk {
+                let res = sqlx::query(
+                    "UPDATE proxy_nodes SET enabled = ?, updated_at = ? WHERE name = ?",
+                )
+                .bind(if enabled { 1_i64 } else { 0_i64 })
+                .bind(now)
+                .bind(name)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+                affected += res.rows_affected();
+            }
+            tx.commit().await.map_err(map_sqlx_err)?;
+        }
+        Ok(affected)
+    }
+
+    /// Updates raw outbound JSON for many proxies by name in one transaction.
+    pub async fn update_proxies_raw_outbound_bulk(
+        &self,
+        updates: &[(String, String)],
+    ) -> Result<u64> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let now = now_ms();
+        let mut affected = 0u64;
+        for chunk in updates.chunks(Self::BULK_WRITE_CHUNK) {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            for (name, raw) in chunk {
+                let res = sqlx::query(
+                    "UPDATE proxy_nodes SET raw_outbound_json = ?, proxy_type = 'wireguard', updated_at = ? WHERE name = ?",
+                )
+                .bind(raw)
+                .bind(now)
+                .bind(name)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+                affected += res.rows_affected();
+            }
+            tx.commit().await.map_err(map_sqlx_err)?;
+        }
+        Ok(affected)
+    }
+
+    /// Records a probe failure for many proxies in one transaction.
+    pub async fn record_proxy_failures_bulk(&self, ids: &[String], now: i64) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for chunk in ids.chunks(Self::BULK_WRITE_CHUNK) {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            for id in chunk {
+                sqlx::query(
+                    "UPDATE proxy_nodes
+                     SET consecutive_failures = consecutive_failures + 1, updated_at = ?
+                     WHERE id = ?",
+                )
+                .bind(now)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+            tx.commit().await.map_err(map_sqlx_err)?;
+        }
+        Ok(())
     }
 
     pub async fn update_proxy_raw_outbound(&self, name: &str, raw: &str) -> Result<bool> {
@@ -543,9 +635,28 @@ impl ProxiesRepo {
     }
 
     pub async fn update_proxy(&self, id: &str, input: UpdateProxyInput) -> Result<ProxyNode> {
-        let existing = self
-            .get_proxy(id)
-            .await?
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_sqlx_err)?;
+
+        let existing_row = sqlx::query(
+            "SELECT id, name, proxy_type, proxy_url, raw_outbound_json, is_direct, enabled, alive,
+                    egress_ip, last_delay_ms, last_probed_at, consecutive_failures,
+                    created_at, updated_at
+             FROM proxy_nodes
+             WHERE id = ? OR name = ?",
+        )
+        .bind(id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let existing = existing_row
+            .as_ref()
+            .map(row_to_proxy)
+            .transpose()?
             .ok_or_else(|| TesRouteError::NotFound(format!("proxy {id} not found")))?;
 
         let next_name = input
@@ -567,14 +678,19 @@ impl ProxiesRepo {
             ));
         }
 
-        // Check name collision with another proxy
-        if !next_name.eq_ignore_ascii_case(&existing.name)
-            && let Some(other) = self.get_proxy(&next_name).await?
-            && other.id != existing.id
-        {
-            return Err(TesRouteError::Conflict(format!(
-                "another proxy named '{next_name}' already exists"
-            )));
+        // Check name collision with another proxy (inside the write transaction).
+        if !next_name.eq_ignore_ascii_case(&existing.name) {
+            let collision = sqlx::query("SELECT id FROM proxy_nodes WHERE name = ? AND id <> ?")
+                .bind(&next_name)
+                .bind(&existing.id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            if collision.is_some() {
+                return Err(TesRouteError::Conflict(format!(
+                    "another proxy named '{next_name}' already exists"
+                )));
+            }
         }
 
         let has_structured_edit = input.host.is_some()
@@ -628,12 +744,13 @@ impl ProxiesRepo {
         let parsed =
             parse_proxy_endpoint(existing.is_direct, next_url.as_deref(), next_raw.as_deref());
         let now = now_ms();
+        let enabled = input.enabled.unwrap_or(existing.enabled);
 
         if endpoint_changed {
             sqlx::query(
                 "UPDATE proxy_nodes
                  SET name = ?, proxy_type = ?, proxy_url = ?, raw_outbound_json = ?,
-                     enabled = 1, alive = 1, egress_ip = NULL, last_delay_ms = NULL,
+                     enabled = ?, alive = 1, egress_ip = NULL, last_delay_ms = NULL,
                      consecutive_failures = 0, updated_at = ?
                  WHERE id = ?",
             )
@@ -641,24 +758,27 @@ impl ProxiesRepo {
             .bind(&parsed.proxy_type)
             .bind(&next_url)
             .bind(&next_raw)
+            .bind(if enabled { 1_i64 } else { 0_i64 })
             .bind(now)
             .bind(&existing.id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_sqlx_err)?;
         } else {
             sqlx::query(
                 "UPDATE proxy_nodes
-                 SET name = ?, proxy_type = ?, proxy_url = ?, raw_outbound_json = ?, enabled = 1, updated_at = ?
+                 SET name = ?, proxy_type = ?, proxy_url = ?, raw_outbound_json = ?,
+                     enabled = ?, updated_at = ?
                  WHERE id = ?",
             )
             .bind(&next_name)
             .bind(&parsed.proxy_type)
             .bind(&next_url)
             .bind(&next_raw)
+            .bind(if enabled { 1_i64 } else { 0_i64 })
             .bind(now)
             .bind(&existing.id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_sqlx_err)?;
         }
@@ -667,9 +787,10 @@ impl ProxiesRepo {
             let old_unprobed = format!("unprobed:{}", existing.name);
             let _ = sqlx::query("DELETE FROM ip_quotas WHERE ip_key = ?")
                 .bind(&old_unprobed)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await;
         }
+        tx.commit().await.map_err(map_sqlx_err)?;
 
         let updated = self.get_proxy(&existing.id).await?.ok_or_else(|| {
             TesRouteError::NotFound(format!("proxy {} missing after update", existing.id))
@@ -876,35 +997,41 @@ impl ProxiesRepo {
         if results.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let mut unprobed_keys: Vec<String> = Vec::with_capacity(results.len());
-        for (id, name, egress_ip, delay_ms) in results {
-            let clean_ip = egress_ip.trim();
-            let next_delay = (*delay_ms > 0).then_some(*delay_ms);
-            sqlx::query(
-                "UPDATE proxy_nodes
-                 SET egress_ip = ?, last_delay_ms = COALESCE(?, last_delay_ms), alive = 1,
-                     last_probed_at = ?, consecutive_failures = 0, updated_at = ?
-                 WHERE id = ?",
-            )
-            .bind(clean_ip)
-            .bind(next_delay)
-            .bind(now)
-            .bind(now)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-            unprobed_keys.push(format!("unprobed:{name}"));
-        }
-        for key in &unprobed_keys {
-            sqlx::query("DELETE FROM ip_quotas WHERE ip_key = ?")
-                .bind(key)
+        for chunk in results.chunks(Self::BULK_WRITE_CHUNK) {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            for (id, name, egress_ip, delay_ms) in chunk {
+                let clean_ip = egress_ip.trim();
+                let next_delay = (*delay_ms > 0).then_some(*delay_ms);
+                sqlx::query(
+                    "UPDATE proxy_nodes
+                     SET egress_ip = ?, last_delay_ms = COALESCE(?, last_delay_ms), alive = 1,
+                         last_probed_at = ?, consecutive_failures = 0, updated_at = ?
+                     WHERE id = ?",
+                )
+                .bind(clean_ip)
+                .bind(next_delay)
+                .bind(now)
+                .bind(now)
+                .bind(id)
                 .execute(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?;
+                unprobed_keys.push(format!("unprobed:{name}"));
+            }
+            tx.commit().await.map_err(map_sqlx_err)?;
         }
-        tx.commit().await.map_err(map_sqlx_err)?;
+        for chunk in unprobed_keys.chunks(Self::BULK_WRITE_CHUNK) {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            for key in chunk {
+                sqlx::query("DELETE FROM ip_quotas WHERE ip_key = ?")
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+            }
+            tx.commit().await.map_err(map_sqlx_err)?;
+        }
 
         let new_ip_keys: Vec<String> = results
             .iter()
@@ -966,6 +1093,11 @@ impl ProxiesRepo {
         Ok(())
     }
 
+    /// Rows per write transaction for bulk pool updates. A single transaction
+    /// over thousands of nodes holds the SQLite write lock long enough to stall
+    /// every concurrent admin write behind the 30s busy-timeout.
+    const BULK_WRITE_CHUNK: usize = 500;
+
     /// Applies a whole latency-test sweep in one transaction. The per-proxy
     /// [`sync_mihomo_delay`] would otherwise issue one round-trip per node
     /// (11k+) on every scheduled test.
@@ -978,43 +1110,49 @@ impl ProxiesRepo {
         if alive.is_empty() && dead.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        for (proxy_name, delay_ms) in alive {
-            sqlx::query(
-                "UPDATE proxy_nodes
-                 SET alive = 1,
-                     last_delay_ms = COALESCE(?, last_delay_ms),
-                     last_probed_at = ?,
-                     consecutive_failures = 0,
-                     updated_at = ?
-                 WHERE name = ?",
-            )
-            .bind(delay_ms.filter(|&d| d > 0))
-            .bind(now)
-            .bind(now)
-            .bind(proxy_name)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
+        for chunk in alive.chunks(Self::BULK_WRITE_CHUNK) {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            for (proxy_name, delay_ms) in chunk {
+                sqlx::query(
+                    "UPDATE proxy_nodes
+                     SET alive = 1,
+                         last_delay_ms = COALESCE(?, last_delay_ms),
+                         last_probed_at = ?,
+                         consecutive_failures = 0,
+                         updated_at = ?
+                     WHERE name = ?",
+                )
+                .bind(delay_ms.filter(|&d| d > 0))
+                .bind(now)
+                .bind(now)
+                .bind(proxy_name)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+            tx.commit().await.map_err(map_sqlx_err)?;
         }
-        for proxy_name in dead {
-            sqlx::query(
-                "UPDATE proxy_nodes
-                 SET alive = 0,
-                     last_delay_ms = NULL,
-                     last_probed_at = ?,
-                     consecutive_failures = consecutive_failures + 1,
-                     updated_at = ?
-                 WHERE name = ?",
-            )
-            .bind(now)
-            .bind(now)
-            .bind(proxy_name)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
+        for chunk in dead.chunks(Self::BULK_WRITE_CHUNK) {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            for proxy_name in chunk {
+                sqlx::query(
+                    "UPDATE proxy_nodes
+                     SET alive = 0,
+                         last_delay_ms = NULL,
+                         last_probed_at = ?,
+                         consecutive_failures = consecutive_failures + 1,
+                         updated_at = ?
+                     WHERE name = ?",
+                )
+                .bind(now)
+                .bind(now)
+                .bind(proxy_name)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+            tx.commit().await.map_err(map_sqlx_err)?;
         }
-        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 

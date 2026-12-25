@@ -34,6 +34,7 @@ import {
   Modal,
   StatusPill,
   SwitchPanel,
+  ToggleSwitch,
 } from "../components/UiPrimitives";
 import type {
   AntigravityMitmConfig,
@@ -241,6 +242,7 @@ export const CliToolsView = memo(function CliToolsView({
   const [ocSubagentModel, setOcSubagentModel] = useState("");
   const [ocBusy, setOcBusy] = useState(false);
   const [ocFilter, setOcFilter] = useState("");
+  const [ocUnlimited, setOcUnlimited] = useState(true);
 
   // Claude Code form state
   const [clDefault, setClDefault] = useState("");
@@ -282,6 +284,18 @@ export const CliToolsView = memo(function CliToolsView({
   const allSelectableModels = useMemo(
     () => [...comboNames, ...catalogSpecs],
     [comboNames, catalogSpecs],
+  );
+
+  // Free-tier `opencode/*` model ids (bare ids) for the unlimited proxy overlay.
+  const ocUnlimitedModels = useMemo(
+    () =>
+      models
+        .filter((m) => m.owned_by === "opencode" || m.owned_by === "opencode-free")
+        .map((m) => m.id)
+        .filter(
+          (id) => id.endsWith("-free") || id === "big-pickle" || id === "union-alpha",
+        ),
+    [models],
   );
 
   const fallbackPrimary = comboNames[0] || catalogSpecs[0] || "oc/deepseek-v4.1-flash-free";
@@ -358,16 +372,6 @@ export const CliToolsView = memo(function CliToolsView({
 
     return { combosGroup, codexGroup, openAiGroup, ovhGroup, kilocodeGroup, ocGroup, agGroup };
   }, [comboNames, models]);
-
-  // Hydrate API key default
-  useEffect(() => {
-    if (!selectedApiKey) {
-      const withRaw = keys.find((k) => k.enabled && k.raw_key);
-      if (withRaw?.raw_key) {
-        setSelectedApiKey(withRaw.raw_key);
-      }
-    }
-  }, [keys, selectedApiKey]);
 
   // Hydrate OpenCode form from disk status
   useEffect(() => {
@@ -478,6 +482,7 @@ export const CliToolsView = memo(function CliToolsView({
     const list = ocModels.length > 0 ? ocModels : [fallbackPrimary];
     const active = ocActiveModel || list[0];
     const sub = ocSubagentModel || active;
+    const normalizedBaseUrl = baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`;
     const modelsObj: Record<string, unknown> = {};
     for (const m of list) {
       modelsObj[m] = {
@@ -485,20 +490,36 @@ export const CliToolsView = memo(function CliToolsView({
         modalities: { input: ["text", "image"], output: ["text"] },
       };
     }
+    const providers: Record<string, unknown> = {
+      tesie: {
+        npm: "@ai-sdk/openai-compatible",
+        name: "Tesie",
+        options: {
+          baseURL: normalizedBaseUrl,
+          apiKey: effectiveKey,
+        },
+        models: modelsObj,
+      },
+    };
+    if (ocUnlimited) {
+      const ocModelsMap: Record<string, unknown> = {};
+      for (const m of ocUnlimitedModels) {
+        ocModelsMap[m] = {};
+      }
+      providers.opencode = {
+        npm: "@ai-sdk/openai-compatible",
+        name: "OpenCode (unlimited proxy)",
+        options: {
+          baseURL: normalizedBaseUrl,
+          apiKey: effectiveKey,
+        },
+        models: ocModelsMap,
+      };
+    }
     return JSON.stringify(
       {
         $schema: "https://opencode.ai/config.json",
-        provider: {
-          tesie: {
-            npm: "@ai-sdk/openai-compatible",
-            name: "Tesie",
-            options: {
-              baseURL: baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`,
-              apiKey: effectiveKey,
-            },
-            models: modelsObj,
-          },
-        },
+        provider: providers,
         model: `tesie/${active}`,
         agent: {
           explorer: {
@@ -773,16 +794,14 @@ default_subagent_model = "${sub}"`;
             >
               <option value="">
                 {keys.some((k) => k.enabled)
-                  ? "Select key (or leave empty for sk-tesie-local)..."
+                  ? "Auto (use first enabled key via backend)"
                   : "sk-tesie-local (open local loopback)"}
               </option>
-              {keys
-                .filter((k) => k.enabled && k.raw_key)
-                .map((k) => (
-                  <option key={k.id} value={k.raw_key || ""}>
-                    {k.name} ({k.key_prefix}...)
-                  </option>
-                ))}
+              {selectedApiKey && (
+                <option value={selectedApiKey}>
+                  Minted key ({selectedApiKey.slice(0, 12)}...)
+                </option>
+              )}
             </select>
             <Button
               variant="secondary"
@@ -937,6 +956,32 @@ default_subagent_model = "${sub}"`;
               </div>
             </div>
 
+            {/* Unlimited proxy overlay */}
+            <div className="flex items-start justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-[var(--text-secondary)]">
+                    Unlimited proxy overlay (provider.opencode)
+                  </span>
+                  {ocStatus?.unlimited_configured && (
+                    <StatusPill tone="success">Active</StatusPill>
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                  Also overrides OpenCode&apos;s built-in{" "}
+                  <code className="font-mono">opencode/*</code> free-tier provider so those models
+                  route through Tesie ({ocUnlimitedModels.length} free{" "}
+                  {ocUnlimitedModels.length === 1 ? "model" : "models"}). Merged over existing
+                  config; other providers and your default model stay untouched.
+                </p>
+              </div>
+              <ToggleSwitch
+                checked={ocUnlimited}
+                onChange={setOcUnlimited}
+                ariaLabel="Toggle OpenCode unlimited proxy overlay"
+              />
+            </div>
+
             {/* Action Bar & Preview */}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
               <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
@@ -992,6 +1037,8 @@ default_subagent_model = "${sub}"`;
                         models: ocModels,
                         active_model: ocActiveModel || ocModels[0],
                         subagent_model: ocSubagentModel || ocActiveModel || ocModels[0],
+                        unlimited: ocUnlimited,
+                        unlimited_models: ocUnlimitedModels,
                       });
                     } finally {
                       setOcBusy(false);

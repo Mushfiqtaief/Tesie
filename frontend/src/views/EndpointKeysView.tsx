@@ -1,14 +1,6 @@
 import { memo, useState } from "react";
 import { useLiveClock } from "../hooks/useLiveClock";
-import {
-  ArrowRight,
-  Check,
-  Copy,
-  Eye,
-  EyeOff,
-  Key,
-  Trash2,
-} from "lucide-react";
+import { ArrowRight, Check, Copy, Key, Trash2 } from "lucide-react";
 import { TableSkeleton } from "../components/Skeleton";
 import {
   Button,
@@ -54,7 +46,6 @@ export const EndpointKeysView = memo(function EndpointKeysView({
   const nowMs = nowMsProp ?? internalNowMs;
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [snippetTab, setSnippetTab] = useState<SnippetTab>("curl");
-  const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
 
   // Create API key modal & banner
   const [keyOpen, setKeyOpen] = useState(false);
@@ -97,9 +88,7 @@ export const EndpointKeysView = memo(function EndpointKeysView({
   const origin =
     typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:20129";
   const baseV1 = `${origin}/v1`;
-  const activeRawKey =
-    keys.find((k) => k.enabled && k.raw_key)?.raw_key ||
-    (keys.length > 0 ? "sk-tesie-YOUR_KEY" : "sk-tesie-local");
+  const activeRawKey = keys.length > 0 ? "sk-tesie-YOUR_KEY" : "sk-tesie-local";
   const modelExample = sampleModel || "oc/glm-5.3-flash-free";
 
   const endpointRows = [
@@ -304,7 +293,6 @@ const { text } = await generateText({
                 const hasCap =
                   (k.quota_requests_limit && k.quota_requests_limit > 0) ||
                   (k.quota_tokens_limit && k.quota_tokens_limit > 0);
-                const revealed = !!revealedIds[k.id];
 
                 return (
                   <div
@@ -319,9 +307,11 @@ const { text } = await generateText({
                           <span className="text-sm font-semibold text-[var(--text-primary)]">
                             {k.name}
                           </span>
-                          <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                            {revealed && k.raw_key ? k.raw_key : `${k.key_prefix}••••••••`}
-                          </span>
+                          <span
+                            className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]"
+                            title="Full key is shown only once at creation"
+                          >
+                            {k.key_prefix}••••••••</span>
                           <StatusPill tone={k.enabled ? "success" : "neutral"} dot>
                             {k.enabled ? "Enabled" : "Disabled"}
                           </StatusPill>
@@ -337,36 +327,6 @@ const { text } = await generateText({
                       </div>
 
                       <div className="flex items-center gap-1">
-                        {k.raw_key && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setRevealedIds((prev) => ({ ...prev, [k.id]: !prev[k.id] }))
-                              }
-                              className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-                              title={revealed ? "Hide key" : "Reveal key"}
-                            >
-                              {revealed ? (
-                                <EyeOff className="h-3.5 w-3.5" />
-                              ) : (
-                                <Eye className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => copyText(k.id, k.raw_key || "")}
-                              className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-                              title="Copy API key"
-                            >
-                              {copiedId === k.id ? (
-                                <Check className="h-3.5 w-3.5 text-[var(--success)]" />
-                              ) : (
-                                <Copy className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                          </>
-                        )}
                         <Button
                           variant="ghost"
                           size="sm"

@@ -7,6 +7,8 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tesie_core::TesRouteError;
+use tesie_core::catalog::base_model_id;
+use tesie_core::is_opencode_free_tier_model;
 use tesie_store::Store;
 
 use crate::{err_resp, AdminState};
@@ -190,6 +192,31 @@ pub fn inspect_opencode_at(path: &Path, bin_found: bool) -> Value {
         .and_then(|m| m.strip_prefix("tesie/").or_else(|| m.strip_prefix("tesroute/")))
         .map(str::to_string);
 
+    let oc_provider = cfg
+        .as_ref()
+        .and_then(|c| c.get("provider"))
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("opencode"))
+        .and_then(Value::as_object);
+
+    let unlimited_configured = oc_provider
+        .and_then(|op| op.get("name"))
+        .and_then(Value::as_str)
+        .is_some_and(|n| n == OPENCODE_UNLIMITED_PROVIDER_NAME);
+
+    let unlimited_base_url = oc_provider
+        .and_then(|op| op.get("options"))
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("baseURL"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let unlimited_models: Vec<String> = oc_provider
+        .and_then(|op| op.get("models"))
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+
     json!({
         "installed": installed,
         "configured": tr_provider.is_some(),
@@ -197,7 +224,10 @@ pub fn inspect_opencode_at(path: &Path, bin_found: bool) -> Value {
         "base_url": base_url,
         "models": models,
         "active_model": active_model,
-        "subagent_model": subagent_model
+        "subagent_model": subagent_model,
+        "unlimited_configured": unlimited_configured,
+        "unlimited_base_url": unlimited_base_url,
+        "unlimited_models": unlimited_models
     })
 }
 
@@ -297,6 +327,65 @@ pub struct ApplyOpenCodeInput {
     pub models: Vec<String>,
     pub active_model: Option<String>,
     pub subagent_model: Option<String>,
+    /// Also override OpenCode's built-in `provider.opencode` so `opencode/*` free-tier
+    /// models route through Tesie (the "unlimited proxy" overlay).
+    #[serde(default)]
+    pub unlimited: bool,
+    /// Candidate model ids to register under `provider.opencode` (free-tier ones are kept).
+    #[serde(default)]
+    pub unlimited_models: Vec<String>,
+}
+
+const OPENCODE_UNLIMITED_PROVIDER_NAME: &str = "OpenCode (unlimited proxy)";
+
+fn apply_opencode_unlimited_provider(
+    providers_obj: &mut Map<String, Value>,
+    base_url_v1: &str,
+    api_key: &str,
+    candidate_models: &[String],
+) {
+    let mut existing = providers_obj
+        .get("opencode")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut options = existing
+        .get("options")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    options.insert("baseURL".into(), Value::String(base_url_v1.to_string()));
+    options.insert("apiKey".into(), Value::String(api_key.to_string()));
+
+    let mut models = existing
+        .get("models")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for raw in candidate_models {
+        let raw = raw.trim();
+        if raw.is_empty() || !is_opencode_free_tier_model(raw) {
+            continue;
+        }
+        let id = base_model_id(raw);
+        if !id.is_empty() {
+            models.entry(id.to_string()).or_insert_with(|| json!({}));
+        }
+    }
+
+    existing.insert(
+        "npm".into(),
+        Value::String("@ai-sdk/openai-compatible".into()),
+    );
+    existing.insert(
+        "name".into(),
+        Value::String(OPENCODE_UNLIMITED_PROVIDER_NAME.into()),
+    );
+    existing.insert("options".into(), Value::Object(options));
+    existing.insert("models".into(), Value::Object(models));
+
+    providers_obj.insert("opencode".into(), Value::Object(existing));
 }
 
 pub fn apply_opencode_to_path(
@@ -306,6 +395,7 @@ pub fn apply_opencode_to_path(
     models: &[String],
     active_model: Option<&str>,
     subagent_model: Option<&str>,
+    unlimited_models: Option<&[String]>,
 ) -> std::result::Result<(), String> {
     let clean_models: Vec<String> = models
         .iter()
@@ -364,6 +454,9 @@ pub fn apply_opencode_to_path(
             "models": models_map
         }),
     );
+    if let Some(free_models) = unlimited_models {
+        apply_opencode_unlimited_provider(providers_obj, &normalized_url, api_key, free_models);
+    }
 
     let chosen_active = active_model
         .map(str::trim)
@@ -457,6 +550,15 @@ pub fn reset_opencode_at_path(path: &Path, model_to_remove: Option<&str>) -> std
         if let Some(p) = root.get_mut("provider").and_then(Value::as_object_mut) {
             p.remove("tesie");
             p.remove("tesroute");
+            let unlimited_ours = p
+                .get("opencode")
+                .and_then(Value::as_object)
+                .and_then(|op| op.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|n| n == OPENCODE_UNLIMITED_PROVIDER_NAME);
+            if unlimited_ours {
+                p.remove("opencode");
+            }
         }
         if root
             .get("model")
@@ -504,6 +606,9 @@ pub async fn apply_opencode_settings(
     let key = resolve_cli_api_key(&state.store, input.api_key.as_deref()).await;
     let status = tokio::task::spawn_blocking(move || -> std::result::Result<Value, String> {
         let path = opencode_config_path();
+        let unlimited_models = input
+            .unlimited
+            .then(|| input.unlimited_models.clone());
         apply_opencode_to_path(
             &path,
             &input.base_url,
@@ -511,6 +616,7 @@ pub async fn apply_opencode_settings(
             &input.models,
             input.active_model.as_deref(),
             input.subagent_model.as_deref(),
+            unlimited_models.as_deref(),
         )?;
         Ok(inspect_opencode_at(&path, true))
     })
@@ -880,6 +986,7 @@ mod tests {
             ],
             Some("smart-combo"),
             Some("oc/glm-5.3-flash-free"),
+            None,
         )
         .unwrap();
 
@@ -894,6 +1001,54 @@ mod tests {
         assert_eq!(after["configured"], false);
         let raw_json = read_json_object_lenient(&path).unwrap();
         assert_eq!(raw_json.get("theme").and_then(Value::as_str), Some("dark"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_unlimited_provider_overlay_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("tesie_oc_unlim_test_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("opencode.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"provider":{"opencode":{"models":{"existing-model":{}},"options":{"timeout":5}}}}"#,
+        )
+        .unwrap();
+
+        let free_models = vec![
+            "oc/deepseek-v4.1-flash-free".to_string(),
+            "claude-opus-5-5".to_string(),
+        ];
+        apply_opencode_to_path(
+            &path,
+            "http://127.0.0.1:20129",
+            "sk-tr-test",
+            &["deepseek-v4.1-flash-free".to_string()],
+            Some("deepseek-v4.1-flash-free"),
+            Some("deepseek-v4.1-flash-free"),
+            Some(&free_models),
+        )
+        .unwrap();
+
+        let root = Value::Object(read_json_object_lenient(&path).unwrap());
+        let oc = &root["provider"]["opencode"];
+        assert_eq!(oc["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(oc["name"], OPENCODE_UNLIMITED_PROVIDER_NAME);
+        assert_eq!(oc["options"]["baseURL"], "http://127.0.0.1:20129/v1");
+        assert_eq!(oc["options"]["apiKey"], "sk-tr-test");
+        assert_eq!(oc["options"]["timeout"], 5);
+        assert!(oc["models"].get("existing-model").is_some());
+        assert!(oc["models"].get("deepseek-v4.1-flash-free").is_some());
+        assert!(oc["models"].get("claude-opus-5-5").is_none());
+        assert_eq!(root["model"], "tesie/deepseek-v4.1-flash-free");
+
+        let status = inspect_opencode_at(&path, false);
+        assert_eq!(status["unlimited_configured"], true);
+        assert_eq!(status["unlimited_base_url"], "http://127.0.0.1:20129/v1");
+
+        reset_opencode_at_path(&path, None).unwrap();
+        let after = Value::Object(read_json_object_lenient(&path).unwrap());
+        assert!(after["provider"].get("opencode").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

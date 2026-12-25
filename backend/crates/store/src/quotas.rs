@@ -39,6 +39,10 @@ pub struct UpdateIpQuotaLimitsInput {
     pub max_tokens_per_window: Option<Option<i64>>,
 }
 
+/// Rows per write transaction. Keeps a large pool's bulk update from holding
+/// the SQLite write lock past the 30s busy-timeout of concurrent admin writes.
+const BULK_WRITE_CHUNK: usize = 500;
+
 impl QuotasRepo {
     pub fn new(pool: SqlitePool) -> Self {
         Self::with_cache(pool, Arc::new(StoreRuntimeCache::default()))
@@ -1218,6 +1222,67 @@ impl QuotasRepo {
         self.get_ip_quota(ip_key)
             .await?
             .ok_or_else(|| TesRouteError::NotFound(format!("ip quota {ip_key} not found")))
+    }
+
+    /// Resets many quota windows in one transaction.
+    /// Returns the number of rows matched.
+    pub async fn reset_ip_quotas_bulk(&self, ip_keys: &[String], now: i64) -> Result<u64> {
+        if ip_keys.is_empty() {
+            return Ok(0);
+        }
+        let mut affected = 0u64;
+        for chunk in ip_keys.chunks(BULK_WRITE_CHUNK) {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            for ip_key in chunk {
+                let res = sqlx::query(
+                    "UPDATE ip_quotas
+                     SET window_started_at = ?, requests_in_window = 0, tokens_in_window = 0,
+                         status = 'active', cooldown_until = NULL, backoff_level = 0,
+                         canonical_session_id = NULL, session_created_at = NULL,
+                         last_error = NULL, last_quota_checked_at = NULL, updated_at = ?
+                     WHERE ip_key = ?",
+                )
+                .bind(now)
+                .bind(now)
+                .bind(ip_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+                affected += res.rows_affected();
+            }
+            tx.commit().await.map_err(map_sqlx_err)?;
+        }
+        Ok(affected)
+    }
+
+    /// Marks many exit IPs confirmed available in one transaction.
+    pub async fn record_probe_available_bulk(&self, ip_keys: &[String], now: i64) -> Result<()> {
+        if ip_keys.is_empty() {
+            return Ok(());
+        }
+        for chunk in ip_keys.chunks(BULK_WRITE_CHUNK) {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            for ip_key in chunk {
+                sqlx::query(
+                    "UPDATE ip_quotas
+                     SET status = 'active',
+                         cooldown_until = NULL,
+                         backoff_level = 0,
+                         last_error = NULL,
+                         last_quota_checked_at = ?,
+                         updated_at = ?
+                     WHERE ip_key = ?",
+                )
+                .bind(now)
+                .bind(now)
+                .bind(ip_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+            tx.commit().await.map_err(map_sqlx_err)?;
+        }
+        Ok(())
     }
 
     pub async fn update_ip_quota_limits(

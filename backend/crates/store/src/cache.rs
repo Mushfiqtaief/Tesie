@@ -52,19 +52,26 @@ impl ResponseCacheRepo {
     }
 
     pub async fn record_hit(&self, cache_key: &str, tokens_saved: i64) -> Result<()> {
+        // One transaction for the row update + counter increments (was three
+        // separate statements — and therefore three write-lock acquisitions —
+        // on this per-hit path).
         let now = now_ms();
+        let mut tx = match self.pool.begin().await {
+            Ok(tx) => tx,
+            Err(_) => return Ok(()),
+        };
         let _ = sqlx::query(
             "UPDATE response_cache SET hit_count = hit_count + 1, last_hit_at = ? WHERE cache_key = ?",
         )
         .bind(now)
         .bind(cache_key)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await;
-
-        let _ = self.increment_counter("cache_hit_count").await;
+        let _ = Self::add_to_counter_on(&mut tx, "cache_hit_count", 1, now).await;
         if tokens_saved > 0 {
-            let _ = self.add_to_counter("cache_tokens_saved", tokens_saved).await;
+            let _ = Self::add_to_counter_on(&mut tx, "cache_tokens_saved", tokens_saved, now).await;
         }
+        let _ = tx.commit().await;
         Ok(())
     }
 
@@ -178,9 +185,13 @@ impl ResponseCacheRepo {
         let hits_from_cache: i64 = row.try_get("hits").unwrap_or(0);
         let tokens_saved_from_cache: i64 = row.try_get("tokens_saved").unwrap_or(0);
 
-        let global_hits = self.get_counter("cache_hit_count").await.unwrap_or(0);
-        let global_misses = self.get_counter("cache_miss_count").await.unwrap_or(0);
-        let global_tokens_saved = self.get_counter("cache_tokens_saved").await.unwrap_or(0);
+        // One IN(...) read for all three counters instead of three round-trips.
+        let counters = self
+            .get_counters(&["cache_hit_count", "cache_miss_count", "cache_tokens_saved"])
+            .await;
+        let global_hits = counters.get("cache_hit_count").copied().unwrap_or(0);
+        let global_misses = counters.get("cache_miss_count").copied().unwrap_or(0);
+        let global_tokens_saved = counters.get("cache_tokens_saved").copied().unwrap_or(0);
 
         Ok(ResponseCacheStats {
             total_entries,
@@ -212,17 +223,50 @@ impl ResponseCacheRepo {
         Ok(())
     }
 
-    async fn get_counter(&self, key: &str) -> Result<i64> {
-        let row = sqlx::query("SELECT value FROM settings WHERE key = ?")
-            .bind(key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?;
-        if let Some(r) = row {
-            let val: String = r.try_get("value").map_err(map_sqlx_err)?;
-            Ok(val.trim().parse::<i64>().unwrap_or(0))
-        } else {
-            Ok(0)
-        }
+    async fn add_to_counter_on(
+        conn: &mut sqlx::SqliteConnection,
+        key: &str,
+        amount: i64,
+        now: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET
+                value = CAST((CAST(settings.value AS INTEGER) + excluded.value) AS TEXT),
+                updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(amount.to_string())
+        .bind(now)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
     }
+
+    async fn get_counters(
+        &self,
+        keys: &[&str],
+    ) -> std::collections::HashMap<String, i64> {
+        let mut qb = sqlx::QueryBuilder::new("SELECT key, value FROM settings WHERE key IN (");
+        qb.push_values(keys.iter(), |mut b, key| {
+            b.push_bind(*key);
+        });
+        qb.push(")");
+        let rows = match qb.build().fetch_all(&self.pool).await {
+            Ok(rows) => rows,
+            Err(_) => return std::collections::HashMap::new(),
+        };
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            if let (Ok(key), Ok(val)) = (
+                row.try_get::<String, _>("key"),
+                row.try_get::<String, _>("value"),
+            ) {
+                out.insert(key, val.trim().parse::<i64>().unwrap_or(0));
+            }
+        }
+        out
+    }
+
 }

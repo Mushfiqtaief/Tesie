@@ -90,7 +90,6 @@ export const PlaygroundView = memo(function PlaygroundView({
     };
   }, []);
 
-  const defaultEnabledKey = keys.find((k) => k.enabled && k.raw_key)?.raw_key ?? "";
   const anyEnabledKeyExists = keys.some((k) => k.enabled);
 
   useEffect(() => {
@@ -98,12 +97,6 @@ export const PlaygroundView = memo(function PlaygroundView({
       setModel(initialModel);
     }
   }, [initialModel]);
-
-  useEffect(() => {
-    if (!apiKey && defaultEnabledKey) {
-      setApiKey(defaultEnabledKey);
-    }
-  }, [apiKey, defaultEnabledKey]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -149,7 +142,7 @@ export const PlaygroundView = memo(function PlaygroundView({
         model: model.trim(),
         messages: historyForApi,
         stream,
-        apiKey: apiKey.trim() || defaultEnabledKey || undefined,
+        apiKey: apiKey.trim() || undefined,
         signal: ctrl.signal,
         onProgress: (p) => {
           pendingProgressRef.current = {
@@ -331,13 +324,13 @@ export const PlaygroundView = memo(function PlaygroundView({
             <div className="grid grid-cols-1 gap-2.5 rounded-xl bg-[var(--bg-elevated)]/55 p-3 md:grid-cols-12">
               <div className="md:col-span-4">
                 <label className="mb-1 block text-[11px] font-medium text-[var(--text-muted)]">
-                  Client API key ({anyEnabledKeyExists ? "auto-attached" : "optional"})
+                  Client API key ({anyEnabledKeyExists ? "required" : "optional"})
                 </label>
                 <input
                   type="password"
                   placeholder={
                     anyEnabledKeyExists
-                      ? "Auto-using active client key"
+                      ? "Paste a client key (shown only on creation)"
                       : "Optional sk-tesie-..."
                   }
                   value={apiKey}

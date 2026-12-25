@@ -111,6 +111,19 @@ fn spawn_core_log_readers(child: &mut Child) {
 }
 
 /// How long a `/proxies` state snapshot stays reusable. Short enough that
+/// Hard ceiling on one `/proxies` control-plane fetch. Admin reads must stay
+/// fast even while TesieCore is busy sweeping a large pool.
+const STATES_FETCH_TIMEOUT_MS: u64 = 5_000;
+
+/// Hard ceiling on one whole-group delay sweep request. Mihomo returns only
+/// after every member has been tested, so with thousands of 3s-latency nodes
+/// this call would otherwise occupy the loop (and `test_lock`) indefinitely.
+const GROUP_DELAY_BUDGET_SECS: u64 = 120;
+
+/// Concurrency for egress-IP resolution probes. Latency-bound, so this is the
+/// throughput knob for a large pool (was 12 => ~750s for 3000 nodes at 3s).
+const EGRESS_RESOLVE_CONCURRENCY: usize = 128;
+
 /// liveness still tracks the 15s auto-test sweep, long enough that concurrent
 /// dashboard polls share one fetch. Dashboard routes poll at 5-10s, so a 2s TTL
 /// almost always missed and every poll re-parsed the whole payload.
@@ -478,9 +491,45 @@ impl MihomoController {
             }
         }
 
-        let states = Arc::new(self.fetch_proxy_states_internal(true).await?);
-        *self.states_cache.write().await = Some((now_ms(), Arc::clone(&states)));
-        Ok(states)
+        // A hung or overloaded TesieCore (e.g. mid way through sweeping a
+        // multi-thousand-proxy pool) must never stall an admin request: bound
+        // the fetch and fall back to the last good snapshot.
+        let fetched = tokio::time::timeout(
+            Duration::from_millis(STATES_FETCH_TIMEOUT_MS),
+            self.fetch_proxy_states_internal(true),
+        )
+        .await;
+        match fetched {
+            Ok(Ok(states)) => {
+                let states = Arc::new(states);
+                *self.states_cache.write().await = Some((now_ms(), Arc::clone(&states)));
+                Ok(states)
+            }
+            Ok(Err(err)) => {
+                if let Some((fetched_at, stale)) = self.states_cache.read().await.as_ref() {
+                    warn!(
+                        error = %err,
+                        age_ms = now_ms().saturating_sub(*fetched_at),
+                        "mihomo /proxies failed; serving the previous snapshot"
+                    );
+                    return Ok(Arc::clone(stale));
+                }
+                Err(err)
+            }
+            Err(_) => {
+                if let Some((fetched_at, stale)) = self.states_cache.read().await.as_ref() {
+                    warn!(
+                        age_ms = now_ms().saturating_sub(*fetched_at),
+                        timeout_ms = STATES_FETCH_TIMEOUT_MS,
+                        "mihomo /proxies timed out; serving the previous snapshot"
+                    );
+                    return Ok(Arc::clone(stale));
+                }
+                Err(TesRouteError::ProxyRelay(format!(
+                    "mihomo /proxies timed out after {STATES_FETCH_TIMEOUT_MS}ms"
+                )))
+            }
+        }
     }
 
     /// Drops the cached snapshot, so the next read reflects a pool change
@@ -653,8 +702,13 @@ impl MihomoController {
         }
 
         // Even if all proxies time out (504), Mihomo's GroupBase.URLTest finishes updating
-        // `alive` and `history` on every member before returning.
-        let _ = req.send().await;
+        // `alive` and `history` on every member before returning. Bound it anyway: a pool
+        // of thousands of slow nodes must not hold `test_lock` indefinitely.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(GROUP_DELAY_BUDGET_SECS),
+            req.send(),
+        )
+        .await;
 
         // Refresh the shared snapshot instead of fetching behind the cache's
         // back: this is the authoritative liveness sweep, so priming the cache
@@ -702,7 +756,7 @@ impl MihomoController {
                     let res = self.probe_proxy(&node.name, None).await;
                     (node, now_ms(), res)
                 })
-                .buffer_unordered(12);
+                .buffer_unordered(EGRESS_RESOLVE_CONCURRENCY);
 
             let mut resolved: Vec<(String, String, String, i64)> = Vec::new();
             while let Some((node, _ts, Ok(probe))) = egress_stream.next().await {
@@ -829,8 +883,19 @@ impl MihomoController {
         let Ok(states_after) = self.fetch_proxy_states_internal(false).await else {
             return;
         };
-        for name in missing.iter().filter(|name| !states_after.contains_key(*name)) {
-            if store.proxies().set_proxy_enabled(name, false).await.is_ok() {
+        let rejected: Vec<String> = missing
+            .iter()
+            .filter(|name| !states_after.contains_key(*name))
+            .cloned()
+            .collect();
+        if !rejected.is_empty()
+            && store
+                .proxies()
+                .set_proxies_enabled_by_name(&rejected, false)
+                .await
+                .is_ok()
+        {
+            for name in &rejected {
                 warn!(
                     proxy = %name,
                     "TesieCore rejected this proxy node; disabled it in the store to avoid relay 404s"
@@ -989,13 +1054,15 @@ impl MihomoController {
         }
 
         // One transaction for all successes/failures instead of a round-trip per proxy.
+        let now = now_ms();
         store
             .proxies()
-            .apply_probe_results_bulk(&probe_results, now_ms())
+            .apply_probe_results_bulk(&probe_results, now)
             .await?;
-        for id in &failed_ids {
-            let _ = store.proxies().record_proxy_failure(id, now_ms()).await;
-        }
+        let _ = store
+            .proxies()
+            .record_proxy_failures_bulk(&failed_ids, now)
+            .await;
         Ok(results)
     }
 

@@ -877,7 +877,9 @@ async fn list_proxies_brief(
                 "host": p.host,
                 "port": p.port,
                 "username": p.username,
-                "password": p.password,
+                // Never ship proxy credentials on a list endpoint that several
+                // dashboard views poll; the edit modal reads them from the
+                // paginated `/proxies` page instead.
                 "proxy_url": p.proxy_url,
                 "is_direct": p.is_direct,
                 "enabled": p.enabled,
@@ -1304,6 +1306,7 @@ async fn list_ip_quotas(
         probe_interval_sec: 60,
         routing_strategy: "round-robin".into(),
         routing_sticky_requests: 1,
+        warp_pool_slice: None,
         updated_at: now,
     };
 
@@ -1877,59 +1880,18 @@ fn next_node_index_from_pool(pool: &[ProxyNode]) -> usize {
 /// so handlers that need several provider views scan the table once instead of
 /// once per provider (a 12k-row scan each time).
 fn proxies_for_cfg(pool: &[ProxyNode], cfg: &tesie_core::ProviderConfig) -> Vec<ProxyNode> {
-    let direct_nodes: Vec<ProxyNode> = pool
-        .iter()
-        .filter(|p| p.enabled && p.is_direct)
-        .cloned()
-        .collect();
-
-    match cfg.proxy_mode.as_str() {
-        "direct" | "none" => direct_nodes,
-        "selected" => {
-            if cfg.selected_proxy_ids.is_empty() {
-                return direct_nodes;
-            }
-            let wanted: std::collections::HashSet<&str> =
-                cfg.selected_proxy_ids.iter().map(String::as_str).collect();
-            let selected: Vec<ProxyNode> = pool
-                .iter()
-                .filter(|p| p.enabled && !p.is_direct && wanted.contains(p.id.as_str()))
-                .cloned()
-                .collect();
-            if selected.is_empty() {
-                direct_nodes
-            } else {
-                selected
-            }
-        }
-        "pool_strict" => pool
-            .iter()
-            .filter(|p| p.enabled && !p.is_direct)
-            .cloned()
-            .collect(),
-        "pool_with_direct" | "pool" => pool.iter().filter(|p| p.enabled).cloned().collect(),
-        // Default / "all"
-        _ => {
-            let external: Vec<ProxyNode> = pool
-                .iter()
-                .filter(|p| p.enabled && !p.is_direct)
-                .cloned()
-                .collect();
-            if external.is_empty() {
-                direct_nodes
-            } else {
-                external
-            }
-        }
-    }
+    tesie_core::proxies_for_mode(
+        pool,
+        cfg.proxy_mode.as_str(),
+        &cfg.selected_proxy_ids,
+        cfg.warp_pool_slice,
+    )
 }
-
 fn redact_api_key(k: &ApiKeyRecord) -> Value {
     json!({
         "id": k.id,
         "name": k.name,
         "key_prefix": k.key_prefix,
-        "raw_key": k.raw_key,
         "quota_tokens_limit": k.quota_tokens_limit,
         "quota_tokens_used": k.quota_tokens_used,
         "quota_requests_limit": k.quota_requests_limit,
@@ -2090,6 +2052,7 @@ async fn get_topology(
         probe_interval_sec: 60,
         routing_strategy: "round-robin".into(),
         routing_sticky_requests: 1,
+        warp_pool_slice: None,
         updated_at: now_ts,
     });
     let kilocode_cfg = kilocode_cfg_res.map_err(err_resp)?;
@@ -2330,29 +2293,16 @@ async fn get_topology(
         "avg_tokens_per_sec": codex_usage.map(|x| x.avg_tokens_per_sec).unwrap_or(0.0)
     }));
 
-    for cp in custom_providers {
-        let cp_cfg = state
-            .store
-            .provider_configs()
-            .get_or_default(&cp.id)
-            .await
-            .unwrap_or_else(|_| tesie_core::ProviderConfig {
-                provider_id: cp.id.clone(),
-                enabled: cp.enabled,
-                proxy_mode: "direct".into(),
-                selected_proxy_ids: Vec::new(),
-                window_duration_ms: 3_600_000,
-                max_requests_per_window: None,
-                max_tokens_per_window: None,
-                session_ttl_ms: 14_400_000,
-                thinking_level: "auto".into(),
-                max_attempts: None,
-                probe_enabled: false,
-                probe_interval_sec: 30,
-                routing_strategy: "fallback".into(),
-                routing_sticky_requests: 1,
-                updated_at: cp.updated_at,
-            });
+    // One IN(...) query for every custom provider instead of one read per provider.
+    let cp_cfg_ids: Vec<String> = custom_providers.iter().map(|cp| cp.id.clone()).collect();
+    let cp_cfgs = state
+        .store
+        .provider_configs()
+        .get_or_defaults(&cp_cfg_ids)
+        .await
+        .unwrap_or_default();
+    for (cp, cp_cfg) in custom_providers.into_iter().zip(cp_cfgs.into_iter()) {
+        let cp_cfg = cp_cfg;
         let cp_usage = usage.by_provider.iter().find(|p| p.provider_id == cp.id);
         let icon_url = public_favicon_url_for_cp(&cp);
         providers.push(json!({
@@ -2420,6 +2370,7 @@ async fn get_provider_quotas(
         probe_interval_sec: 60,
         routing_strategy: "round-robin".into(),
         routing_sticky_requests: 1,
+        warp_pool_slice: None,
         updated_at: now,
     };
 
@@ -2655,6 +2606,7 @@ async fn get_provider_quotas(
                 probe_interval_sec: 60,
                 routing_strategy: "round-robin".into(),
                 routing_sticky_requests: 1,
+                warp_pool_slice: None,
                 updated_at: now,
             });
         let codex_strategy = normalize_routing_strategy(
@@ -3103,20 +3055,18 @@ async fn list_providers(
         "models": codex_models
     }));
 
-    for cp in custom_providers {
-        let mut cp_cfg = state
-            .store
-            .provider_configs()
-            .get_or_default(&cp.id)
-            .await
-            .map_err(err_resp)?;
+    // One IN(...) config query + the already-loaded pool, instead of a config
+    // read and a full pool scan per custom provider.
+    let cp_cfg_ids: Vec<String> = custom_providers.iter().map(|cp| cp.id.clone()).collect();
+    let cp_cfgs = state
+        .store
+        .provider_configs()
+        .get_or_defaults(&cp_cfg_ids)
+        .await
+        .map_err(err_resp)?;
+    for (cp, mut cp_cfg) in custom_providers.into_iter().zip(cp_cfgs.into_iter()) {
         cp_cfg.enabled = cp.enabled && cp_cfg.enabled;
-        let cp_proxies = state
-            .store
-            .proxies()
-            .list_for_provider_config(&cp_cfg)
-            .await
-            .map_err(err_resp)?;
+        let cp_proxies = proxies_for_cfg(&full_pool, &cp_cfg);
         let (cp_healthy, cp_unhealthy) = count_health(&cp_proxies);
         let cp_strategy = normalize_routing_strategy(&cp_cfg.routing_strategy, "fallback");
         let cp_prefix_slash = format!("{}/", cp.prefix);

@@ -58,6 +58,24 @@ impl CombosRepo {
         rows.iter().map(row_to_combo).collect()
     }
 
+    /// Lists combos from an externally supplied connection (e.g. inside a
+    /// backup-export read snapshot) instead of the pool.
+    pub async fn list_combos_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<ComboRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, name, strategy, models_json, enabled, created_at, updated_at
+             FROM combos
+             ORDER BY created_at DESC",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(row_to_combo).collect()
+    }
+
     pub async fn list_enabled(&self) -> Result<Vec<ComboRecord>> {
         let rows = sqlx::query(
             "SELECT id, name, strategy, models_json, enabled, created_at, updated_at
