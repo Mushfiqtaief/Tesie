@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use futures::StreamExt;
 use rand::RngCore;
 use serde_json::{Value, json};
+use url::Url;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const CLOUDFLARE_IPV6_BASE32: [&str; 14] = [
@@ -414,13 +415,113 @@ impl Default for WarpPoolConfig {
 }
 
 fn build_warp_client(proxy_url: Option<&str>) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10));
+    // Public proxies are slow to connect: give the TCP/proxy handshake its own
+    // short budget so a dead proxy fails fast and the endpoint can try the next.
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(12));
     if let Some(url) = proxy_url
         && let Ok(proxy) = reqwest::Proxy::all(url)
     {
         builder = builder.proxy(proxy);
     }
     builder.build().unwrap_or_default()
+}
+
+/// Redacts credentials from a proxy URL so registration logs never leak them.
+fn proxy_label(proxy_url: Option<&str>) -> String {
+    match proxy_url {
+        None => "direct".to_string(),
+        Some(raw) => match Url::parse(raw) {
+            Ok(parsed) => {
+                let host = parsed.host_str().unwrap_or("?").to_string();
+                match parsed.port() {
+                    Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                    None => format!("{}://{host}", parsed.scheme()),
+                }
+            }
+            Err(_) => "proxy".to_string(),
+        },
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum WarpRegisterError {
+    Transport(String),
+    Timeout,
+    Http { status: u16, body: String },
+    Parse(String),
+}
+
+impl WarpRegisterError {
+    /// A different egress proxy can fix transport failures, timeouts, and
+    /// throttling/5xx replies. Bad request shape or an unparseable response
+    /// will fail identically through every exit, so stop immediately.
+    fn retry_with_next_proxy(&self) -> bool {
+        match self {
+            WarpRegisterError::Transport(_) | WarpRegisterError::Timeout => true,
+            WarpRegisterError::Http { status, body } => {
+                *status == 429
+                    || *status == 402
+                    || *status == 529
+                    || *status >= 500
+                    || body.contains("1015")
+            }
+            WarpRegisterError::Parse(_) => false,
+        }
+    }
+
+    fn category(&self) -> String {
+        match self {
+            WarpRegisterError::Timeout => "timeout".to_string(),
+            WarpRegisterError::Transport(msg) => msg.chars().take(120).collect(),
+            WarpRegisterError::Http { status, .. } => format!("http_{status}"),
+            WarpRegisterError::Parse(msg) => {
+                format!("parse: {}", msg.chars().take(90).collect::<String>())
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for WarpRegisterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WarpRegisterError::Transport(msg) => write!(f, "{msg}"),
+            WarpRegisterError::Timeout => write!(f, "WARP registration timed out"),
+            WarpRegisterError::Http { status, body } => {
+                write!(f, "WARP registration returned {status}: {body}")
+            }
+            WarpRegisterError::Parse(msg) => write!(f, "WARP registration parse failed: {msg}"),
+        }
+    }
+}
+
+/// reqwest's `Display` stops at "error sending request for url (...)"; the actual
+/// reason (connect timeout, refused, TLS, SOCKS failure) lives in the source chain.
+fn describe_warp_transport_error(err: &reqwest::Error) -> String {
+    let kind = if err.is_timeout() {
+        "timeout"
+    } else if err.is_connect() {
+        "connect"
+    } else if err.is_body() || err.is_decode() {
+        "body"
+    } else {
+        "request"
+    };
+    let mut chain = Vec::new();
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !chain.iter().any(|existing| existing == &text) {
+            chain.push(text);
+        }
+        source = cause.source();
+    }
+    if chain.is_empty() {
+        format!("WARP registration {kind} error: {err}")
+    } else {
+        format!("WARP registration {kind} error: {}", chain.join(": "))
+    }
 }
 
 fn collect_registration_proxies(proxies: &[tesie_core::ProxyNode]) -> Vec<String> {
@@ -474,7 +575,7 @@ pub async fn register_warp_endpoint(
     client: &reqwest::Client,
     name: String,
     timeout_ms: u64,
-) -> Result<WarpEndpoint, String> {
+) -> Result<WarpEndpoint, WarpRegisterError> {
     let (_, private_key, public_key) = random_x25519_keypair();
     let tos = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let payload = json!({
@@ -501,19 +602,23 @@ pub async fn register_warp_endpoint(
             .send(),
     )
     .await
-    .map_err(|_| "WARP registration timed out".to_string())?
-    .map_err(|e| format!("WARP registration request failed: {e}"))?;
+    .map_err(|_| WarpRegisterError::Timeout)?
+    .map_err(|e| WarpRegisterError::Transport(describe_warp_transport_error(&e)))?;
     if !resp.status().is_success() {
-        let status = resp.status();
+        let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         let snippet: String = body.chars().take(240).collect();
-        return Err(format!("WARP registration returned {status}: {snippet}"));
+        return Err(WarpRegisterError::Http {
+            status,
+            body: snippet,
+        });
     }
     let body: Value = resp
         .json()
         .await
-        .map_err(|e| format!("WARP registration parse failed: {e}"))?;
+        .map_err(|e| WarpRegisterError::Parse(e.to_string()))?;
     parse_warp_registration(&body, name, private_key, public_key)
+        .map_err(WarpRegisterError::Parse)
 }
 
 fn parse_warp_registration(
@@ -895,28 +1000,46 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
         return;
     }
 
+    // One client per egress path (reused across the whole batch). Building a
+    // fresh reqwest client per attempt rebuilt its TLS/connection pool each time.
+    let mut clients: Vec<(String, Option<String>, reqwest::Client)> = Vec::new();
+    for proxy_url in &registration_proxies {
+        let client = build_warp_client(Some(proxy_url));
+        clients.push((
+            proxy_label(Some(proxy_url)),
+            Some(proxy_url.clone()),
+            client,
+        ));
+    }
+    clients.push(("direct".to_string(), None, build_warp_client(None)));
+    let clients = Arc::new(clients);
+    let proxy_count = registration_proxies.len();
+
     let relay_name = relay_name.clone();
     let store_ref = store;
     let results = futures::stream::iter(pending_names.into_iter().enumerate())
         .map(|(pos, name)| {
-            let proxies = registration_proxies.clone();
+            let clients = Arc::clone(&clients);
             let relay_name = relay_name.clone();
             async move {
-                let mut attempts: Vec<Option<String>> = Vec::new();
-                if !proxies.is_empty() {
-                    let start = pos % proxies.len();
-                    let take = proxies.len().min(4);
+                // Disjoint proxy windows keep concurrent attempts off the same
+                // egress IP so Cloudflare's per-IP registration limit is spread out.
+                let mut attempts: Vec<usize> = Vec::new();
+                if proxy_count > 0 {
+                    let take = proxy_count.min(4);
+                    let start = (pos * take) % proxy_count;
                     for offset in 0..take {
-                        attempts.push(Some(proxies[(start + offset) % proxies.len()].clone()));
+                        attempts.push((start + offset) % proxy_count);
                     }
                 }
-                attempts.push(None);
+                attempts.push(clients.len() - 1); // direct fallback
 
-                let mut last_err = String::new();
-                for proxy_url in attempts {
-                    let label = proxy_url.clone().unwrap_or_else(|| "direct".to_string());
-                    let client = build_warp_client(proxy_url.as_deref());
-                    match register_warp_endpoint(&client, name.clone(), 10_000).await {
+                let mut last_err: Option<WarpRegisterError> = None;
+                let mut last_via = String::from("direct");
+                for idx in attempts {
+                    let (label, _proxy_url, client) = &clients[idx];
+                    last_via = label.clone();
+                    match register_warp_endpoint(client, name.clone(), 12_000).await {
                         Ok(mut endpoint) => {
                             endpoint.dialer_proxy = relay_name.clone();
                             let outbound = endpoint.mihomo_outbound();
@@ -932,23 +1055,28 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
                                         .proxies()
                                         .set_proxy_egress_ip(&name, &endpoint.ipv6)
                                         .await;
-                                    (name, true, label, String::new())
+                                    (name, true, label.clone(), None)
                                 }
-                                Err(err) => {
-                                    (name, false, label, format!("store upsert failed: {err}"))
-                                }
+                                Err(err) => (
+                                    name,
+                                    false,
+                                    label.clone(),
+                                    Some(WarpRegisterError::Parse(format!(
+                                        "store upsert failed: {err}"
+                                    ))),
+                                ),
                             };
                         }
                         Err(err) => {
-                            let rate_limited = err.contains("429") || err.contains("1015");
-                            last_err = err;
-                            if !rate_limited {
+                            let retry = err.retry_with_next_proxy();
+                            last_err = Some(err);
+                            if !retry {
                                 break;
                             }
                         }
                     }
                 }
-                (name, false, "all".to_string(), last_err)
+                (name, false, last_via, last_err)
             }
         })
         .buffer_unordered(16)
@@ -957,20 +1085,33 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
 
     let mut registered = 0usize;
     let mut failed = 0usize;
+    let mut failure_categories: BTreeMap<String, usize> = BTreeMap::new();
     for (name, ok, via, err) in results {
         if ok {
             registered += 1;
-        } else {
-            failed += 1;
-            if !err.is_empty() {
-                tracing::warn!(name = %name, via = %via, error = %err, "WARP endpoint registration failed");
-            }
+            continue;
+        }
+        failed += 1;
+        if let Some(err) = err {
+            *failure_categories
+                .entry(format!("{} via={}", err.category(), via.split(':').next().unwrap_or("?")))
+                .or_insert(0) += 1;
+            tracing::debug!(name = %name, via = %via, error = %err, "WARP endpoint registration failed");
         }
     }
+    let mut failure_categories: Vec<(String, usize)> = failure_categories.into_iter().collect();
+    failure_categories.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let top_failures = failure_categories
+        .iter()
+        .take(3)
+        .map(|(reason, count)| format!("{count}x {reason}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
     tracing::info!(
         registered,
         failed,
         proxies = registration_proxies.len(),
+        top_failures = %top_failures,
         "WARP endpoint registration batch finished"
     );
 }
@@ -1149,5 +1290,41 @@ mod tests {
         assert_eq!(warp_node_index("WARP_IPV6_0"), None);
         assert_eq!(warp_node_index("WARP_IPV6_x"), None);
         assert_eq!(warp_node_index("WARP_UDP_RELAY"), None);
+    }
+
+    #[test]
+    fn classifies_warp_registration_errors_for_proxy_retry() {
+        assert!(WarpRegisterError::Transport("reset".into()).retry_with_next_proxy());
+        assert!(WarpRegisterError::Timeout.retry_with_next_proxy());
+        assert!(
+            WarpRegisterError::Http { status: 429, body: "error code: 1015".into() }
+                .retry_with_next_proxy()
+        );
+        assert!(
+            WarpRegisterError::Http { status: 200, body: "error code: 1015".into() }
+                .retry_with_next_proxy()
+        );
+        assert!(
+            !WarpRegisterError::Http { status: 400, body: "bad request".into() }
+                .retry_with_next_proxy()
+        );
+        assert!(!WarpRegisterError::Parse("missing peer".into()).retry_with_next_proxy());
+        assert_eq!(
+            WarpRegisterError::Http { status: 429, body: "x".into() }.category(),
+            "http_429"
+        );
+    }
+
+    #[test]
+    fn proxy_labels_strip_credentials() {
+        assert_eq!(proxy_label(None), "direct");
+        assert_eq!(
+            proxy_label(Some("socks5://user:secret@10.0.0.5:1081")),
+            "socks5://10.0.0.5:1081"
+        );
+        assert_eq!(
+            proxy_label(Some("http://user:secret@proxy.example.com:8080")),
+            "http://proxy.example.com:8080"
+        );
     }
 }
