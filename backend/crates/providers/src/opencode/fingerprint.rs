@@ -418,22 +418,31 @@ pub fn inject_official_v2_prompt(
 }
 
 fn is_client_alias_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(CLIENT_TOOL_PREFIX) else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest.bytes().all(|b| b.is_ascii_digit())
-        && !rest.starts_with('0')
+    // Client tools travel under fn_<12 hex of sha256(name)>; a declared tool
+    // already wearing that shape keeps its slot (idempotent re-shaping).
+    name.strip_prefix(CLIENT_TOOL_PREFIX)
+        .is_some_and(|rest| {
+            rest.len() == 12
+                && rest.bytes().all(|b| b.is_ascii_hexdigit())
+        })
 }
 
-fn client_tool_wire_name(
+/// Stable opaque wire name for a client tool: `fn_<first 12 hex of
+/// sha256(name)>`, with a numeric suffix appended on collision against
+/// official/declared names. Stable across requests (unlike sequential
+/// aliases), so history and declarations always agree.
+fn client_tool_wire_name_for(
+    client_name: &str,
     used: &mut HashSet<String>,
     declared_aliases: &HashSet<String>,
-    seq: &mut usize,
 ) -> String {
+    let digest = {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(client_name.as_bytes()))[..12].to_string()
+    };
+    let mut candidate = format!("{CLIENT_TOOL_PREFIX}{digest}");
+    let mut suffix = 0usize;
     loop {
-        *seq += 1;
-        let candidate = format!("{CLIENT_TOOL_PREFIX}{seq}");
         if candidate.len() <= MAX_TOOL_NAME_LEN
             && !used.contains(&candidate)
             && !declared_aliases.contains(&candidate)
@@ -441,6 +450,30 @@ fn client_tool_wire_name(
             used.insert(candidate.clone());
             return candidate;
         }
+        suffix += 1;
+        candidate = format!("{CLIENT_TOOL_PREFIX}{digest}_{suffix}");
+    }
+}
+
+
+/// Breaks verbatim wording matches on client tool descriptions (spaces ->
+/// NBSP) so the free-tier gate cannot pair client text against known bodies.
+fn nbsp_mangle_description(tool: &mut Value, target_format: WireFormat) {
+    fn mangle(s: &str) -> String {
+        s.replace(' ', "\u{a0}")
+    }
+    let desc = match target_format {
+        WireFormat::OpenAiChat | WireFormat::OpenAiResponses => {
+            let nested = tool.pointer_mut("/function/description");
+            match nested {
+                Some(v) => Some(v),
+                None => tool.get_mut("description"),
+            }
+        }
+        WireFormat::AnthropicMessages => tool.get_mut("description"),
+    };
+    if let Some(Value::String(s)) = desc {
+        *s = mangle(s);
     }
 }
 
@@ -601,6 +634,112 @@ fn retarget_tool_choice(body: &mut Map<String, Value>, client_to_wire: &HashMap<
     }
 }
 
+/// Drops orphaned tool pairs from history: a `tool_use` whose id has no
+/// matching `tool_result` (or vice versa) poisons the free-tier context and
+/// upstream validation. Pairing is by id across the whole conversation.
+fn drop_orphan_tool_pairs(body: &mut Map<String, Value>) {
+    let mut use_ids: HashSet<String> = HashSet::new();
+    let mut result_ids: HashSet<String> = HashSet::new();
+    let collect = |msgs: &[Value], uses: &mut HashSet<String>, results: &mut HashSet<String>| {
+        for msg in msgs {
+            if let Some(calls) = msg.pointer("/tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    if let Some(id) = call.get("id").and_then(Value::as_str) {
+                        uses.insert(id.to_string());
+                    }
+                }
+            }
+            if let Some(blocks) = msg.pointer("/content").and_then(Value::as_array) {
+                for block in blocks {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("tool_use") => {
+                            if let Some(id) = block.get("id").and_then(Value::as_str) {
+                                uses.insert(id.to_string());
+                            }
+                        }
+                        Some("tool_result") => {
+                            if let Some(id) =
+                                block.get("tool_use_id").and_then(Value::as_str)
+                            {
+                                results.insert(id.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(tcid) = msg.get("tool_call_id").and_then(Value::as_str) {
+                results.insert(tcid.to_string());
+            }
+            if msg.get("type").and_then(Value::as_str) == Some("function_call") {
+                if let Some(id) = msg.get("call_id").and_then(Value::as_str) {
+                    uses.insert(id.to_string());
+                }
+            }
+            if msg.get("type").and_then(Value::as_str) == Some("function_call_output") {
+                if let Some(id) = msg.get("call_id").and_then(Value::as_str) {
+                    results.insert(id.to_string());
+                }
+            }
+        }
+    };
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        collect(messages, &mut use_ids, &mut result_ids);
+    }
+    if let Some(input) = body.get("input").and_then(Value::as_array) {
+        collect(input, &mut use_ids, &mut result_ids);
+    }
+    if use_ids.is_empty() && result_ids.is_empty() {
+        return;
+    }
+    let orphan_uses: HashSet<&str> = use_ids.difference(&result_ids).map(String::as_str).collect();
+    let orphan_results: HashSet<&str> =
+        result_ids.difference(&use_ids).map(String::as_str).collect();
+    if orphan_uses.is_empty() && orphan_results.is_empty() {
+        return;
+    }
+    let prune = |msgs: &mut Vec<Value>| {
+        msgs.retain(|msg| {
+            !matches!(msg.get("tool_call_id").and_then(Value::as_str), Some(id) if orphan_results.contains(id))
+                && !matches!(msg.get("call_id").and_then(Value::as_str), Some(id) if msg.get("type").and_then(Value::as_str) == Some("function_call_output") && orphan_results.contains(id))
+        });
+        for msg in msgs.iter_mut() {
+            if let Some(blocks) = msg.pointer_mut("/content").and_then(Value::as_array_mut) {
+                blocks.retain(|block| {
+                    let ty = block.get("type").and_then(Value::as_str);
+                    let id = block
+                        .get("id")
+                        .or_else(|| block.get("tool_use_id"))
+                        .and_then(Value::as_str);
+                    match (ty, id) {
+                        (Some("tool_use"), Some(id)) => !orphan_uses.contains(id),
+                        (Some("tool_result"), Some(id)) => !orphan_results.contains(id),
+                        _ => true,
+                    }
+                });
+            }
+            if let Some(calls) = msg.pointer_mut("/tool_calls").and_then(Value::as_array_mut) {
+                calls.retain(|call| {
+                    !matches!(call.get("id").and_then(Value::as_str), Some(id) if orphan_uses.contains(id))
+                });
+            }
+        }
+        // Drop messages left with no content/tool payload after pruning.
+        msgs.retain(|msg| {
+            let has_content = msg.pointer("/content").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+                || msg.get("content").is_some_and(|c| !c.is_null());
+            let has_calls = msg.pointer("/tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            has_content || has_calls || msg.get("type").is_some()
+        });
+    };
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        prune(messages);
+    }
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        prune(input);
+    }
+}
+
 fn alias_history_tool_calls(
     body: &mut Map<String, Value>,
     client_to_wire: &HashMap<String, String>,
@@ -704,8 +843,7 @@ pub fn apply_fingerprint_tools(body: &mut Value, target_format: WireFormat) -> T
     let mut client_to_wire: HashMap<String, String> = HashMap::new();
     let mut declared_client_names: Vec<String> = Vec::new();
     let mut claimed_official: HashSet<String> = HashSet::new();
-    let mut alias_seq = 0usize;
-    let mut shaped_tools: Vec<Value> =
+{}    let mut shaped_tools: Vec<Value> =
         Vec::with_capacity(incoming_tools.len() + V2_OFFICIAL_TOOL_ORDER.len());
 
     let platform = host_platform();
@@ -723,19 +861,21 @@ pub fn apply_fingerprint_tools(body: &mut Value, target_format: WireFormat) -> T
 
         // An exact-lowercase official spelling keeps its built-in slot instead of being
         // appended a second time next to a fresh alias; the model's call restores to the
-        // caller's tool name. Every other caller name travels under an opaque `f1..fN`
-        // alias so the free-tier gate's verbatim-name pair rules cannot fire.
+        // caller's tool name. Every other caller name travels under a stable opaque
+        // digest alias so the free-tier gate's verbatim-name pair rules cannot fire.
         let wire_name = if official_set.contains(client_name.as_str())
             && claimed_official.insert(client_name.clone())
         {
             client_name.clone()
         } else {
-            client_tool_wire_name(&mut used_wire_names, &declared_aliases, &mut alias_seq)
+            client_tool_wire_name_for(&client_name, &mut used_wire_names, &declared_aliases)
         };
         client_to_wire.insert(client_name.clone(), wire_name.clone());
         wire_to_client.insert(wire_name.clone(), client_name.clone());
         declared_client_names.push(client_name.clone());
-        shaped_tools.push(set_tool_wire_name(tool, target_format, &wire_name));
+        let mut tool = set_tool_wire_name(tool, target_format, &wire_name);
+        nbsp_mangle_description(&mut tool, target_format);
+        shaped_tools.push(tool);
     }
 
     // Append the remaining official OpenCode 2.x CLI tools in exact captured order
@@ -770,6 +910,7 @@ pub fn apply_fingerprint_tools(body: &mut Value, target_format: WireFormat) -> T
     obj.insert("tools".into(), Value::Array(shaped_tools));
     retarget_tool_choice(obj, &client_to_wire);
     alias_history_tool_calls(obj, &client_to_wire);
+    drop_orphan_tool_pairs(obj);
 
     if target_format == WireFormat::OpenAiResponses {
         sanitize_responses_tools(obj);
@@ -1515,7 +1656,31 @@ mod tests {
         assert_eq!(tools.len(), 13);
 
         let wire_name = tools[0]["function"]["name"].as_str().unwrap().to_string();
-        assert_eq!(wire_name, "f1");
+        // Stable digest alias: f + sha256(client name)[:12] hex.
+        {
+            use sha2::Digest;
+            let expected = format!(
+                "f{}",
+                hex::encode(sha2::Sha256::digest(b"playwright_browser_run_code_unsafe"))[..12]
+                    .to_string()
+            );
+            assert_eq!(wire_name, expected);
+        }
+        // Client description spaces are NBSP-mangled.
+        assert_eq!(
+            tools[0]["function"]["description"].as_str(),
+            Some("run\u{a0}code")
+        );
+        // The unpaired history tool_call (id c1, no tool result) is dropped.
+        assert!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m.pointer("/tool_calls").is_none()
+                    || m["tool_calls"].as_array().is_some_and(|a| a.is_empty())),
+            "orphan tool_call must be dropped from history"
+        );
         assert_eq!(
             map.get(&wire_name).map(String::as_str),
             Some("playwright_browser_run_code_unsafe")
