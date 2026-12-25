@@ -121,21 +121,18 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} \
             go build -trimpath -ldflags="-s -w" -o ../dist/bin/tesie-core .
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo workspace
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: backend
-          key: docker-${{ matrix.arch }}
-
-      - name: Build Tesie gateway
-        working-directory: backend
+      - name: Build Tesie gateway (bookworm glibc match)
         run: |
-          cargo build --release --locked --bin tesie --manifest-path Cargo.toml
-          cp target/release/tesie ../dist/bin/tesie
-          chmod +x ../dist/bin/tesie ../dist/bin/tesie-core
+          mkdir -p dist/bin
+          docker run --rm \
+            -v "$PWD":/src \
+            -v /tmp/tesie-cargo-registry:/usr/local/cargo/registry \
+            -v /tmp/tesie-cargo-target:/src/backend/target \
+            -w /src/backend \
+            rust:1-slim-bookworm \
+            cargo build --release --locked --bin tesie --manifest-path Cargo.toml
+          cp /tmp/tesie-cargo-target/release/tesie dist/bin/tesie
+          chmod +x dist/bin/tesie dist/bin/tesie-core
 
       - name: Download built dashboard SPA
         uses: actions/download-artifact@v4
