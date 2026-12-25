@@ -37,9 +37,9 @@ use crate::opencode::fingerprint::{
 use crate::opencode::session::{
     OPENCODE_CLIENT, OPENCODE_V2_UA, canonical_session_id, extract_child_session,
     extract_conversation_hint, extract_native_opencode_session, extract_parent_session,
-    generate_session_id, has_valid_opencode_v2_ua, header_ci, installation_project_id,
+    generate_session_id, has_valid_opencode_v2_ua, header_ci,
     invalidate_opencode_project_for_session, is_valid_v2_project_id,
-    observe_upstream_date_header, opencode_project_for_session,
+    observe_upstream_date_header, opencode_project_for_session, random_project_id,
     rotate_opencode_project_for_session, upstream_now_ms,
 };
 use crate::translator::sse::{
@@ -2458,8 +2458,12 @@ impl OpenCodeEngine {
             .filter(|s| is_valid_v2_project_id(s))
         {
             Some(p) => p.to_string(),
-            None => opencode_project_for_session(session)
-                .unwrap_or_else(installation_project_id),
+            None => opencode_project_for_session(session).unwrap_or_else(|| {
+                // Unnamed requests get a fresh random project per request:
+                // free quota is ledgered per (project, egress), and a stable
+                // installation project arrives pre-burned on popular exits.
+                random_project_id()
+            }),
         };
 
         let root_session = parent_session.unwrap_or(session);
