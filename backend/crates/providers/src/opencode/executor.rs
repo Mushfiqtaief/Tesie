@@ -631,6 +631,7 @@ impl OpenCodeEngine {
                 fingerprint: "opencode".to_string(),
                 timeout_ms: 14_000,
                 upstream_authorization: Some("Bearer public".to_string()),
+                fresh_connection: proxy.is_pool_proxy(),
                 headers,
                 body: probe_body,
             })
@@ -640,7 +641,7 @@ impl OpenCodeEngine {
             Ok(r) => r,
             Err(err) => {
                 debug!(proxy = %proxy.name, error = %err, "quota probe relay transport failed; marking proxy idle");
-                self.quarantine_broken_proxy(&proxy.id, &proxy.name).await;
+                self.quarantine_proxy_if_static(&proxy).await;
                 if is_already_queued {
                     let _ = self
                         .store
@@ -661,7 +662,7 @@ impl OpenCodeEngine {
             && resp.headers().get("x-tesie-proxy-used").is_none()
             && resp.headers().get("x-tesroute-proxy-used").is_none()
         {
-            self.quarantine_broken_proxy(&proxy.id, &proxy.name).await;
+            self.quarantine_proxy_if_static(&proxy).await;
             if is_already_queued {
                 let _ = self
                     .store
@@ -1257,6 +1258,15 @@ impl OpenCodeEngine {
         }
     }
 
+    /// Quarantines static proxies only: rotating-gateway (`#pool`) exits are
+    /// per-connection, so one failed attempt must never sideline the gateway.
+    async fn quarantine_proxy_if_static(&self, proxy: &ProxyNode) {
+        if proxy.is_pool_proxy() {
+            return;
+        }
+        self.quarantine_broken_proxy(&proxy.id, &proxy.name).await;
+    }
+
     async fn quarantine_broken_proxy(&self, proxy_id: &str, proxy_name: &str) {
         let ts = now_ms();
         self.mihomo.mark_proxy_unhealthy(proxy_name, ts);
@@ -1397,6 +1407,7 @@ impl OpenCodeEngine {
                         fingerprint: "opencode".to_string(),
                         timeout_ms: effective_timeout_ms,
                         upstream_authorization: upstream_auth,
+                        fresh_connection: candidate.proxy.is_pool_proxy(),
                         headers,
                         body: body_bytes.clone(),
                     })
@@ -1417,8 +1428,7 @@ impl OpenCodeEngine {
                             "relay transport error; handling candidate failure"
                         );
                         if !is_local_relay_unreachable {
-                            self.quarantine_broken_proxy(&candidate.proxy.id, &candidate.proxy.name)
-                                .await;
+                            self.quarantine_proxy_if_static(&candidate.proxy).await;
                         }
                         attempt_legs.push(AttemptLeg {
                             attempt: attempt_num,
@@ -1497,8 +1507,7 @@ impl OpenCodeEngine {
                         detail = %err_txt,
                         "TesieCore upstream dial failed; marking proxy idle immediately"
                     );
-                    self.quarantine_broken_proxy(&candidate.proxy.id, &candidate.proxy.name)
-                        .await;
+                    self.quarantine_proxy_if_static(&candidate.proxy).await;
                     attempt_legs.push(AttemptLeg {
                         attempt: attempt_num,
                         proxy: candidate.proxy.name.clone(),
@@ -1612,16 +1621,18 @@ impl OpenCodeEngine {
                                     &raw_detail,
                                     oc_cfg.probe_interval_sec,
                                 );
-                                let _ = self
-                                    .store
-                                    .quotas()
-                                    .record_rate_limit(
-                                        &ip_key,
-                                        Some(sse_cooldown_ms),
-                                        &raw_detail,
-                                        now_ms(),
-                                    )
-                                    .await;
+                                if !candidate.proxy.is_pool_proxy() {
+                                    let _ = self
+                                        .store
+                                        .quotas()
+                                        .record_rate_limit(
+                                            &ip_key,
+                                            Some(sse_cooldown_ms),
+                                            &raw_detail,
+                                            now_ms(),
+                                        )
+                                        .await;
+                                }
                                 self.retire_warp_if_needed(&candidate, sse_cooldown_ms)
                                     .await;
                             }
@@ -1696,8 +1707,7 @@ impl OpenCodeEngine {
                         }
                         SsePreCommit::TransportError(msg) => {
                             let lat = (now_ms() - attempt_start).max(0);
-                            self.quarantine_broken_proxy(&candidate.proxy.id, &candidate.proxy.name)
-                                .await;
+                            self.quarantine_proxy_if_static(&candidate.proxy).await;
                             attempt_legs.push(AttemptLeg {
                                 attempt: attempt_num,
                                 proxy: candidate.proxy.name.clone(),
@@ -1861,11 +1871,15 @@ impl OpenCodeEngine {
                         Some(quota_cooldown_ms)
                     };
 
-                    let _ = self
-                        .store
-                        .quotas()
-                        .record_rate_limit(&ip_key, explicit_cooldown_ms, &err_body, now_ms())
-                        .await;
+                    if !candidate.proxy.is_pool_proxy() {
+                        // Rotating-gateway exits are per-connection: cooling the
+                        // gateway host would punish every future exit.
+                        let _ = self
+                            .store
+                            .quotas()
+                            .record_rate_limit(&ip_key, explicit_cooldown_ms, &err_body, now_ms())
+                            .await;
+                    }
                     // WARP exits are disposable: retire the spent node and mint a
                     // replacement in the background instead of cooling this exit.
                     self.retire_warp_if_needed(&candidate, explicit_cooldown_ms.unwrap_or(0))
@@ -1949,8 +1963,7 @@ impl OpenCodeEngine {
                 // core (store/core drift). That is a local fault, not an upstream reply:
                 // drop the stale state snapshot, schedule a config reload, and fail over.
                 if status == 404 && err_body.contains("not found in TesieCore") {
-                    self.quarantine_broken_proxy(&candidate.proxy.id, &candidate.proxy.name)
-                        .await;
+                    self.quarantine_proxy_if_static(&candidate.proxy).await;
                     self.mihomo.invalidate_proxy_states_cache().await;
                     self.mihomo.request_background_reload(&self.store);
                     warn!(

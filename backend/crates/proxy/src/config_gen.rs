@@ -17,6 +17,12 @@ pub fn parse_proxy_url_to_mihomo(name: &str, proxy_url: &str) -> Result<Value> {
     if trimmed.is_empty() {
         return Err(TesRouteError::BadRequest("proxy_url is empty".into()));
     }
+    // Rotating-gateway marker: `pool+<url>` (and `#pool` fragments, which
+    // Url::parse already ignores) select fresh-connection relay semantics.
+    let trimmed = trimmed
+        .strip_prefix("pool+")
+        .or_else(|| trimmed.strip_prefix("POOL+"))
+        .unwrap_or(trimmed);
 
     if trimmed.to_ascii_lowercase().starts_with("ss://") {
         return parse_ss_url(name, trimmed);

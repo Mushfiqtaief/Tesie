@@ -48,6 +48,7 @@ type relayTransportKey struct {
 	adapterPtr      uintptr
 	fingerprintMode string
 	skipVerify      bool
+	freshConn       bool
 }
 
 var (
@@ -802,6 +803,10 @@ func adapterIdentity(proxy C.Proxy) uintptr {
 }
 
 func getRelayRoundTripper(proxyName string, proxy C.Proxy, fingerprintMode string, skipVerify bool) http.RoundTripper {
+	return getRelayRoundTripperFresh(proxyName, proxy, fingerprintMode, skipVerify, false)
+}
+
+func getRelayRoundTripperFresh(proxyName string, proxy C.Proxy, fingerprintMode string, skipVerify bool, freshConn bool) http.RoundTripper {
 	// Resolve current proxy name + underlying proxy server address so reloaded proxies never reuse stale transports
 	identityKey := proxyName
 	if proxy != nil {
@@ -812,13 +817,21 @@ func getRelayRoundTripper(proxyName string, proxy C.Proxy, fingerprintMode strin
 		adapterPtr:      adapterIdentity(proxy),
 		fingerprintMode: fingerprintMode,
 		skipVerify:      skipVerify,
+		freshConn:       freshConn,
 	}
 	if cached, ok := relayTransportCache.Load(key); ok {
 		return cached.(http.RoundTripper)
 	}
 
 	var rt http.RoundTripper
-	if fingerprintMode == "standard" {
+	if freshConn && fingerprintMode != "standard" {
+		// Rotating-gateway (#pool) semantics: never pool connections, so every
+		// request dials a fresh tunnel and the gateway assigns a new exit IP.
+		bt := newBunRelayTransport(proxy, skipVerify)
+		bt.maxIdlePerHost = 0
+		bt.idleTimeout = 0
+		rt = bt
+	} else if fingerprintMode == "standard" {
 		rt = &http.Transport{
 			ForceAttemptHTTP2:     false,
 			TLSNextProto:          make(map[string]func(authority string, c http.TLSConn) http.RoundTripper),
@@ -1049,7 +1062,8 @@ func tesrouteRelay(w http.ResponseWriter, r *http.Request) {
 		upReq.Header.Set("Authorization", upAuth)
 	}
 
-	rt := getRelayRoundTripper(proxyName, adapterProxy, fingerprintMode, skipVerify)
+	freshConn := tesieHeader(r, "X-Tesie-Fresh-Connection", "X-TesRoute-Fresh-Connection") == "1"
+	rt := getRelayRoundTripperFresh(proxyName, adapterProxy, fingerprintMode, skipVerify, freshConn)
 	client := &http.Client{
 		Transport: rt,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {

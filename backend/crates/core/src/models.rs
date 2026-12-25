@@ -135,7 +135,40 @@ impl ProxyNode {
         self.warp_egress_index().is_some()
     }
 
+    /// True for rotating-gateway proxies marked with a `#pool` fragment (or
+    /// `pool+` scheme prefix) on their URL. Each attempt must open a fresh
+    /// connection so the gateway yields a new exit IP per try; such proxies
+    /// are never cooled, quarantined, or quota-gated by host IP.
+    pub fn is_pool_proxy(&self) -> bool {
+        self.proxy_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|u| {
+                u.to_ascii_lowercase().starts_with("pool+")
+                    || u.contains("#pool")
+            })
+    }
+
+    /// URL with the `#pool` marker fragment stripped (mihomo cannot dial it).
+    pub fn dial_proxy_url(&self) -> Option<String> {
+        self.proxy_url.as_deref().map(|u| {
+            let trimmed = u.trim();
+            let stripped = trimmed
+                .strip_prefix("pool+")
+                .unwrap_or(trimmed)
+                .split('#')
+                .next()
+                .unwrap_or(trimmed);
+            stripped.to_string()
+        })
+    }
+
     pub fn ip_key(&self) -> String {
+        if self.is_pool_proxy() {
+            // Rotating gateways change exit per connection: accounting by
+            // gateway host would charge every exit to one bucket.
+            return format!("pool:{}", self.name);
+        }
         if let Some(ip) = self.egress_ip.as_deref().map(str::trim)
             && !ip.is_empty()
         {

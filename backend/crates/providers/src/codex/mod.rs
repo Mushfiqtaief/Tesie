@@ -412,6 +412,7 @@ impl CodexEngine {
                 fingerprint: "standard".into(),
                 timeout_ms: 120_000,
                 upstream_authorization: Some(format!("Bearer {access_token}")),
+                fresh_connection: false,
                 headers: req_headers,
                 body: body_bytes.clone(),
             };

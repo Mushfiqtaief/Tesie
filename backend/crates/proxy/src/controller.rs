@@ -61,6 +61,9 @@ pub struct RelayRequest {
     pub fingerprint: String,
     pub timeout_ms: u64,
     pub upstream_authorization: Option<String>,
+    /// Rotating-gateway (`#pool`) proxies: force a fresh connection per
+    /// request so the gateway yields a new exit IP per attempt.
+    pub fresh_connection: bool,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
 }
@@ -1083,6 +1086,9 @@ impl MihomoController {
             "x-tesie-timeout-ms",
             &req.timeout_ms.to_string(),
         )?;
+        if req.fresh_connection {
+            insert_header(&mut headers, "x-tesie-fresh-connection", "1")?;
+        }
         if let Some(auth) = &req.upstream_authorization
             && !auth.is_empty()
         {

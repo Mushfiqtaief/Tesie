@@ -296,6 +296,7 @@ impl OpenAiEngine {
                     fingerprint: "standard".to_string(),
                     timeout_ms: 300_000,
                     upstream_authorization: Some(format!("Bearer {api_key}")),
+                    fresh_connection: false,
                     headers,
                     body: body_bytes.clone(),
                 })

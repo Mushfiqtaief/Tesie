@@ -496,6 +496,37 @@ impl QuotasRepo {
             if !is_healthy(&proxy) {
                 continue;
             }
+            if proxy.is_pool_proxy() {
+                // Rotating gateways: every attempt is a fresh exit, so host-IP
+                // quota rows are meaningless. Never dedupe, cool, or cap them;
+                // account usage under the per-node `pool:<name>` key instead.
+                let ip_key = proxy.ip_key();
+                let quota = quota_map.get(&ip_key).cloned().unwrap_or_else(|| IpQuota {
+                    ip_key: ip_key.clone(),
+                    provider_id: String::new(),
+                    status: tesie_core::IpQuotaStatus::Active,
+                    cooldown_until: None,
+                    requests_in_window: 0,
+                    tokens_in_window: 0,
+                    max_requests_per_window: None,
+                    max_tokens_per_window: None,
+                    total_requests: 0,
+                    total_prompt_tokens: 0,
+                    total_completion_tokens: 0,
+                    total_rate_limits: 0,
+                    backoff_level: 0,
+                    window_started_at: now,
+                    window_duration_ms: 3_600_000,
+                    last_error: None,
+                    last_used_at: None,
+                    last_quota_checked_at: None,
+                    canonical_session_id: None,
+                    session_created_at: None,
+                    updated_at: now,
+                });
+                candidates.push(IpCandidate { proxy, quota });
+                continue;
+            }
             let ip_key = proxy.ip_key();
             if !seen_ips.insert(ip_key.clone()) {
                 continue;

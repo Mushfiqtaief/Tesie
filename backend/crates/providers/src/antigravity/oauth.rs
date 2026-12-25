@@ -532,6 +532,7 @@ pub async fn complete_oauth_from_callback_or_code(
             fingerprint: "standard".to_string(),
             timeout_ms: 20_000,
             upstream_authorization: None,
+            fresh_connection: false,
             headers: vec![(
                 "Content-Type".into(),
                 "application/x-www-form-urlencoded".into(),
@@ -726,6 +727,7 @@ pub async fn refresh_google_access_token(
             fingerprint: "standard".to_string(),
             timeout_ms: 15_000,
             upstream_authorization: None,
+            fresh_connection: false,
             headers: vec![(
                 "Content-Type".into(),
                 "application/x-www-form-urlencoded".into(),
@@ -865,6 +867,7 @@ pub async fn discover_antigravity_subscription(
             fingerprint: "standard".to_string(),
             timeout_ms: 15_000,
             upstream_authorization: Some(format!("Bearer {access_token}")),
+            fresh_connection: false,
             headers: vec![
                 ("Content-Type".into(), "application/json".into()),
                 ("User-Agent".into(), antigravity_hub_ua().into()),
@@ -955,6 +958,7 @@ pub async fn discover_antigravity_subscription(
                 fingerprint: "standard".to_string(),
                 timeout_ms: 15_000,
                 upstream_authorization: Some(format!("Bearer {access_token}")),
+                fresh_connection: false,
                 headers: vec![
                     ("Content-Type".into(), "application/json".into()),
                     ("User-Agent".into(), antigravity_hub_ua().into()),
@@ -996,6 +1000,7 @@ pub async fn discover_antigravity_subscription(
             fingerprint: "standard".to_string(),
             timeout_ms: 15_000,
             upstream_authorization: Some(format!("Bearer {access_token}")),
+            fresh_connection: false,
             headers: vec![
                 ("Content-Type".into(), "application/json".into()),
                 ("User-Agent".into(), antigravity_hub_ua().into()),
@@ -1232,6 +1237,7 @@ async fn fetch_quota_summary(
             fingerprint: "standard".to_string(),
             timeout_ms: 10_000,
             upstream_authorization: Some(format!("Bearer {access_token}")),
+            fresh_connection: false,
             headers: vec![
                 ("Content-Type".into(), "application/json".into()),
                 ("User-Agent".into(), antigravity_hub_ua().into()),
@@ -1356,6 +1362,7 @@ pub async fn refresh_account_quota(
             fingerprint: "standard".to_string(),
             timeout_ms: 15_000,
             upstream_authorization: Some(format!("Bearer {}", auth.access_token)),
+            fresh_connection: false,
             headers: vec![
                 ("Content-Type".into(), "application/json".into()),
                 ("User-Agent".into(), antigravity_hub_ua().into()),
@@ -1686,6 +1693,7 @@ pub async fn fetch_available_models_raw(
                 fingerprint: "standard".to_string(),
                 timeout_ms: 15_000,
                 upstream_authorization: Some(format!("Bearer {}", auth.access_token)),
+                fresh_connection: false,
                 headers: vec![
                     ("Content-Type".into(), "application/json".into()),
                     ("User-Agent".into(), antigravity_hub_ua().into()),

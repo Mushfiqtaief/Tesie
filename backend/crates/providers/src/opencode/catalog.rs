@@ -1072,6 +1072,7 @@ impl ModelCatalogCache {
                 fingerprint: "opencode".to_string(),
                 timeout_ms: 8000,
                 upstream_authorization: None,
+                fresh_connection: false,
                 headers: vec![
                     ("Accept".into(), "application/json".into()),
                     ("User-Agent".into(), "opencode/latest/2.1.1/cli".into()),
@@ -1215,6 +1216,7 @@ impl ModelCatalogCache {
                     fingerprint: "opencode".to_string(),
                     timeout_ms: 8000,
                     upstream_authorization: None,
+                    fresh_connection: false,
                     headers: vec![("Accept".into(), "application/json".into())],
                     body: Bytes::new(),
                 })
@@ -1341,6 +1343,7 @@ impl ModelCatalogCache {
                     fingerprint: "opencode".to_string(),
                     timeout_ms: 8000,
                     upstream_authorization: Some("Bearer anonymous".to_string()),
+                    fresh_connection: false,
                     headers: vec![
                         ("Accept".into(), "application/json".into()),
                         ("User-Agent".into(), "opencode-kilo-provider".into()),

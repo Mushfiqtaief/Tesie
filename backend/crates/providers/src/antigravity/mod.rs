@@ -997,6 +997,7 @@ impl AntigravityEngine {
                             fingerprint: "standard".to_string(),
                             timeout_ms: 120_000,
                             upstream_authorization: Some(format!("Bearer {}", auth.access_token)),
+                            fresh_connection: false,
                             headers: vec![
                                 ("Content-Type".into(), "application/json".into()),
                                 ("User-Agent".into(), antigravity_hub_ua().into()),

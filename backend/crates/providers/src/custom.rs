@@ -446,6 +446,7 @@ impl CustomProviderEngine {
                     // Total request + SSE stream budget (dialProxyRawConn already aborts dead proxies in 14s).
                     timeout_ms: effective_timeout_ms,
                     upstream_authorization: upstream_auth,
+                    fresh_connection: false,
                     headers,
                     body: body_bytes.clone(),
                 })
@@ -1020,6 +1021,7 @@ pub async fn fetch_custom_provider_models(
                 fingerprint: "standard".to_string(),
                 timeout_ms: 12_000,
                 upstream_authorization: auth,
+                fresh_connection: false,
                 headers,
                 body: Bytes::new(),
             })

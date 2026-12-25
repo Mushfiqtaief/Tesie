@@ -3596,6 +3596,7 @@ async fn test_provider(
                 fingerprint: "opencode".to_string(),
                 timeout_ms: 10000,
                 upstream_authorization: Some("Bearer anonymous".to_string()),
+                fresh_connection: false,
                 headers: vec![
                     ("Accept".into(), "application/json".into()),
                     ("User-Agent".into(), "opencode-kilo-provider".into()),
@@ -3655,6 +3656,7 @@ async fn test_provider(
                 fingerprint: "opencode".to_string(),
                 timeout_ms: 10000,
                 upstream_authorization: None,
+                fresh_connection: false,
                 headers: vec![("Accept".into(), "application/json".into())],
                 body: Bytes::new(),
             })
@@ -3735,6 +3737,7 @@ async fn test_provider(
                 fingerprint: "standard".to_string(),
                 timeout_ms: 10000,
                 upstream_authorization: Some(format!("Bearer {api_key}")),
+                fresh_connection: false,
                 headers: vec![("Accept".into(), "application/json".into())],
                 body: Bytes::new(),
             })
@@ -3948,6 +3951,7 @@ async fn test_provider(
             fingerprint: "opencode".to_string(),
             timeout_ms: 8000,
             upstream_authorization: None,
+            fresh_connection: false,
             headers: vec![("Accept".into(), "application/json".into())],
             body: Bytes::new(),
         })
