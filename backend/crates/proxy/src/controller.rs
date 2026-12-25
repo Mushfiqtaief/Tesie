@@ -170,7 +170,7 @@ impl MihomoController {
         let config_path = abs_work_dir.join("config.yaml");
 
         let nodes = store.proxies().list_proxies().await?;
-        crate::unlimited::bootstrap_warp_pool_from_env(store).await;
+        crate::unlimited::sync_warp_pool(store).await;
         let configured_url = store
             .settings()
             .get_settings()
@@ -775,7 +775,7 @@ impl MihomoController {
     pub async fn reload_from_store(&self, store: &Store) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
         let nodes = store.proxies().list_proxies().await?;
-        crate::unlimited::bootstrap_warp_pool_from_env(store).await;
+        crate::unlimited::sync_warp_pool(store).await;
         let configured_url = store
             .settings()
             .get_settings()

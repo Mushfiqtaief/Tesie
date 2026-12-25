@@ -181,6 +181,9 @@ impl BackupRepo {
                     model_aliases: None,
                     strip_free_suffix: None,
                     log_file_path: None,
+                    warp_enabled: Some(s.warp_enabled),
+                    warp_pool_size: Some(s.warp_pool_size),
+                    warp_socks_udp_relay: Some(s.warp_socks_udp_relay),
                 })
                 .await?;
             summary.settings_updated = true;

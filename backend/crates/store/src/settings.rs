@@ -1,15 +1,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use argon2::password_hash::{rand_core::OsRng, PasswordHash, SaltString};
+use argon2::password_hash::{PasswordHash, SaltString, rand_core::OsRng};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
-use tesie_core::{GatewaySettings, Result, TesRouteError, DEFAULT_PROXY_TEST_URL};
+use tesie_core::{DEFAULT_PROXY_TEST_URL, GatewaySettings, Result, TesRouteError};
 use url::Url;
 
-use crate::{map_sqlx_err, now_ms, StoreRuntimeCache};
+use crate::{StoreRuntimeCache, map_sqlx_err, now_ms};
 
 #[derive(Clone, Debug)]
 pub struct SettingsRepo {
@@ -39,6 +39,9 @@ pub struct UpdateSettingsInput {
     pub model_aliases: Option<String>,
     pub strip_free_suffix: Option<bool>,
     pub log_file_path: Option<String>,
+    pub warp_enabled: Option<bool>,
+    pub warp_pool_size: Option<i64>,
+    pub warp_socks_udp_relay: Option<String>,
 }
 
 impl SettingsRepo {
@@ -48,6 +51,16 @@ impl SettingsRepo {
 
     pub fn with_cache(pool: SqlitePool, cache: Arc<StoreRuntimeCache>) -> Self {
         Self { pool, cache }
+    }
+
+    /// Returns one raw `settings` row value, or `None` when the key has never been set.
+    pub async fn get_raw(&self, key: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT value FROM settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(row.and_then(|r| r.try_get::<String, _>("value").ok()))
     }
 
     pub async fn get_settings(&self) -> Result<GatewaySettings> {
@@ -71,8 +84,7 @@ impl SettingsRepo {
 
         let mut out = GatewaySettings::default();
         if let Some(v) = map.get("strict_proxy_mode") {
-            out.strict_proxy_mode =
-                matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1");
+            out.strict_proxy_mode = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1");
         }
         if let Some(v) = map.get("default_free_ip_window_ms")
             && let Ok(n) = v.trim().parse::<i64>()
@@ -110,9 +122,9 @@ impl SettingsRepo {
         if let Some(v) = map.get("proxy_test_url") {
             let trimmed = v.trim();
             if !trimmed.is_empty()
-                && Url::parse(trimmed)
-                    .ok()
-                    .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+                && Url::parse(trimmed).ok().is_some_and(|u| {
+                    matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
+                })
             {
                 out.proxy_test_url = trimmed.to_string();
             }
@@ -162,11 +174,21 @@ impl SettingsRepo {
             }
         }
         if let Some(v) = map.get("strip_free_suffix") {
-            out.strip_free_suffix =
-                matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1");
+            out.strip_free_suffix = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1");
         }
         if let Some(v) = map.get("log_file_path") {
             out.log_file_path = v.trim().to_string();
+        }
+        if let Some(v) = map.get("warp_enabled") {
+            out.warp_enabled = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1");
+        }
+        if let Some(v) = map.get("warp_pool_size")
+            && let Ok(n) = v.trim().parse::<i64>()
+        {
+            out.warp_pool_size = n.clamp(1, 32);
+        }
+        if let Some(v) = map.get("warp_socks_udp_relay") {
+            out.warp_socks_udp_relay = v.trim().to_string();
         }
 
         if let Ok(mut guard) = self.cache.settings.write() {
@@ -179,8 +201,12 @@ impl SettingsRepo {
     pub async fn update_settings(&self, input: UpdateSettingsInput) -> Result<GatewaySettings> {
         let now = now_ms();
         if let Some(strict) = input.strict_proxy_mode {
-            self.set_raw("strict_proxy_mode", if strict { "true" } else { "false" }, now)
-                .await?;
+            self.set_raw(
+                "strict_proxy_mode",
+                if strict { "true" } else { "false" },
+                now,
+            )
+            .await?;
         }
         if let Some(win) = input.default_free_ip_window_ms
             && win > 0
@@ -207,7 +233,8 @@ impl SettingsRepo {
         if let Some(ttl) = input.session_ttl_ms
             && ttl > 0
         {
-            self.set_raw("session_ttl_ms", &ttl.to_string(), now).await?;
+            self.set_raw("session_ttl_ms", &ttl.to_string(), now)
+                .await?;
         }
         if let Some(interval_sec) = input.proxy_test_interval_sec {
             let clamped = interval_sec.clamp(5, 3600);
@@ -234,12 +261,20 @@ impl SettingsRepo {
             self.set_raw("proxy_test_url", normalized, now).await?;
         }
         if let Some(failover) = input.exhaustive_failover {
-            self.set_raw("exhaustive_failover", if failover { "true" } else { "false" }, now)
-                .await?;
+            self.set_raw(
+                "exhaustive_failover",
+                if failover { "true" } else { "false" },
+                now,
+            )
+            .await?;
         }
         if let Some(cache_enabled) = input.response_cache_enabled {
-            self.set_raw("response_cache_enabled", if cache_enabled { "true" } else { "false" }, now)
-                .await?;
+            self.set_raw(
+                "response_cache_enabled",
+                if cache_enabled { "true" } else { "false" },
+                now,
+            )
+            .await?;
         }
         if let Some(ttl_sec) = input.response_cache_ttl_sec
             && ttl_sec > 0
@@ -273,11 +308,38 @@ impl SettingsRepo {
             self.set_raw("model_aliases", &aliases, now).await?;
         }
         if let Some(strip_free) = input.strip_free_suffix {
-            self.set_raw("strip_free_suffix", if strip_free { "true" } else { "false" }, now)
-                .await?;
+            self.set_raw(
+                "strip_free_suffix",
+                if strip_free { "true" } else { "false" },
+                now,
+            )
+            .await?;
         }
         if let Some(log_file_path) = input.log_file_path {
             self.set_raw("log_file_path", &log_file_path, now).await?;
+        }
+        if let Some(warp_enabled) = input.warp_enabled {
+            self.set_raw(
+                "warp_enabled",
+                if warp_enabled { "true" } else { "false" },
+                now,
+            )
+            .await?;
+        }
+        if let Some(pool_size) = input.warp_pool_size
+            && pool_size > 0
+        {
+            self.set_raw("warp_pool_size", &pool_size.clamp(1, 32).to_string(), now)
+                .await?;
+        }
+        if let Some(ref relay) = input.warp_socks_udp_relay {
+            let trimmed = relay.trim();
+            if !trimmed.is_empty() && !trimmed.contains(':') {
+                return Err(TesRouteError::BadRequest(
+                    "warp_socks_udp_relay must be host:port".into(),
+                ));
+            }
+            self.set_raw("warp_socks_udp_relay", trimmed, now).await?;
         }
 
         if let Ok(mut guard) = self.cache.settings.write() {

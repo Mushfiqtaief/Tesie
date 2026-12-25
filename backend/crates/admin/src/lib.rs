@@ -4312,6 +4312,9 @@ struct UpdateSettingsBody {
     pub model_aliases: Option<String>,
     pub strip_free_suffix: Option<bool>,
     pub log_file_path: Option<String>,
+    pub warp_enabled: Option<bool>,
+    pub warp_pool_size: Option<i64>,
+    pub warp_socks_udp_relay: Option<String>,
 }
 
 async fn update_settings(
@@ -4320,6 +4323,9 @@ async fn update_settings(
 ) -> std::result::Result<Json<Value>, Response> {
     let proxy_url_changed = body.proxy_test_url.is_some();
     let proxy_interval_changed = body.proxy_test_interval_sec.is_some();
+    let warp_changed = body.warp_enabled.is_some()
+        || body.warp_pool_size.is_some()
+        || body.warp_socks_udp_relay.is_some();
     let input = UpdateSettingsInput {
         strict_proxy_mode: body.strict_proxy_mode,
         default_free_ip_window_ms: body.default_free_ip_window_ms,
@@ -4337,6 +4343,9 @@ async fn update_settings(
         model_aliases: body.model_aliases,
         strip_free_suffix: body.strip_free_suffix,
         log_file_path: body.log_file_path,
+        warp_enabled: body.warp_enabled,
+        warp_pool_size: body.warp_pool_size,
+        warp_socks_udp_relay: body.warp_socks_udp_relay,
     };
     let updated_settings = state
         .store
@@ -4367,6 +4376,10 @@ async fn update_settings(
     }
 
     if proxy_url_changed {
+        let _ = state.mihomo.reload_from_store(&state.store).await;
+    }
+    if warp_changed {
+        tesie_proxy::unlimited::sync_warp_pool(&state.store).await;
         let _ = state.mihomo.reload_from_store(&state.store).await;
     }
     state.engine.notify_probe_config_changed();

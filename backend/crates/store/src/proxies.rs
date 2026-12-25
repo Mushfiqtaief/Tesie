@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, SqlitePool};
@@ -137,7 +137,11 @@ impl ProxiesRepo {
             let egress_ip: Option<String> = row.try_get("egress_ip").ok().flatten();
             let proxy_url: Option<String> = row.try_get("proxy_url").ok().flatten();
 
-            if let Some(ip) = egress_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(ip) = egress_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 // Fast path: probed proxies already carry their egress IP, so no
                 // URL parsing is needed.
                 out.push(ip.to_string());
@@ -318,7 +322,11 @@ impl ProxiesRepo {
         }
 
         let built_url = if let (Some(host), Some(port)) = (
-            input.host.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            input
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
             input.port.filter(|&p| p > 0),
         ) {
             let ptype = input.proxy_type.as_deref().unwrap_or("socks5");
@@ -392,16 +400,38 @@ impl ProxiesRepo {
     }
 
     pub async fn set_proxy_egress_ip(&self, name: &str, ip: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE proxy_nodes SET egress_ip = ?, updated_at = ? WHERE name = ?",
+        sqlx::query("UPDATE proxy_nodes SET egress_ip = ?, updated_at = ? WHERE name = ?")
+            .bind(ip)
+            .bind(now_ms())
+            .bind(name)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn set_proxy_enabled(&self, name: &str, enabled: bool) -> Result<bool> {
+        let res = sqlx::query("UPDATE proxy_nodes SET enabled = ?, updated_at = ? WHERE name = ?")
+            .bind(if enabled { 1_i64 } else { 0_i64 })
+            .bind(now_ms())
+            .bind(name)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn update_proxy_raw_outbound(&self, name: &str, raw: &str) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE proxy_nodes SET raw_outbound_json = ?, proxy_type = 'wireguard', updated_at = ? WHERE name = ?",
         )
-        .bind(ip)
+        .bind(raw)
         .bind(now_ms())
         .bind(name)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     /// Batch-imports proxy URLs and assigns uniform sequential names `NODE - 1`, `NODE - 2`, ...
@@ -411,7 +441,8 @@ impl ProxiesRepo {
     /// URL, so importing thousands of proxies stays linear instead of O(n²).
     pub async fn bulk_import_proxy_urls(&self, urls_text: &str) -> Result<Vec<ProxyNode>> {
         let existing = self.list_proxies().await?;
-        let mut by_url: std::collections::HashMap<String, ProxyNode> = std::collections::HashMap::new();
+        let mut by_url: std::collections::HashMap<String, ProxyNode> =
+            std::collections::HashMap::new();
         for p in &existing {
             if !p.is_direct
                 && let Some(u) = p.proxy_url.as_deref().map(str::trim)
@@ -504,14 +535,12 @@ impl ProxiesRepo {
         ordered_urls
             .into_iter()
             .map(|url| {
-                fresh_by_url
-                    .get(&url)
-                    .cloned()
-                    .ok_or_else(|| TesRouteError::Store(format!("imported proxy missing for {url}")))
+                fresh_by_url.get(&url).cloned().ok_or_else(|| {
+                    TesRouteError::Store(format!("imported proxy missing for {url}"))
+                })
             })
             .collect()
     }
-
 
     pub async fn update_proxy(&self, id: &str, input: UpdateProxyInput) -> Result<ProxyNode> {
         let existing = self
@@ -555,10 +584,7 @@ impl ProxiesRepo {
             || input.password.is_some();
 
         let next_url = if has_structured_edit {
-            let ptype = input
-                .proxy_type
-                .as_deref()
-                .unwrap_or(&existing.proxy_type);
+            let ptype = input.proxy_type.as_deref().unwrap_or(&existing.proxy_type);
             let host = input
                 .host
                 .as_deref()
@@ -571,7 +597,9 @@ impl ProxiesRepo {
                 .port
                 .filter(|&p| p > 0)
                 .or(existing.port)
-                .ok_or_else(|| TesRouteError::BadRequest("valid proxy port (1-65535) is required".into()))?;
+                .ok_or_else(|| {
+                    TesRouteError::BadRequest("valid proxy port (1-65535) is required".into())
+                })?;
             let username = match &input.username {
                 Some(opt) => opt.as_deref(),
                 None => existing.username.as_deref(),
@@ -582,7 +610,9 @@ impl ProxiesRepo {
             };
             Some(build_proxy_url(ptype, host, port, username, password)?)
         } else {
-            input.proxy_url.unwrap_or_else(|| existing.proxy_url.clone())
+            input
+                .proxy_url
+                .unwrap_or_else(|| existing.proxy_url.clone())
         };
 
         let next_raw = if has_structured_edit && input.raw_outbound_json.is_none() {
@@ -593,12 +623,10 @@ impl ProxiesRepo {
                 .unwrap_or_else(|| existing.raw_outbound_json.clone())
         };
 
-        let endpoint_changed = next_url != existing.proxy_url || next_raw != existing.raw_outbound_json;
-        let parsed = parse_proxy_endpoint(
-            existing.is_direct,
-            next_url.as_deref(),
-            next_raw.as_deref(),
-        );
+        let endpoint_changed =
+            next_url != existing.proxy_url || next_raw != existing.raw_outbound_json;
+        let parsed =
+            parse_proxy_endpoint(existing.is_direct, next_url.as_deref(), next_raw.as_deref());
         let now = now_ms();
 
         if endpoint_changed {
@@ -730,7 +758,8 @@ impl ProxiesRepo {
 
         // Preserve legacy proxy-1, proxy-2 or existing NODE - 1, NODE - 2 order
         external.sort_by_key(|p| {
-            let legacy_idx = parse_node_number(&p.name).or_else(|| parse_legacy_proxy_index(&p.name));
+            let legacy_idx =
+                parse_node_number(&p.name).or_else(|| parse_legacy_proxy_index(&p.name));
             (
                 legacy_idx.unwrap_or(usize::MAX),
                 p.created_at,
@@ -1066,8 +1095,10 @@ fn percent_decode_str(raw: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) =
-                ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
         {
             out.push(((hi << 4) | lo) as u8);
             i += 3;
@@ -1101,7 +1132,9 @@ pub fn build_proxy_url(
 
     let host = raw_host.trim().trim_matches(['[', ']']);
     if host.is_empty() {
-        return Err(TesRouteError::BadRequest("proxy IP/host cannot be empty".into()));
+        return Err(TesRouteError::BadRequest(
+            "proxy IP/host cannot be empty".into(),
+        ));
     }
     let formatted_host = if host.contains(':') {
         format!("[{host}]")
@@ -1303,7 +1336,11 @@ pub(crate) fn row_to_proxy(row: &sqlx::sqlite::SqliteRow) -> Result<ProxyNode> {
         .map(|v| v != 0)
         .unwrap_or(true);
 
-    let parsed = parse_proxy_endpoint(is_direct, proxy_url.as_deref(), raw_outbound_json.as_deref());
+    let parsed = parse_proxy_endpoint(
+        is_direct,
+        proxy_url.as_deref(),
+        raw_outbound_json.as_deref(),
+    );
     let proxy_type = db_type
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())

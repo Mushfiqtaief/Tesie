@@ -138,10 +138,7 @@ fn normalize_proxy_ip_key(ip: &str) -> String {
     if let Ok(IpAddr::V6(addr)) = ip.parse::<IpAddr>() {
         let segs = addr.segments();
         if (segs[0] & 0xe000) == 0x2000 {
-            return format!(
-                "{:x}:{:x}:{:x}:{:x}",
-                segs[0], segs[1], segs[2], segs[3]
-            );
+            return format!("{:x}:{:x}:{:x}:{:x}", segs[0], segs[1], segs[2], segs[3]);
         }
     }
     ip.to_string()
@@ -536,6 +533,19 @@ pub struct GatewaySettings {
     /// Optional path to a file that mirrors structured log records to disk.
     /// Empty disables file logging. Relative paths resolve beside the configuration.
     pub log_file_path: String,
+    /// Enable the anonymous WARP IPv6 egress pool (userspace WireGuard nodes).
+    #[serde(default)]
+    pub warp_enabled: bool,
+    /// Number of distinct WARP /64 egress endpoints to register (1-32).
+    #[serde(default = "default_warp_pool_size")]
+    pub warp_pool_size: i64,
+    /// Optional SOCKS5 `host:port` relay for WARP's UDP handshake.
+    #[serde(default)]
+    pub warp_socks_udp_relay: String,
+}
+
+fn default_warp_pool_size() -> i64 {
+    4
 }
 
 impl Default for GatewaySettings {
@@ -557,6 +567,9 @@ impl Default for GatewaySettings {
             model_aliases: HashMap::new(),
             strip_free_suffix: false,
             log_file_path: String::new(),
+            warp_enabled: false,
+            warp_pool_size: default_warp_pool_size(),
+            warp_socks_udp_relay: String::new(),
         }
     }
 }
@@ -668,28 +681,29 @@ pub struct ModelOverride {
     pub updated_at: i64,
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn sticky_round_robin_holds_each_candidate_for_sticky_requests() {
-        let offsets: Vec<usize> = (0..8)
-            .map(|i| sticky_round_robin_offset(i, 4, 2))
-            .collect();
+        let offsets: Vec<usize> = (0..8).map(|i| sticky_round_robin_offset(i, 4, 2)).collect();
         assert_eq!(offsets, vec![0, 0, 1, 1, 2, 2, 3, 3]);
 
-        let single: Vec<usize> = (0..4)
-            .map(|i| sticky_round_robin_offset(i, 4, 1))
-            .collect();
+        let single: Vec<usize> = (0..4).map(|i| sticky_round_robin_offset(i, 4, 1)).collect();
         assert_eq!(single, vec![0, 1, 2, 3]);
     }
 
     #[test]
     fn sticky_requests_are_clamped_and_zero_length_is_safe() {
-        assert_eq!(normalize_routing_sticky_requests(0), MIN_ROUTING_STICKY_REQUESTS);
-        assert_eq!(normalize_routing_sticky_requests(99_999), MAX_ROUTING_STICKY_REQUESTS);
+        assert_eq!(
+            normalize_routing_sticky_requests(0),
+            MIN_ROUTING_STICKY_REQUESTS
+        );
+        assert_eq!(
+            normalize_routing_sticky_requests(99_999),
+            MAX_ROUTING_STICKY_REQUESTS
+        );
         assert_eq!(sticky_round_robin_offset(7, 0, 3), 0);
     }
 }

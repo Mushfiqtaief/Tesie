@@ -2,7 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD;
 use rand::RngCore;
 use serde_json::{Value, json};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -26,7 +26,9 @@ pub const CLOUDFLARE_IPV6_BASE32: [&str; 14] = [
 pub const PREFIXES_PER_BASE32: usize = 512;
 pub const DEFAULT_CANONICAL_EDGE: &str = "2606:4700:10::ac42:ad95";
 pub const DOH_URL: &str = "https://1.1.1.1/dns-query?name=opencode.ai&type=AAAA";
-pub const WARP_REG_URL: &str = "https://api.cloudflareclient.com/v0a3947/reg";
+pub const WARP_REG_URL: &str = "https://api.cloudflareclient.com/v0a5641/reg";
+pub const WARP_CLIENT_VERSION: &str = "a-6.38.9-5641";
+pub const WARP_USER_AGENT: &str = "1.1.1.1/6.38.9-5641 (Android 16.0.0)";
 pub const COOLDOWN_SECONDS: u64 = 75;
 pub const MAX_HOP_TRIES: usize = 12;
 pub const BLACKLIST_MAX: usize = 8192;
@@ -57,6 +59,7 @@ pub struct WarpEndpoint {
     pub private_key: String,
     pub public_key: String,
     pub endpoint_host: String,
+    pub endpoint_port: u16,
     pub endpoint_public_key: String,
     pub ipv6: String,
     pub client_id: String,
@@ -70,7 +73,7 @@ impl WarpEndpoint {
         obj.insert("name".into(), json!(self.name));
         obj.insert("type".into(), json!("wireguard"));
         obj.insert("server".into(), json!(self.endpoint_host));
-        obj.insert("port".into(), json!(2408));
+        obj.insert("port".into(), json!(self.endpoint_port));
         obj.insert("ipv6".into(), json!(self.ipv6));
         obj.insert("private-key".into(), json!(self.private_key));
         obj.insert("public-key".into(), json!(self.endpoint_public_key));
@@ -409,37 +412,14 @@ impl Default for WarpPoolConfig {
 fn random_x25519_keypair() -> (StaticSecret, String, String) {
     let mut seed = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut seed);
+    seed[0] &= 248;
+    seed[31] &= 127;
+    seed[31] |= 64;
     let secret = StaticSecret::from(seed);
     let public = PublicKey::from(&secret);
     let private_b64 = STANDARD.encode(secret.to_bytes());
     let public_b64 = STANDARD.encode(public.as_bytes());
     (secret, private_b64, public_b64)
-}
-
-fn random_uuid_v4() -> String {
-    let mut b = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut b);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0],
-        b[1],
-        b[2],
-        b[3],
-        b[4],
-        b[5],
-        b[6],
-        b[7],
-        b[8],
-        b[9],
-        b[10],
-        b[11],
-        b[12],
-        b[13],
-        b[14],
-        b[15]
-    )
 }
 
 /// Registers one anonymous Cloudflare WARP endpoint and returns a mihomo wireguard
@@ -450,22 +430,27 @@ pub async fn register_warp_endpoint(
     timeout_ms: u64,
 ) -> Result<WarpEndpoint, String> {
     let (_, private_key, public_key) = random_x25519_keypair();
-    let install_id = random_uuid_v4();
-    let fcm_token = format!("{:a>140}", URL_SAFE_NO_PAD.encode(random_hex(32)));
+    let tos = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let payload = json!({
+        "fcm_token": "",
+        "install_id": "",
         "key": public_key,
-        "install_id": install_id,
-        "fcm_token": fcm_token,
-        "tos": chrono_like_now_secs(),
-        "type": "ios",
         "locale": "en_US",
+        "model": "PC",
+        "tos": tos,
+        "serial_number": "",
+        "os_version": "16.0.0",
+        "key_type": "curve25519",
+        "tunnel_type": "wireguard",
     });
     let resp = tokio::time::timeout(
         std::time::Duration::from_millis(timeout_ms),
         client
             .post(WARP_REG_URL)
             .header("Content-Type", "application/json; charset=UTF-8")
-            .header("User-Agent", "go-warp/1.0")
+            .header("User-Agent", WARP_USER_AGENT)
+            .header("CF-Client-Version", WARP_CLIENT_VERSION)
+            .header("Connection", "Keep-Alive")
             .json(&payload)
             .send(),
     )
@@ -473,7 +458,10 @@ pub async fn register_warp_endpoint(
     .map_err(|_| "WARP registration timed out".to_string())?
     .map_err(|e| format!("WARP registration request failed: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("WARP registration returned {}", resp.status()));
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(240).collect();
+        return Err(format!("WARP registration returned {status}: {snippet}"));
     }
     let body: Value = resp
         .json()
@@ -482,11 +470,34 @@ pub async fn register_warp_endpoint(
     let peer = body
         .pointer("/config/peers/0")
         .ok_or("WARP response missing peer")?;
-    let endpoint_host = peer
+    let raw_endpoint = peer
         .pointer("/endpoint/host")
         .and_then(Value::as_str)
-        .ok_or("WARP response missing endpoint host")?
-        .to_string();
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            peer.pointer("/endpoint/v4")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            peer.pointer("/endpoint/v6")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .ok_or("WARP response missing endpoint host")?;
+    let (endpoint_host, host_port) = match raw_endpoint.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() && !h.contains(':') => (
+            h.trim_matches(['[', ']']).to_string(),
+            p.parse::<u16>().ok(),
+        ),
+        _ => (raw_endpoint.trim_matches(['[', ']']).to_string(), None),
+    };
+    let endpoint_port = peer
+        .pointer("/endpoint/ports/0")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .or(host_port)
+        .unwrap_or(2408);
     let endpoint_public_key = peer
         .pointer("/endpoint/public_key")
         .and_then(Value::as_str)
@@ -504,7 +515,9 @@ pub async fn register_warp_endpoint(
         return Err("WARP returned an invalid IPv6 address".into());
     }
     let client_id = body
-        .get("client_id")
+        .pointer("/config/client_id")
+        .or_else(|| body.get("id"))
+        .or_else(|| body.get("client_id"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
@@ -518,19 +531,13 @@ pub async fn register_warp_endpoint(
         private_key,
         public_key,
         endpoint_host,
+        endpoint_port,
         endpoint_public_key,
         ipv6,
         client_id,
         access_token,
         dialer_proxy: None,
     })
-}
-
-fn chrono_like_now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 fn parse_socks_udp_relay(raw: &str) -> Option<(String, u16)> {
@@ -606,68 +613,192 @@ pub fn set_cached_warp_outbounds(outbounds: Vec<Value>) {
     }
 }
 
-/// Boots the anonymous WARP IPv6 rotating pool from environment variables:
-/// `TESIE_WARP_ENABLED`, `TESIE_WARP_POOL_SIZE`, `TESIE_WARP_SOCKS_UDP_RELAY`.
-/// The UDP relay fallback routes WARP's UDP handshake through a SOCKS5 node on
-/// hosts without native public IPv6 (matching `warp.socks_udp`).
-pub async fn bootstrap_warp_pool_from_env(store: &tesie_store::Store) {
-    let enabled = std::env::var("TESIE_WARP_ENABLED")
-        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-        .unwrap_or(false);
-    if !enabled {
-        return;
-    }
-    let existing = store.proxies().list_proxies().await.unwrap_or_default();
-    let have_warp = existing.iter().any(|p| p.name.starts_with("WARP_IPV6_"));
-    let cached = cached_warp_outbounds();
-    if have_warp && !cached.is_empty() {
-        return;
-    }
-    let pool_size = std::env::var("TESIE_WARP_POOL_SIZE")
+/// Applies the configured anonymous WARP IPv6 pool to the proxy store.
+///
+/// Source of truth is the persisted `GatewaySettings` (`warp_enabled`,
+/// `warp_pool_size`, `warp_socks_udp_relay`); when a key was never saved, the
+/// `TESIE_WARP_ENABLED` / `TESIE_WARP_POOL_SIZE` / `TESIE_WARP_SOCKS_UDP_RELAY`
+/// environment variables provide the initial default.
+pub async fn sync_warp_pool(store: &tesie_store::Store) {
+    let raw_enabled = store
+        .settings()
+        .get_raw("warp_enabled")
+        .await
         .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+        .flatten();
+    let enabled = match raw_enabled.as_deref() {
+        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"),
+        None => std::env::var("TESIE_WARP_ENABLED")
+            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            .unwrap_or(false),
+    };
+    let pool_size = store
+        .settings()
+        .get_raw("warp_pool_size")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .or_else(|| {
+            std::env::var("TESIE_WARP_POOL_SIZE")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+        })
         .unwrap_or(4)
         .clamp(1, 32);
-    let cfg = WarpPoolConfig {
-        enabled: true,
-        pool_size,
-        stack_ipv6: true,
-        socks_udp_relay: std::env::var("TESIE_WARP_SOCKS_UDP_RELAY").ok(),
-    };
+    let relay_raw = store
+        .settings()
+        .get_raw("warp_socks_udp_relay")
+        .await
+        .ok()
+        .flatten()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("TESIE_WARP_SOCKS_UDP_RELAY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+    let relay = relay_raw.as_deref().and_then(parse_socks_udp_relay);
+
+    if raw_enabled.is_none() {
+        let _ = store
+            .settings()
+            .update_settings(tesie_store::settings::UpdateSettingsInput {
+                warp_enabled: Some(enabled),
+                warp_pool_size: Some(pool_size as i64),
+                warp_socks_udp_relay: relay_raw.clone(),
+                ..Default::default()
+            })
+            .await;
+    }
+    let relay_name = relay.as_ref().map(|_| "WARP_UDP_RELAY".to_string());
+
+    let proxies = store.proxies().list_proxies().await.unwrap_or_default();
+    let warp_nodes: Vec<_> = proxies
+        .iter()
+        .filter(|p| p.name.starts_with("WARP_IPV6_"))
+        .cloned()
+        .collect();
+
+    if !enabled {
+        for node in warp_nodes.iter().filter(|p| p.enabled) {
+            let _ = store.proxies().set_proxy_enabled(&node.name, false).await;
+        }
+        let _ = store
+            .proxies()
+            .set_proxy_enabled("WARP_UDP_RELAY", false)
+            .await;
+        set_cached_warp_outbounds(Vec::new());
+        return;
+    }
+
+    if let Some((host, port)) = &relay {
+        let outbound = json!({
+            "name": "WARP_UDP_RELAY",
+            "type": "socks5",
+            "server": host,
+            "port": port,
+            "udp": true,
+        });
+        let input = tesie_store::proxies::CreateProxyInput {
+            name: "WARP_UDP_RELAY".to_string(),
+            proxy_type: Some("socks5".to_string()),
+            raw_outbound_json: Some(outbound.to_string()),
+            ..Default::default()
+        };
+        let _ = store.proxies().upsert_proxy(input).await;
+    } else {
+        let _ = store
+            .proxies()
+            .set_proxy_enabled("WARP_UDP_RELAY", false)
+            .await;
+    }
+
+    let mut enabled_count = 0usize;
+    for node in &warp_nodes {
+        let Some(raw) = node.raw_outbound_json.as_deref() else {
+            continue;
+        };
+        let Ok(mut parsed) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let Some(obj) = parsed.as_object_mut() else {
+            continue;
+        };
+        let before = obj
+            .get("dialer-proxy")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        match &relay_name {
+            Some(name) => {
+                obj.insert("dialer-proxy".into(), json!(name));
+            }
+            None => {
+                obj.remove("dialer-proxy");
+            }
+        }
+        if before != relay_name
+            && let Ok(encoded) = serde_json::to_string(&parsed)
+        {
+            let _ = store
+                .proxies()
+                .update_proxy_raw_outbound(&node.name, &encoded)
+                .await;
+        }
+        if !node.enabled {
+            let _ = store.proxies().set_proxy_enabled(&node.name, true).await;
+        }
+        enabled_count += 1;
+    }
+
+    let need = pool_size.saturating_sub(enabled_count);
+    if need == 0 {
+        return;
+    }
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap_or_default();
-    let outbounds = ensure_warp_pool(&client, &cfg, 10_000).await;
-    if outbounds.is_empty() {
-        return;
-    }
-    for outbound in &outbounds {
-        let Some(name) = outbound.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        if name == "WARP_UDP_RELAY" {
+
+    let used_names: HashSet<String> = warp_nodes.iter().map(|p| p.name.clone()).collect();
+    let mut registered = 0usize;
+    for idx in 1..=32usize {
+        if registered >= need {
+            break;
+        }
+        let name = format!("WARP_IPV6_{idx}");
+        if used_names.contains(&name) {
             continue;
         }
-        let Some(ipv6) = outbound.get("ipv6").and_then(Value::as_str) else {
-            continue;
-        };
-        let input = tesie_store::proxies::CreateProxyInput {
-            name: name.to_string(),
-            proxy_type: Some("wireguard".to_string()),
-            raw_outbound_json: Some(outbound.to_string()),
-            ..Default::default()
-        };
-        match store.proxies().upsert_proxy(input).await {
-            Ok(_) => {
-                let _ = store.proxies().set_proxy_egress_ip(name, ipv6).await;
+        match register_warp_endpoint(&client, name.clone(), 10_000).await {
+            Ok(mut endpoint) => {
+                endpoint.dialer_proxy = relay_name.clone();
+                let outbound = endpoint.mihomo_outbound();
+                let input = tesie_store::proxies::CreateProxyInput {
+                    name: name.clone(),
+                    proxy_type: Some("wireguard".to_string()),
+                    raw_outbound_json: Some(outbound.to_string()),
+                    ..Default::default()
+                };
+                match store.proxies().upsert_proxy(input).await {
+                    Ok(_) => {
+                        let _ = store
+                            .proxies()
+                            .set_proxy_egress_ip(&name, &endpoint.ipv6)
+                            .await;
+                        registered += 1;
+                    }
+                    Err(err) => {
+                        tracing::warn!(name = %name, error = %err, "failed to register WARP proxy node");
+                    }
+                }
             }
             Err(err) => {
-                tracing::warn!(name = %name, error = %err, "failed to register WARP proxy node");
+                tracing::warn!(name = %name, error = %err, "WARP endpoint registration failed");
             }
         }
     }
-    set_cached_warp_outbounds(outbounds);
 }
 
 pub fn shared_hop_guard() -> Arc<Mutex<HopGuard>> {
@@ -772,6 +903,7 @@ mod tests {
             private_key: "priv".into(),
             public_key: "pub".into(),
             endpoint_host: "162.159.192.1".into(),
+            endpoint_port: 2408,
             endpoint_public_key: "peer".into(),
             ipv6: "2606:4700:110:8abc::1".into(),
             client_id: "cid".into(),
@@ -784,5 +916,6 @@ mod tests {
         assert_eq!(outbound["dialer-proxy"].as_str(), Some("WARP_UDP_RELAY"));
         assert_eq!(outbound["persistent-keepalive"].as_i64(), Some(15));
         assert_eq!(outbound["ip-version"].as_str(), Some("ipv4"));
+        assert_eq!(outbound["port"].as_i64(), Some(2408));
     }
 }

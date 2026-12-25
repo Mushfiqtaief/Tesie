@@ -833,3 +833,40 @@ async fn proxy_test_url_defaults_validates_and_resets() {
         .unwrap();
     assert_eq!(reset.proxy_test_url, "https://www.gstatic.com/generate_204");
 }
+
+#[tokio::test]
+async fn warp_settings_roundtrip_clamp_and_validate_relay() {
+    let store = Store::connect_in_memory().await.unwrap();
+    let initial = store.settings().get_settings().await.unwrap();
+    assert!(!initial.warp_enabled);
+    assert_eq!(initial.warp_pool_size, 4);
+    assert_eq!(initial.warp_socks_udp_relay, "");
+
+    let updated = store
+        .settings()
+        .update_settings(UpdateSettingsInput {
+            warp_enabled: Some(true),
+            warp_pool_size: Some(99),
+            warp_socks_udp_relay: Some("relay.internal:1080".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(updated.warp_enabled);
+    assert_eq!(updated.warp_pool_size, 32);
+    assert_eq!(updated.warp_socks_udp_relay, "relay.internal:1080");
+    assert_eq!(
+        store.settings().get_raw("warp_enabled").await.unwrap().as_deref(),
+        Some("true")
+    );
+
+    let err = store
+        .settings()
+        .update_settings(UpdateSettingsInput {
+            warp_socks_udp_relay: Some("relay-without-port".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("host:port"));
+}

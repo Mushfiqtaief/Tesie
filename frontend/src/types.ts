@@ -887,6 +887,9 @@ export interface GatewaySettings {
   model_aliases: Record<string, string>;
   strip_free_suffix: boolean;
   log_file_path: string;
+  warp_enabled: boolean;
+  warp_pool_size: number;
+  warp_socks_udp_relay: string;
 }
 
 export interface SettingsSystemInfo {

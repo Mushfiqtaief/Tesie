@@ -159,6 +159,12 @@ export const SettingsView = memo(function SettingsView({
   const [savingAliases, setSavingAliases] = useState(false);
   const [savingLogPath, setSavingLogPath] = useState(false);
 
+  // Unlimited egress (WARP IPv6)
+  const [warpEnabled, setWarpEnabled] = useState(false);
+  const [warpPoolSizeInput, setWarpPoolSizeInput] = useState("4");
+  const [warpSocksRelayInput, setWarpSocksRelayInput] = useState("");
+  const [savingWarp, setSavingWarp] = useState(false);
+
   const loadCacheStats = useCallback(async () => {
     try {
       const stats = await api.getCacheStats();
@@ -178,6 +184,9 @@ export const SettingsView = memo(function SettingsView({
       setModelAliasesInput(JSON.stringify(res.settings.model_aliases ?? {}, null, 2));
       setStripFreeSuffix(!!res.settings.strip_free_suffix);
       setLogFilePath(res.settings.log_file_path ?? "");
+      setWarpEnabled(!!res.settings.warp_enabled);
+      setWarpPoolSizeInput(String(res.settings.warp_pool_size ?? 4));
+      setWarpSocksRelayInput(res.settings.warp_socks_udp_relay ?? "");
       void loadCacheStats();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Failed to load Tesie settings", true);
@@ -607,6 +616,39 @@ export const SettingsView = memo(function SettingsView({
       onNotify(err instanceof Error ? err.message : "Failed to save log file path", true);
     } finally {
       setSavingLogPath(false);
+    }
+  }
+
+  async function handleSaveWarp(e: React.FormEvent) {
+    e.preventDefault();
+    const size = Math.max(1, Math.min(32, Math.round(Number(warpPoolSizeInput) || 4)));
+    const relay = warpSocksRelayInput.trim();
+    if (relay && !/^[^\s:]+:\d{1,5}$/.test(relay)) {
+      onNotify("UDP relay must be host:port (for example relay.internal:1080)", true);
+      return;
+    }
+    setWarpPoolSizeInput(String(size));
+    setSavingWarp(true);
+    try {
+      const updated = await api.updateFullSettings({
+        warp_enabled: warpEnabled,
+        warp_pool_size: size,
+        warp_socks_udp_relay: relay,
+      });
+      setData(updated);
+      setWarpEnabled(!!updated.settings.warp_enabled);
+      setWarpPoolSizeInput(String(updated.settings.warp_pool_size ?? size));
+      setWarpSocksRelayInput(updated.settings.warp_socks_udp_relay ?? "");
+      onNotify(
+        updated.settings.warp_enabled
+          ? `WARP pool saved (${updated.settings.warp_pool_size} IPv6 egresses)`
+          : "WARP pool disabled",
+      );
+      await onReloadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to save WARP settings", true);
+    } finally {
+      setSavingWarp(false);
     }
   }
 
@@ -1152,6 +1194,94 @@ export const SettingsView = memo(function SettingsView({
                 </div>
               )}
             </div>
+          </Card>
+
+          <Card
+            className="lg:col-span-12"
+            title="Unlimited Egress (WARP IPv6)"
+            subtitle="Anonymous WARP WireGuard pool with rotating /64 IPv6 egresses for free-tier models"
+            actions={
+              <StatusPill tone={data?.settings.warp_enabled ? "success" : "neutral"} dot>
+                {data?.settings.warp_enabled
+                  ? `${data.settings.warp_pool_size} egress${data.settings.warp_pool_size === 1 ? "" : "es"} active`
+                  : "Disabled"}
+              </StatusPill>
+            }
+          >
+            <form onSubmit={handleSaveWarp} className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-elevated)]/60 p-3.5">
+                <div className="min-w-0">
+                  <label
+                    htmlFor="warp-enabled-switch"
+                    className="block text-sm font-medium text-[var(--text-primary)] cursor-pointer"
+                  >
+                    Enable WARP IPv6 pool
+                  </label>
+                  <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                    Registers anonymous Cloudflare WARP endpoints as proxy nodes. Requires outbound
+                    UDP 2408 from the host. No TUN device or NET_ADMIN is needed.
+                  </p>
+                </div>
+                <ToggleSwitch
+                  id="warp-enabled-switch"
+                  label="Enable WARP IPv6 pool"
+                  checked={warpEnabled}
+                  onChange={setWarpEnabled}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="warp-pool-size"
+                    className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    Pool size (1–32 distinct /64 egresses)
+                  </label>
+                  <input
+                    id="warp-pool-size"
+                    type="number"
+                    min={1}
+                    max={32}
+                    value={warpPoolSizeInput}
+                    onChange={(e) => setWarpPoolSizeInput(e.target.value)}
+                    className={`${INPUT_CLASS} w-28 font-mono text-xs tabular-nums`}
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="warp-socks-relay"
+                    className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    SOCKS5 UDP relay (optional <code className="font-mono">host:port</code>)
+                  </label>
+                  <input
+                    id="warp-socks-relay"
+                    type="text"
+                    value={warpSocksRelayInput}
+                    onChange={(e) => setWarpSocksRelayInput(e.target.value)}
+                    placeholder="relay.internal:1080"
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} w-full font-mono text-xs`}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="flex items-start gap-2 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                  <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                  <span>
+                    Saving reloads TesieCore with the updated pool. Use the SOCKS5 relay only when
+                    the host cannot reach Cloudflare WARP directly over UDP.
+                  </span>
+                </p>
+                <Button type="submit" variant="primary" size="sm" disabled={savingWarp}>
+                  {savingWarp ? "Saving…" : "Save WARP Pool"}
+                </Button>
+              </div>
+            </form>
           </Card>
 
           <Card
