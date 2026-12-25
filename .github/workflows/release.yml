@@ -90,7 +90,11 @@ jobs:
       matrix:
         include:
           - label: macOS Apple Silicon (arm64)
-            os: macos-15
+            # Cross-compiled on the Intel runner: the macos-15 arm64 pool is
+            # frequently starved (job cancelled after a 15-min queue), while
+            # macos-15-intel schedules immediately. Xcode clang and Go both
+            # cross-build the arm64 slice cleanly.
+            os: macos-15-intel
             rust_target: aarch64-apple-darwin
             goos: darwin
             goarch: arm64
