@@ -83,9 +83,15 @@ impl WarpEndpoint {
         obj.insert("mtu".into(), json!(1280));
         obj.insert("persistent-keepalive".into(), json!(15));
         // WARP should egress over its own IPv6 /64: the tunnel only carries the
-        // IPv6 local address (mihomo emits `allowed_ip=::/0`), so IPv4 dials have
-        // no route. Force AAAA resolution for the inner target.
-        obj.insert("ip-version".into(), json!("ipv6"));
+        // IPv6 local address (mihomo emits `allowed_ip=::/0`), so the INNER
+        // target must resolve to AAAA.
+        //
+        // `ipv6-prefer` (not `ipv6`): mihomo maps `ipv6` to an IPv6-only dialer
+        // (`network=6`), which also governs the OUTER WireGuard UDP transport to
+        // Cloudflare's edge — so it fails with `dns resolve failed: ip version
+        // error` on IPv4-only hosts. `ipv6-prefer` keeps the AAAA preference for
+        // the target while still allowing the edge connection over IPv4.
+        obj.insert("ip-version".into(), json!("ipv6-prefer"));
         if let Some(relay) = self.dialer_proxy.as_deref() {
             obj.insert("dialer-proxy".into(), json!(relay));
         }
@@ -798,8 +804,12 @@ pub fn set_cached_warp_outbounds(outbounds: Vec<Value>) {
 /// without a full re-registration.
 async fn repair_stored_warp_outbound(obj: &mut serde_json::Map<String, Value>) -> bool {
     let mut dirty = false;
-    if obj.get("ip-version").and_then(Value::as_str) != Some("ipv6") {
-        obj.insert("ip-version".into(), json!("ipv6"));
+    // Migrate the IPv6-only dialer written by earlier builds: it broke every
+    // node on IPv4-only hosts (`ip version error` while resolving/dialling the
+    // WARP edge), because `ip-version` also drives the outer WireGuard
+    // transport. `ipv6-prefer` keeps the inner AAAA preference.
+    if obj.get("ip-version").and_then(Value::as_str) != Some("ipv6-prefer") {
+        obj.insert("ip-version".into(), json!("ipv6-prefer"));
         dirty = true;
     }
     let server = obj
@@ -808,16 +818,22 @@ async fn repair_stored_warp_outbound(obj: &mut serde_json::Map<String, Value>) -
         .unwrap_or("")
         .to_string();
     if !server.is_empty() && server.parse::<std::net::IpAddr>().is_err() {
+        // A hostname edge forces a DNS lookup on the connect path; collapse it
+        // to a literal at sync time. Prefer IPv4 (works for both IPv4-only and
+        // dual-stack hosts), fall back to IPv6 when only AAAA exists.
         let resolved = tokio::net::lookup_host((server.as_str(), 2408))
             .await
             .ok()
             .and_then(|addrs| {
-                addrs
-                    .filter_map(|addr| match addr.ip() {
-                        std::net::IpAddr::V4(ip) => Some(ip.to_string()),
-                        std::net::IpAddr::V6(_) => None,
-                    })
-                    .next()
+                let mut v6 = None;
+                for addr in addrs {
+                    match addr.ip() {
+                        std::net::IpAddr::V4(ip) => return Some(ip.to_string()),
+                        std::net::IpAddr::V6(ip) if v6.is_none() => v6 = Some(ip.to_string()),
+                        std::net::IpAddr::V6(_) => {}
+                    }
+                }
+                v6
             });
         if let Some(ip) = resolved {
             obj.insert("server".into(), json!(ip));
@@ -1310,7 +1326,9 @@ mod tests {
         assert!(outbound.get("ip").is_none());
         assert_eq!(outbound["dialer-proxy"].as_str(), Some("WARP_UDP_RELAY"));
         assert_eq!(outbound["persistent-keepalive"].as_i64(), Some(15));
-        assert_eq!(outbound["ip-version"].as_str(), Some("ipv6"));
+        // IPv6-prefer, never IPv6-only: the outer WireGuard transport must
+        // still be able to dial Cloudflare's edge over IPv4.
+        assert_eq!(outbound["ip-version"].as_str(), Some("ipv6-prefer"));
         assert_eq!(outbound["port"].as_i64(), Some(2408));
     }
 
