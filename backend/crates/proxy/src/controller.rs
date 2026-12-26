@@ -910,8 +910,10 @@ impl MihomoController {
     pub async fn reload_from_store(&self, store: &Store) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
         // Sync the WARP pool BEFORE reading nodes: newly registered endpoints must
-        // land in the same config we are about to push to TesieCore.
-        crate::unlimited::sync_warp_pool(store).await;
+        // land in the same config we are about to push to TesieCore. The cached
+        // variant reuses the last completed sync when the WARP settings are
+        // unchanged and the pool is still complete (full sync otherwise).
+        crate::unlimited::sync_warp_pool_cached(store).await;
         let nodes = store.proxies().list_proxies().await?;
         let configured_url = store
             .settings()

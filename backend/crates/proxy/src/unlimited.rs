@@ -1380,6 +1380,127 @@ async fn repair_stored_warp_outbound(
 /// `warp_pool_size`, `warp_socks_udp_relay`); when a key was never saved, the
 /// `TESIE_WARP_ENABLED` / `TESIE_WARP_POOL_SIZE` / `TESIE_WARP_SOCKS_UDP_RELAY`
 /// environment variables provide the initial default.
+/// Effective WARP pool configuration as resolved from the store (settings
+/// rows win; env vars seed absent rows). Used as the identity key for
+/// [`sync_warp_pool_cached`]'s pool-reuse fast path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarpPoolSettings {
+    pub enabled: bool,
+    pub pool_size: usize,
+    pub relay: Option<String>,
+}
+
+/// Reads the effective WARP settings exactly as `sync_warp_pool` resolves
+/// them, without performing the one-time env-seed write-back.
+async fn read_warp_pool_settings(store: &tesie_store::Store) -> WarpPoolSettings {
+    let raw_enabled = store
+        .settings()
+        .get_raw("warp_enabled")
+        .await
+        .ok()
+        .flatten();
+    let enabled = match raw_enabled.as_deref() {
+        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"),
+        None => std::env::var("TESIE_WARP_ENABLED")
+            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            .unwrap_or(false),
+    };
+    let pool_size = store
+        .settings()
+        .get_raw("warp_pool_size")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .or_else(|| {
+            std::env::var("TESIE_WARP_POOL_SIZE")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+        })
+        .unwrap_or(4)
+        .clamp(
+            tesie_core::MIN_WARP_POOL_SIZE as usize,
+            tesie_core::MAX_WARP_POOL_SIZE,
+        );
+    let relay_raw = store
+        .settings()
+        .get_raw("warp_socks_udp_relay")
+        .await
+        .ok()
+        .flatten()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("TESIE_WARP_SOCKS_UDP_RELAY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+    WarpPoolSettings {
+        enabled,
+        pool_size,
+        relay: relay_raw,
+    }
+}
+
+/// Last pool identity a full sync completed for (process-wide, no TTL): the
+/// cached reload path compares against it instead of re-running the whole
+/// sync — the Tesie analogue of reusing an unchanged WARP pool object.
+static LAST_WARP_SYNC: std::sync::OnceLock<Mutex<Option<WarpPoolSettings>>> =
+    std::sync::OnceLock::new();
+
+fn last_warp_sync_settings() -> Option<WarpPoolSettings> {
+    LAST_WARP_SYNC
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+fn note_warp_sync_settings(settings: WarpPoolSettings) {
+    if let Ok(mut g) = LAST_WARP_SYNC.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(settings);
+    }
+}
+
+/// Cheap pool-completeness check for the cached path: every
+/// `WARP_IPV6_1..=pool_size` node exists and is enabled (one list read).
+fn warp_pool_complete(nodes: &[tesie_core::ProxyNode], pool_size: usize) -> bool {
+    if pool_size == 0 {
+        return true;
+    }
+    let mut present = vec![false; pool_size + 1];
+    for node in nodes {
+        if let Some(index) = warp_node_index(&node.name)
+            && index <= pool_size
+            && node.enabled
+        {
+            present[index] = true;
+        }
+    }
+    present.iter().skip(1).all(|&p| p)
+}
+
+/// Reload-path sync: skips the full [`sync_warp_pool`] when the effective
+/// `(enabled, pool_size, relay)` matches the last completed sync AND the
+/// pool is still complete in the store — mirroring "reuse the pool object
+/// when size|stack|source is unchanged". Any drift (settings change, node
+/// deleted/disabled externally, deficit) falls through to the full sync,
+/// which still performs deficit-only registration. The admin settings path
+/// keeps calling `sync_warp_pool` directly (uncached).
+pub async fn sync_warp_pool_cached(store: &tesie_store::Store) {
+    let settings = read_warp_pool_settings(store).await;
+    if last_warp_sync_settings().as_ref() == Some(&settings) {
+        if !settings.enabled {
+            return;
+        }
+        let nodes = store.proxies().list_proxies().await.unwrap_or_default();
+        if warp_pool_complete(&nodes, settings.pool_size) {
+            return;
+        }
+    }
+    sync_warp_pool(store).await;
+    note_warp_sync_settings(settings);
+}
+
 pub async fn sync_warp_pool(store: &tesie_store::Store) {
     load_egress_cooling(store).await;
     let raw_enabled = store
@@ -2122,6 +2243,52 @@ mod tests {
             endpoint_last_good_block(&node).as_deref(),
             Some("162.159.193.0/24")
         );
+    }
+
+    #[test]
+    fn warp_pool_complete_requires_every_index_enabled() {
+        let node = |name: &str, enabled: bool| tesie_core::ProxyNode {
+            id: name.to_string(),
+            name: name.to_string(),
+            proxy_type: "wireguard".to_string(),
+            ip: None,
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            latency_ms: None,
+            alive: true,
+            proxy_url: None,
+            raw_outbound_json: None,
+            is_direct: false,
+            enabled,
+            egress_ip: None,
+            last_delay_ms: None,
+            last_probed_at: None,
+            consecutive_failures: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert!(warp_pool_complete(&[], 0));
+        assert!(warp_pool_complete(
+            &[node("WARP_IPV6_1", true), node("WARP_IPV6_2", true)],
+            2
+        ));
+        // Missing index, disabled node, or non-WARP name breaks completeness.
+        assert!(!warp_pool_complete(&[node("WARP_IPV6_1", true)], 2));
+        assert!(!warp_pool_complete(
+            &[node("WARP_IPV6_1", true), node("WARP_IPV6_2", false)],
+            2
+        ));
+        assert!(!warp_pool_complete(
+            &[node("WARP_IPV6_1", true), node("WARP_UDP_RELAY", true)],
+            2
+        ));
+        // Index 0 and oversized indices never count.
+        assert!(!warp_pool_complete(
+            &[node("WARP_IPV6_0", true), node("WARP_IPV6_3", true)],
+            2
+        ));
     }
 
     #[test]
