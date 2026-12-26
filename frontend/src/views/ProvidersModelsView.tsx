@@ -2267,7 +2267,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
         {codexConnectModal}
         {freebuffConnectModal}
         {freecodeConnectModal}
-        {freecodeConnectModal}
       </>
     );
   }
@@ -4611,6 +4610,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
       {openAiKeyModal}
       {codexConnectModal}
         {freebuffConnectModal}
+        {freecodeConnectModal}
       {(() => {
         const spec = editingModelSpec;
         const slug = spec && spec.includes("/") ? spec.slice(spec.indexOf("/") + 1) : spec;
