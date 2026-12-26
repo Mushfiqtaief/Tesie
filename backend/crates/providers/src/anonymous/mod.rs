@@ -7,8 +7,8 @@ use futures::{Stream, StreamExt};
 use rand::seq::SliceRandom;
 use serde_json::{json, Value};
 use tesie_core::{
-    display_name_for_model, normalize_routing_strategy, ParsedModel, ProviderKind, Result,
-    TesRouteError, UsageLogInput, WireFormat,
+    display_name_for_model, normalize_routing_strategy, IpCandidate, ParsedModel, ProviderKind,
+    Result, TesRouteError, UsageLogInput, WireFormat,
 };
 use tesie_proxy::unlimited::{is_quota_wall, shared_hop_guard};
 use tesie_proxy::{MihomoController, RelayRequest};
@@ -101,6 +101,30 @@ impl AnonymousEngine {
                 hops,
                 "Anonymous quota wall; rotated unlimited lane identity"
             );
+        }
+    }
+
+    /// Retires a quota-walled WARP node (disable + egress-block cooling) and
+    /// schedules a background pool refill so a fresh exit replaces it without
+    /// blocking this request. No-op for non-WARP proxies. Mirrors the
+    /// OpenCode lane's `retire_warp_if_needed`.
+    async fn retire_warp_if_needed(&self, candidate: &IpCandidate, cooldown_ms: i64) {
+        let egress = candidate
+            .proxy
+            .egress_ip
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(candidate.proxy.ip.as_deref());
+        if tesie_proxy::unlimited::retire_warp_node(
+            &self.store,
+            &candidate.proxy.name,
+            egress,
+            cooldown_ms,
+        )
+        .await
+        {
+            self.mihomo.mark_proxy_unhealthy(&candidate.proxy.name, now_ms());
+            self.mihomo.request_background_reload(&self.store);
         }
     }
 
@@ -384,6 +408,11 @@ impl AnonymousEngine {
                     )
                     .await;
 
+                // WARP exits are disposable: retire the spent node and mint a
+                // replacement in the background instead of cooling this exit.
+                self.retire_warp_if_needed(&candidate, retry_after_sec * 1000)
+                    .await;
+
                 warn!(
                     provider = self.spec.provider_id,
                     proxy = %candidate.proxy.name,
@@ -577,6 +606,11 @@ impl AnonymousEngine {
                                 self.spec.max_requests,
                                 now_ms(),
                             )
+                            .await;
+                        // WARP exits are disposable: retire the spent node and
+                        // mint a replacement in the background instead of
+                        // cooling this exit.
+                        self.retire_warp_if_needed(&candidate, retry_after * 1000)
                             .await;
                         retry_after
                     } else {
