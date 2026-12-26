@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use chrono::DateTime;
 use rand::RngCore;
@@ -34,8 +34,117 @@ static BOOT_NONCE: LazyLock<[u8; 16]> = LazyLock::new(|| {
 static SESSION_CLOCK: Mutex<(u64, u32)> = Mutex::new((0, 0));
 static UPSTREAM_CLOCK_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
 
-pub const OPENCODE_V2_UA: &str = "opencode/latest/2.5.1/cli";
+/// Baseline OpenCode 2.x CLI release claimed on the v2 lanes when the live
+/// updater cannot be reached (Go `v2ClientVersion` in `internal/httpx`).
+/// `opencode_v2_ua()` refreshes it from the npm updater at most once every
+/// 6 hours; `OPENCODE_V2_UA` stays the compile-time baseline.
+pub const OPENCODE_V2_VERSION_BASELINE: &str = "2.6.4";
+pub const OPENCODE_V2_UA: &str = "opencode/latest/2.6.4/cli";
 pub const OPENCODE_CLIENT: &str = "cli";
+
+const OPENCODE_LATEST_VERSION_URL: &str = "https://opencode.ai/update/api/latest/cli/npm";
+const OPENCODE_VERSION_REFRESH_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
+
+static V2_UA_CACHE: OnceLock<Mutex<(String, Option<i64>)>> = OnceLock::new();
+static V2_UA_FETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn v2_ua_cache() -> &'static Mutex<(String, Option<i64>)> {
+    V2_UA_CACHE.get_or_init(|| Mutex::new((OPENCODE_V2_VERSION_BASELINE.to_string(), None)))
+}
+
+fn live_version_fetch_disabled() -> bool {
+    std::env::var("OPENCODE_LATEST_VERSION")
+        .is_ok_and(|v| v.trim() == "0")
+}
+
+fn parse_semver_triple(s: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = s.trim().split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next()?.parse().ok()?;
+    let patch: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Monotonic semver compare (Go `semverAtLeast`): true when `a >= b`.
+fn semver_at_least(a: &str, b: &str) -> bool {
+    match (parse_semver_triple(a), parse_semver_triple(b)) {
+        (Some(x), Some(y)) => x >= y,
+        _ => false,
+    }
+}
+
+/// Detached fetch of OpenCode's CLI updater (Go `RefreshV2ClientVersion`
+/// network leg): 3s timeout, `?current=<cached>` query, version adopted only
+/// when it is a well-formed semver at least the baseline. Runs on a
+/// `std::thread` with a throwaway current-thread tokio runtime so no caller
+/// (request path, tests) ever blocks on it.
+fn spawn_v2_version_fetch() {
+    if V2_UA_FETCH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let fetched = (|| -> Option<String> {
+            let current = v2_ua_cache().lock().unwrap().0.clone();
+            let url = format!("{OPENCODE_LATEST_VERSION_URL}?current={current}");
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .ok()?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            let version = rt.block_on(async {
+                let resp = client.get(&url).send().await.ok()?;
+                let payload: Value = resp.json().await.ok()?;
+                payload.get("version").and_then(Value::as_str).map(str::trim).map(str::to_string)
+            })?;
+            if parse_semver_triple(&version).is_some()
+                && semver_at_least(&version, OPENCODE_V2_VERSION_BASELINE)
+            {
+                Some(version)
+            } else {
+                None
+            }
+        })();
+        {
+            let mut guard = v2_ua_cache().lock().unwrap();
+            if let Some(version) = fetched
+                && semver_at_least(&version, &guard.0)
+            {
+                guard.0 = version;
+            }
+            guard.1 = Some(upstream_now_ms());
+        }
+        V2_UA_FETCH_IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+}
+
+/// The live OpenCode 2.x CLI User-Agent (`opencode/latest/<version>/cli`).
+///
+/// Lazily spawns a detached fetch on first use (and again once the 6h cache
+/// expires), returning the cached version immediately — failures keep the
+/// baseline. `OPENCODE_LATEST_VERSION=0` disables fetching entirely.
+/// NOTE for the executor track: `OPENCODE_V2_UA` remains the const baseline;
+/// switch UA emission to this fn to claim the live version.
+pub fn opencode_v2_ua() -> String {
+    let cache = v2_ua_cache();
+    let (version, due) = {
+        let guard = cache.lock().unwrap();
+        let due = !live_version_fetch_disabled()
+            && guard.1.is_none_or(|checked| {
+                upstream_now_ms().saturating_sub(checked) >= OPENCODE_VERSION_REFRESH_INTERVAL_MS
+            });
+        (guard.0.clone(), due)
+    };
+    if due {
+        spawn_v2_version_fetch();
+    }
+    format!("opencode/latest/{version}/cli")
+}
 
 const ROTATED_PROJECT_LIMIT: usize = 1024;
 static ROTATED_PROJECTS: LazyLock<Mutex<(HashMap<String, String>, VecDeque<String>)>> =
@@ -470,7 +579,12 @@ mod tests {
             assert!(is_valid_v2_project_id(&pid), "invalid project id: {pid}");
         }
         assert!(has_valid_opencode_v2_ua(OPENCODE_V2_UA));
+        assert!(has_valid_opencode_v2_ua(&opencode_v2_ua()));
         assert!(!has_valid_opencode_v2_ua("opencode/1.18.31"));
+        assert!(semver_at_least("2.7.0", "2.6.4"));
+        assert!(semver_at_least("2.6.4", "2.6.4"));
+        assert!(!semver_at_least("2.5.9", "2.6.4"));
+        assert!(!semver_at_least("not-a-version", "2.6.4"));
     }
 
     #[test]

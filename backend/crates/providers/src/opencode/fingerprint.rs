@@ -16,14 +16,32 @@ pub type ToolRenameMap = HashMap<String, String>;
 const OPENCODE_PROMPT_V2: &str = include_str!("opencode_prompt_v2.txt");
 const OPENCODE_TOOLS_V2_JSON: &str = include_str!("opencode_tools.json");
 
-const OPENCODE_PROMPT_MARKER: &str = "You are opencode, an interactive CLI tool";
-const OPENCODE_SKILLS_BLOCK: &str = r#"Skills provide specialized instructions and workflows for specific tasks.
+/// Markers identifying a body that already carries an official CLI system
+/// prompt, so a client that sends it itself is left alone (Go
+/// `opencodePromptMarkers`): one per generation, since the two prompts share
+/// no opening sentence.
+const OPENCODE_PROMPT_MARKERS: [&str; 2] = [
+    "You are opencode, an interactive CLI tool",
+    "You are an AI agent running in OpenCode",
+];
+/// Substituted with the tool guidance lines for the tools the shape appends
+/// (Go `opencodeToolGuidanceMarker`).
+const OPENCODE_TOOL_GUIDANCE_MARKER: &str = "${OPENCODE_TOOL_GUIDANCE}";
+/// The 2.x skill listing (Go `opencodeV2Skills`): keyed by id, no location,
+/// two built-in skills, and a directly invoked skill needs no second call.
+const OPENCODE_V2_SKILLS_BLOCK: &str = r#"Skills provide specialized instructions and workflows for specific tasks.
 Use the skill tool to load a skill when a task matches its description.
+The user may also invoke a skill directly. When that happens, its instructions appear in the conversation as a <skill_content> block, the same shape the skill tool returns. A skill that is already present this way does not need to be invoked again.
 <available_skills>
   <skill>
-    <name>customize-opencode</name>
-    <description>Use ONLY when the user is editing or creating opencode's own configuration: opencode.json, opencode.jsonc, files under .opencode/, or files under ~/.config/opencode/. Also use when creating or fixing opencode agents, subagents, skills, plugins, MCP servers, or permission rules. Do not use for the user's own application code, or for any project that is not configuring opencode itself.</description>
-    <location>&lt;built-in&gt;</location>
+    <id>opencode</id>
+    <name>OpenCode</name>
+    <description>Use this skill for any question about OpenCode itself, including how OpenCode works, using or configuring it, migrating from V1 to V2, troubleshooting it, developing plugins or integrations, using the OpenCode SDK, clients, server, or API, and contributing to the OpenCode codebase. Also use it for OpenCode agents, commands, skills, tools, permissions, MCP servers, providers, models, themes, keybinds, formatters, the CLI, TUI, desktop app, and web app.</description>
+  </skill>
+  <skill>
+    <id>report</id>
+    <name>Report</name>
+    <description>Use when the user wants to report an opencode issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI.</description>
   </skill>
 </available_skills>"#;
 
@@ -95,57 +113,88 @@ fn v2_shell_description(base: &str, platform: &str) -> String {
     }
 }
 
-fn render_opencode_environment(model_id: &str) -> String {
-    let api_model = model_id
-        .trim()
-        .strip_prefix("opencode/")
-        .or_else(|| model_id.trim().strip_prefix("oc/"))
-        .unwrap_or(model_id.trim());
-    let clean_model = if api_model.is_empty() {
-        "unknown"
-    } else {
-        api_model
-    };
-    let dir = WORKSPACE_DIR.as_str();
-    let platform = host_platform();
+fn render_opencode_v2_date() -> String {
     let now_ts = upstream_now_ms();
-    let date_str = Utc
-        .timestamp_millis_opt(now_ts)
+    Utc.timestamp_millis_opt(now_ts)
         .earliest()
         .unwrap_or_else(Utc::now)
         .format("%a %b %d %Y")
-        .to_string();
+        .to_string()
+}
 
-    [
-        format!("You are powered by the model named {clean_model}. The exact model ID is opencode/{clean_model}"),
+/// The 2.x `<env>` block (Go `opencodeV2Environment`): the 2.x CLI no longer
+/// names the model or the date inside `<env>` (the date is its own
+/// instruction part), and the block points at the CLI's pre-created temp
+/// directory on Linux.
+fn render_opencode_v2_environment() -> String {
+    let dir = WORKSPACE_DIR.as_str();
+    let platform = host_platform();
+    let mut lines = vec![
         "Here is some useful information about the environment you are running in:".to_string(),
         "<env>".to_string(),
         format!("  Working directory: {dir}"),
         format!("  Workspace root folder: {dir}"),
         "  Is directory a git repo: yes".to_string(),
         format!("  Platform: {platform}"),
-        format!("  Today's date: {date_str}"),
-        "</env>".to_string(),
-    ]
-    .join("\n")
+    ];
+    if platform == "linux" {
+        lines.push(
+            "  Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access."
+                .to_string(),
+        );
+    }
+    lines.push("</env>".to_string());
+    lines.join("\n")
 }
 
-fn build_official_v2_system_prompt(model_id: &str) -> String {
+/// The lines the 2.x CLI substitutes for `${OPENCODE_TOOL_GUIDANCE}`, in its
+/// order, for the tools the shape appends (Go `opencodeV2ToolGuidance`).
+fn opencode_v2_tool_guidance() -> String {
+    let present = |name: &str| V2_OFFICIAL_TOOL_ORDER.contains(&name);
+    let mut lines: Vec<&str> = Vec::new();
+    if present("shell") {
+        lines.push("- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.");
+        lines.push("- Do not chain shell commands with separators like `echo \"====\";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.");
+    }
+    if present("write") {
+        lines.push("- Use the write tool to create files or completely replace their content. Prefer using the edit tool for targeted changes.");
+    }
+    if present("edit") {
+        lines.push("- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` must occur exactly once. If it occurs multiple times, include more surrounding context to make it unique or set `replaceAll` to true to replace every occurrence.");
+    }
+    lines.join("\n")
+}
+
+/// Assembles the full 2.x CLI system prompt (Go `opencodeSystemPrompt`
+/// v2 branch): base prompt (guidance substituted), then the instruction list
+/// — v2 skills, the date, and the `<env>` block — joined by blank lines.
+fn build_official_v2_system_prompt() -> String {
+    let base = OPENCODE_PROMPT_V2.replacen(
+        OPENCODE_TOOL_GUIDANCE_MARKER,
+        &opencode_v2_tool_guidance(),
+        1,
+    );
     format!(
-        "{OPENCODE_PROMPT_V2}{}\n{OPENCODE_SKILLS_BLOCK}",
-        render_opencode_environment(model_id)
+        "{base}\n{OPENCODE_V2_SKILLS_BLOCK}\n\nToday's date: {}\n\n{}",
+        render_opencode_v2_date(),
+        render_opencode_v2_environment()
     )
 }
 
 fn value_contains_prompt_marker(val: &Value) -> bool {
+    let contains_any = |s: &str| {
+        OPENCODE_PROMPT_MARKERS
+            .iter()
+            .any(|marker| s.contains(marker))
+    };
     if let Some(s) = val.as_str() {
-        return s.contains(OPENCODE_PROMPT_MARKER);
+        return contains_any(s);
     }
     if let Some(arr) = val.as_array() {
         return arr.iter().any(|b| {
             b.get("text")
                 .and_then(Value::as_str)
-                .is_some_and(|t| t.contains(OPENCODE_PROMPT_MARKER))
+                .is_some_and(contains_any)
         });
     }
     false
@@ -306,7 +355,8 @@ pub fn inject_official_v2_prompt(
     body: &mut Map<String, Value>,
     target_format: WireFormat,
 ) {
-    let official = build_official_v2_system_prompt(model_id);
+    let _ = model_id;
+    let official = build_official_v2_system_prompt();
 
     match target_format {
         WireFormat::OpenAiChat => {
@@ -1870,9 +1920,14 @@ mod tests {
         }
 
         let sys_content = body["messages"][0]["content"].as_str().unwrap();
-        assert!(sys_content.contains(OPENCODE_PROMPT_MARKER));
+        assert!(sys_content.contains(OPENCODE_PROMPT_MARKERS[1]));
         assert!(sys_content.contains("<env>"));
         assert!(sys_content.contains("<available_skills>"));
+        // The 2.x harness prompt: no 1.x "powered by" line, guidance
+        // substituted, prompt ends with the environment block.
+        assert!(!sys_content.contains("You are powered by the model named"));
+        assert!(!sys_content.contains(OPENCODE_TOOL_GUIDANCE_MARKER));
+        assert!(sys_content.ends_with("</env>"));
 
         let encoded = encode_opencode_body(&body, WireFormat::OpenAiChat).unwrap();
         let encoded_str = std::str::from_utf8(&encoded).unwrap();
@@ -2122,7 +2177,7 @@ mod tests {
         assert_eq!(input.len(), 2);
         assert_eq!(input[0]["role"].as_str(), Some("developer"));
         let harness = input[0]["content"].as_str().unwrap();
-        assert!(harness.contains(OPENCODE_PROMPT_MARKER));
+        assert!(harness.contains(OPENCODE_PROMPT_MARKERS[1]));
         assert!(harness.contains("Caller instructions"));
         assert!(harness.contains("Caller system text"));
         assert_eq!(input[1]["role"].as_str(), Some("user"));
