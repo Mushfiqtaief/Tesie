@@ -6,7 +6,7 @@ pub use cache_engine::*;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::State;
@@ -27,6 +27,29 @@ use aggregator::{drain_and_aggregate, sse_error_payload};
 use bridge::bridge_request_if_needed;
 
 static COMBO_RR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Settings-table key holding the JSON array of rotation groups (Track D).
+/// Read per-request through `Store::settings().get_raw`, so edits reload
+/// without a restart and no typed-settings migration is needed.
+const ROTATION_GROUPS_KEY: &str = "rotation_groups";
+
+/// In-memory rotation pause state (v1: deliberately not persisted).
+/// `paused_until_ms`: model -> pause expiry (epoch ms).
+/// `consecutive_failures`: model -> ordinary failure count since last success.
+#[derive(Debug, Default)]
+struct RotationState {
+    paused_until_ms: HashMap<String, i64>,
+    consecutive_failures: HashMap<String, u32>,
+}
+
+/// Process-wide rotation pause state shared across gateway clones.
+static ROTATION_STATE: std::sync::LazyLock<Mutex<RotationState>> =
+    std::sync::LazyLock::new(|| Mutex::new(RotationState::default()));
+
+const ROTATION_PAUSE_QUOTA_DEFAULT_MS: i64 = 60_000;
+const ROTATION_PAUSE_FAILURE_MS: i64 = 15_000;
+const ROTATION_FAILURE_THRESHOLD: u32 = 3;
+const ROTATION_MAX_PAUSE_MS: i64 = 3_600_000;
 
 #[derive(Clone)]
 pub struct GatewayState {
@@ -1126,6 +1149,14 @@ async fn handle_gateway_request_with_auth(
         }
     };
 
+    // The gateway serves a single completion; silently dropping n>1 would
+    // return fewer choices than the client asked for (maurerr opencode2api).
+    if source_format == WireFormat::OpenAiChat {
+        if let Err(err) = validate_n(&body) {
+            return error_to_response(&err);
+        }
+    }
+
     let Some(raw_model) = body
         .get("model")
         .and_then(Value::as_str)
@@ -1304,7 +1335,31 @@ async fn handle_gateway_request_with_auth(
         .await
         .unwrap_or_default();
 
-    let (provider_resp, resolved_combo_name) = if let Some(combo) = maybe_combo {
+    // Rotation groups (Track D): read the raw settings key per request so
+    // config reloads apply without a restart. A group shadows a direct model
+    // of the same name but loses to a Combo of the same name once the combo
+    // branch below has run its own walk. v1 skips the first-output gate
+    // (that needs executor support) and streaming chunks may carry the
+    // member model name; the response `model` field is rewritten below.
+    let rotation_group = load_rotation_group(&state, &raw_model).await;
+
+    let (provider_resp, resolved_combo_name, rotation_member_model) =
+        if let Some(group) = rotation_group.clone() {
+            match dispatch_rotation_group(
+                &state,
+                &body,
+                source_format,
+                &header_pairs,
+                &api_key_id,
+                &bridge_cfg,
+                &group,
+            )
+            .await
+            {
+                Ok((resp, member)) => (resp, None, Some(member)),
+                Err(err) => return error_to_response(&err),
+            }
+        } else if let Some(combo) = maybe_combo {
         if !combo.enabled {
             return error_to_response(&TesRouteError::BadRequest(format!(
                 "combo '{}' is currently disabled",
@@ -1362,7 +1417,7 @@ async fn handle_gateway_request_with_auth(
         }
 
         match success {
-            Some(r) => (r, Some(combo.name)),
+            Some(r) => (r, Some(combo.name), None),
             None => {
                 let err = last_err.unwrap_or_else(|| {
                     TesRouteError::Internal("all models in combo failed".into())
@@ -1395,15 +1450,19 @@ async fn handle_gateway_request_with_auth(
             })
             .await
         {
-            Ok(r) => (r, None),
+            Ok(r) => (r, None, None),
             Err(err) => return error_to_response(&err),
         }
-    };
+        };
 
     let provider_id = provider_resp.provider_id.clone();
     let proxy_name = provider_resp.proxy_name.clone();
     let egress_ip = provider_resp.egress_ip.clone();
     let model = provider_resp.model.clone();
+    // Rotation walk succeeded on a member model: clear its failure streak.
+    if let Some(member) = &rotation_member_model {
+        note_rotation_success(member);
+    }
 
     if ts_report.saved_tokens > 0 || ts_report.style_applied {
         let store_clone = state.store.clone();
@@ -1508,6 +1567,7 @@ async fn handle_gateway_request_with_auth(
             resolved_combo_name.as_deref(),
             ts_report.saved_tokens,
         );
+        attach_rotation_headers(resp.headers_mut(), rotation_group.as_ref(), &model);
         return resp;
     }
 
@@ -1543,6 +1603,13 @@ async fn handle_gateway_request_with_auth(
                     obj.insert("model".into(), Value::String(public_model.clone()));
                 }
             }
+            // Rotation alias echo (non-streaming only; v1 leaves streaming
+            // chunk model fields untouched).
+            if let Some(group) = &rotation_group
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("model".into(), Value::String(group.alias.clone()));
+            }
 
             let mut resp = (StatusCode::OK, Json(payload)).into_response();
             resp.headers_mut().insert(HeaderName::from_static("x-tesie-cache"), HeaderValue::from_static("MISS"));
@@ -1559,6 +1626,7 @@ async fn handle_gateway_request_with_auth(
                 resolved_combo_name.as_deref(),
                 ts_report.saved_tokens,
             );
+            attach_rotation_headers(resp.headers_mut(), rotation_group.as_ref(), &model);
             resp
         }
         Err(err) => error_to_response(&err),
@@ -1598,6 +1666,214 @@ fn attach_proxy_headers(
         && let Ok(val) = HeaderValue::from_str(&tokens_saved.to_string())
     {
         headers.insert(HeaderName::from_static("x-tesie-tokens-saved"), val);
+    }
+}
+
+/// Rejects `n != 1` chat completions (maurerr opencode2api behavior): the
+/// gateway serves a single completion, and silently dropping extra choices
+/// would return fewer than the client asked for.
+fn validate_n(body: &Value) -> std::result::Result<(), TesRouteError> {
+    if let Some(raw) = body.get("n")
+        && raw.as_f64() != Some(1.0)
+    {
+        return Err(TesRouteError::BadRequest(
+            "n must be 1; multiple choices are not supported".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn load_rotation_group(
+    state: &GatewayState,
+    raw_model: &str,
+) -> Option<tesie_core::RotationGroup> {
+    let groups = parse_rotation_groups(
+        state
+            .store
+            .settings()
+            .get_raw(ROTATION_GROUPS_KEY)
+            .await
+            .ok()
+            .flatten()
+            .as_deref(),
+    );
+    groups
+        .into_iter()
+        .find(|g| g.enabled && g.alias.eq_ignore_ascii_case(raw_model))
+}
+
+fn parse_rotation_groups(raw: Option<&str>) -> Vec<tesie_core::RotationGroup> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<tesie_core::RotationGroup>>(raw).unwrap_or_default()
+}
+
+fn is_rotation_paused(model: &str, now_ms: i64) -> bool {
+    let Ok(mut st) = ROTATION_STATE.lock() else {
+        return false;
+    };
+    match st.paused_until_ms.get(model) {
+        Some(&until) if now_ms < until => true,
+        Some(_) => {
+            st.paused_until_ms.remove(model);
+            false
+        }
+        None => false,
+    }
+}
+
+fn note_rotation_success(model: &str) {
+    if let Ok(mut st) = ROTATION_STATE.lock() {
+        st.consecutive_failures.remove(model);
+        st.paused_until_ms.remove(model);
+    }
+}
+
+fn note_rotation_failure(model: &str, err: &TesRouteError, now_ms: i64) {
+    let pause_ms = rotation_pause_ms(err);
+    let Ok(mut st) = ROTATION_STATE.lock() else {
+        return;
+    };
+    if pause_ms >= 0 {
+        let until = now_ms.saturating_add(pause_ms.min(ROTATION_MAX_PAUSE_MS));
+        st.paused_until_ms.insert(model.to_string(), until);
+        st.consecutive_failures.remove(model);
+        return;
+    }
+    let count = st
+        .consecutive_failures
+        .entry(model.to_string())
+        .or_insert(0);
+    *count = count.saturating_add(1);
+    if *count >= ROTATION_FAILURE_THRESHOLD {
+        let until = now_ms.saturating_add(ROTATION_PAUSE_FAILURE_MS);
+        st.paused_until_ms.insert(model.to_string(), until);
+        st.consecutive_failures.remove(model);
+    }
+}
+
+/// Pause length for a quota-flavored error, or `-1` for an ordinary failure.
+/// Quota errors pause immediately (Retry-After hint when the error carries
+/// one, else 60s); ordinary failures only count toward the 3-strike pause.
+fn rotation_pause_ms(err: &TesRouteError) -> i64 {
+    const QUOTA_MARKERS: &[&str] = &[
+        "insufficient_quota",
+        "quota",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "freeusagelimit",
+        "resource_exhausted",
+        "429",
+    ];
+    // Typed quota variants are quota by construction; `Upstream` must carry
+    // a textual quota marker. Kept in sync with the aggregator's quota-leak
+    // list so classification matches the wire mapping.
+    let hint_or_default = |secs: u64| -> i64 {
+        if secs > 0 {
+            (secs as i64).saturating_mul(1000)
+        } else {
+            ROTATION_PAUSE_QUOTA_DEFAULT_MS
+        }
+    };
+    let message = match err {
+        TesRouteError::ModelCoolingDown {
+            retry_after_secs, ..
+        } => return hint_or_default(*retry_after_secs),
+        TesRouteError::AllIpsRateLimited {
+            retry_after_secs, ..
+        } => return hint_or_default(*retry_after_secs),
+        TesRouteError::ModelQuotaExhausted(_) | TesRouteError::ApiKeyQuotaExceeded(_) => {
+            return ROTATION_PAUSE_QUOTA_DEFAULT_MS;
+        }
+        TesRouteError::Upstream { message, .. } => message.as_str(),
+        _ => return -1,
+    };
+    let lower = message.to_ascii_lowercase();
+    if !QUOTA_MARKERS.iter().any(|m| lower.contains(m)) {
+        return -1;
+    }
+    ROTATION_PAUSE_QUOTA_DEFAULT_MS
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_rotation_group(
+    state: &GatewayState,
+    body: &Value,
+    source_format: WireFormat,
+    header_pairs: &[(String, String)],
+    api_key_id: &Option<String>,
+    bridge_cfg: &tesie_core::MultimodalBridgeConfig,
+    group: &tesie_core::RotationGroup,
+) -> std::result::Result<
+    (tesie_providers::ProviderStreamResponse, String),
+    TesRouteError,
+> {
+    let now = tesie_store::now_ms();
+    let mut last_err: Option<TesRouteError> = None;
+    for candidate_model in &group.order {
+        let candidate_model = candidate_model.trim();
+        if candidate_model.is_empty() || candidate_model.eq_ignore_ascii_case(&group.alias) {
+            continue;
+        }
+        if is_rotation_paused(candidate_model, now) {
+            continue;
+        }
+        let mut candidate_body = body.clone();
+        if let Some(obj) = candidate_body.as_object_mut() {
+            obj.insert("model".into(), Value::String(candidate_model.to_string()));
+        }
+        let _ = bridge_request_if_needed(
+            &state.engine,
+            &mut candidate_body,
+            source_format,
+            candidate_model,
+            header_pairs,
+            api_key_id,
+            bridge_cfg,
+        )
+        .await;
+        match state
+            .engine
+            .execute_chat(ProviderRequest {
+                request_id: Uuid::new_v4().to_string(),
+                source_format,
+                raw_model: candidate_model.to_string(),
+                body: candidate_body,
+                headers: header_pairs.to_vec(),
+                api_key_id: api_key_id.clone(),
+            })
+            .await
+        {
+            Ok(resp) => return Ok((resp, candidate_model.to_string())),
+            Err(err) => {
+                note_rotation_failure(candidate_model, &err, now);
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        TesRouteError::BadRequest(format!(
+            "rotation group '{}' has no available models (all paused or failed)",
+            group.alias
+        ))
+    }))
+}
+
+fn attach_rotation_headers(
+    headers: &mut HeaderMap,
+    group: Option<&tesie_core::RotationGroup>,
+    member_model: &str,
+) {
+    let Some(group) = group else { return };
+    if let Ok(val) = HeaderValue::from_str(&group.alias) {
+        headers.insert(HeaderName::from_static("x-tesie-rotation-group"), val.clone());
+        headers.insert(HeaderName::from_static("x-tesroute-rotation-group"), val);
+    }
+    if let Ok(val) = HeaderValue::from_str(member_model) {
+        headers.insert(HeaderName::from_static("x-tesie-resolved-model"), val.clone());
+        headers.insert(HeaderName::from_static("x-tesroute-resolved-model"), val);
     }
 }
 
@@ -1668,6 +1944,103 @@ mod tests {
             resolved("gemini-4-carbon", None, None),
             "antigravity/gemini-4-carbon"
         );
+    }
+
+    #[test]
+    fn validate_n_rejects_anything_other_than_one() {
+        assert!(validate_n(&json!({ "model": "m" })).is_ok());
+        assert!(validate_n(&json!({ "model": "m", "n": 1 })).is_ok());
+        assert!(validate_n(&json!({ "model": "m", "n": 1.0 })).is_ok());
+        for bad in [
+            json!({ "model": "m", "n": 2 }),
+            json!({ "model": "m", "n": 0 }),
+            json!({ "model": "m", "n": -1 }),
+            json!({ "model": "m", "n": 1.5 }),
+            json!({ "model": "m", "n": "2" }),
+            json!({ "model": "m", "n": true }),
+            json!({ "model": "m", "n": null }),
+        ] {
+            let err = validate_n(&bad).unwrap_err();
+            assert!(
+                matches!(err, TesRouteError::BadRequest(_)),
+                "n={:?} must be a 400-class rejection",
+                bad.get("n")
+            );
+            let (status, _, payload) = sse_error_payload(&err);
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(payload["error"]["type"], "invalid_request_error");
+        }
+    }
+
+    #[test]
+    fn rotation_groups_parse_leniently_by_alias() {
+        let groups = parse_rotation_groups(Some(
+            r#"[{"alias":"sota","order":["openai/gpt-5","deepseek-v4-flash-free"]},{"alias":"sweet","order":["kimi-k2"],"enabled":false}]"#,
+        ));
+        assert_eq!(groups.len(), 2);
+        let hit = groups
+            .iter()
+            .find(|g| g.enabled && g.alias.eq_ignore_ascii_case("SOTA"))
+            .cloned();
+        assert_eq!(hit.map(|g| g.order.len()), Some(2));
+        assert!(parse_rotation_groups(None).is_empty());
+        assert!(parse_rotation_groups(Some("  ")).is_empty());
+        assert!(parse_rotation_groups(Some("not json")).is_empty());
+        assert!(parse_rotation_groups(Some(r#"{"alias":"x"}"#)).is_empty());
+    }
+
+    #[test]
+    fn rotation_pause_classifies_quota_errors() {
+        assert_eq!(
+            rotation_pause_ms(&TesRouteError::ModelQuotaExhausted("insufficient_quota".into())),
+            ROTATION_PAUSE_QUOTA_DEFAULT_MS
+        );
+        assert_eq!(
+            rotation_pause_ms(&TesRouteError::ModelCoolingDown {
+                message: "rate limit".into(),
+                retry_after_secs: 240,
+            }),
+            240_000
+        );
+        assert_eq!(
+            rotation_pause_ms(&TesRouteError::AllIpsRateLimited {
+                retry_after_secs: 30,
+                last_error: None,
+            }),
+            30_000
+        );
+        assert_eq!(
+            rotation_pause_ms(&TesRouteError::Upstream {
+                status: 429,
+                message: "Too Many Requests".into(),
+            }),
+            ROTATION_PAUSE_QUOTA_DEFAULT_MS
+        );
+        assert_eq!(
+            rotation_pause_ms(&TesRouteError::ProxyRelay("dial timeout".into())),
+            -1
+        );
+    }
+
+    #[test]
+    fn rotation_pause_state_pauses_on_quota_and_third_failure() {
+        let now = tesie_store::now_ms();
+        let model = format!("__rotation_test_{}__", std::process::id());
+        assert!(!is_rotation_paused(&model, now));
+        note_rotation_failure(
+            &model,
+            &TesRouteError::ModelQuotaExhausted("insufficient_quota".into()),
+            now,
+        );
+        assert!(is_rotation_paused(&model, now + 1_000));
+        note_rotation_success(&model);
+        assert!(!is_rotation_paused(&model, now + 1_000));
+        for _ in 0..ROTATION_FAILURE_THRESHOLD {
+            note_rotation_failure(&model, &TesRouteError::ProxyRelay("boom".into()), now);
+        }
+        assert!(is_rotation_paused(&model, now + 1_000));
+        note_rotation_success(&model);
+        assert!(!is_rotation_paused(&model, now));
     }
 
     #[test]

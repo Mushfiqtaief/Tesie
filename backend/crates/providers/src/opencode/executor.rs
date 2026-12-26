@@ -36,12 +36,12 @@ use crate::opencode::fingerprint::{
 };
 use crate::opencode::availability::PassiveAvailability;
 use crate::opencode::session::{
-    OPENCODE_CLIENT, OPENCODE_V2_UA, canonical_session_id, extract_child_session,
+    OPENCODE_CLIENT, canonical_session_id, extract_child_session,
     extract_conversation_hint, extract_native_opencode_session, extract_parent_session,
     generate_session_id, has_valid_opencode_v2_ua, header_ci,
     invalidate_opencode_project_for_session, is_valid_v2_project_id,
     observe_upstream_date_header, opencode_project_for_session, random_project_id,
-    rotate_opencode_project_for_session, upstream_now_ms,
+    rotate_opencode_project_for_session, upstream_now_ms, opencode_v2_ua,
 };
 use crate::translator::sse::{
     is_upstream_quota_exhausted, pre_commit_sse_response, SsePreCommit,
@@ -2844,7 +2844,7 @@ impl OpenCodeEngine {
         let ua = if has_valid_opencode_v2_ua(downstream_ua) {
             downstream_ua.to_string()
         } else {
-            OPENCODE_V2_UA.to_string()
+            opencode_v2_ua()
         };
         let client = header_ci(downstream_headers, "x-opencode-client").unwrap_or(OPENCODE_CLIENT);
         let project = match header_ci(downstream_headers, "x-opencode-project")
@@ -3219,7 +3219,7 @@ fn build_resume_headers(
     let ua = if has_valid_opencode_v2_ua(downstream_ua) {
         downstream_ua.to_string()
     } else {
-        OPENCODE_V2_UA.to_string()
+        opencode_v2_ua()
     };
     let client = header_ci(downstream_headers, "x-opencode-client").unwrap_or(OPENCODE_CLIENT);
     let project = match header_ci(downstream_headers, "x-opencode-project")

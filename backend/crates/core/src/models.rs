@@ -654,6 +654,38 @@ pub struct CustomProvider {
     pub updated_at: i64,
 }
 
+/// A named rotation group for gateway model dispatch (Track D).
+///
+/// Configured through the raw `settings` key `rotation_groups` (a JSON array
+/// of these) and read per-request by the gateway handler, so edits take effect
+/// without a restart. When a request's model matches `alias`, the gateway
+/// walks `order` (skipping models currently paused after a failure) and
+/// dispatches each in turn until one succeeds. Parsing is lenient: a
+/// malformed `order` (non-array, or with non-string members) degrades to the
+/// valid members only instead of failing the whole array.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RotationGroup {
+    pub alias: String,
+    #[serde(default, deserialize_with = "rotation_order")]
+    pub order: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn rotation_order<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComboRecord {
     pub id: String,
@@ -758,6 +790,12 @@ pub struct GatewaySettings {
     /// Optional SOCKS5 `host:port` relay for WARP's UDP handshake.
     #[serde(default)]
     pub warp_socks_udp_relay: String,
+    /// Rotation groups for gateway model dispatch. Persisted through the raw
+    /// `settings` key `rotation_groups` (see [`RotationGroup`]); the gateway
+    /// handler reads the raw key per request so config reloads apply
+    /// immediately. Empty (the default) disables rotation groups entirely.
+    #[serde(default)]
+    pub rotation_groups: Vec<RotationGroup>,
 }
 
 fn default_warp_pool_size() -> i64 {
@@ -786,6 +824,7 @@ impl Default for GatewaySettings {
             warp_enabled: false,
             warp_pool_size: default_warp_pool_size(),
             warp_socks_udp_relay: String::new(),
+            rotation_groups: Vec::new(),
         }
     }
 }
@@ -908,6 +947,20 @@ mod tests {
 
         let single: Vec<usize> = (0..4).map(|i| sticky_round_robin_offset(i, 4, 1)).collect();
         assert_eq!(single, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn rotation_group_parses_leniently() {
+        let v: Vec<RotationGroup> = serde_json::from_str(
+            r#"[{"alias":"sota","order":["openai/gpt-5","deepseek-v4-flash-free"]},{"alias":"bad","order":"nope"},{"alias":"sweet","order":["kimi-k2"]}]"#,
+        )
+        .unwrap();
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].alias, "sota");
+        assert_eq!(v[0].order, vec!["openai/gpt-5", "deepseek-v4-flash-free"]);
+        assert!(v[0].enabled);
+        assert!(v[1].order.is_empty(), "non-array order drops to empty");
+        assert!(GatewaySettings::default().rotation_groups.is_empty());
     }
 
     #[test]

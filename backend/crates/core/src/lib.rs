@@ -31,6 +31,7 @@ pub use models::{
     ComboRecord, CustomProvider, FreebuffActiveSession, FreebuffQuotaSnapshot, GatewaySettings,
     IpCandidate, IpQuota, IpQuotaStatus,
     ModelOverride, MultimodalBridgeConfig, ProviderConfig, ProviderConnection, ProviderKind,
+    RotationGroup,
     ProxyNode, ResponseCacheRecord, ResponseCacheStats, UsageLogInput, UsageLogRecord, WireFormat,
     DEFAULT_PROXY_TEST_URL,
 };

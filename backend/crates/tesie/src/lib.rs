@@ -14,7 +14,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use serde_json::json;
+use serde_json::{json, Value};
 use tesie_admin::{admin_router, AdminState, AuthAttemptLimiter};
 use tesie_gateway::{gateway_router, GatewayState};
 use tesie_providers::{ModelCatalogCache, OpenCodeEngine};
@@ -45,6 +45,27 @@ impl Default for AppOptions {
             require_admin_auth: false,
         }
     }
+}
+
+/// WARP snapshot for `/healthz`: enabled `WARP_IPV6_*` node count plus the
+/// cooling (`status = 'cooldown'`) quota row count. Read-only; any failure
+/// degrades to zeroes so the probe never fails because of the snapshot.
+/// `enabled` mirrors `GatewaySettings.warp_enabled` (any node enabled).
+async fn warp_snapshot(store: &Store) -> Value {
+    let nodes = store.proxies().list_proxies_lean().await;
+    let (enabled, size) = match &nodes {
+        Ok(nodes) => {
+            let size = nodes.iter().filter(|p| p.enabled && p.is_warp_egress()).count() as i64;
+            (size > 0, size)
+        }
+        Err(_) => (false, 0),
+    };
+    let cooling = store
+        .quotas()
+        .count_ip_quotas_by_status("cooldown")
+        .await
+        .unwrap_or(0);
+    json!({ "enabled": enabled, "size": size, "cooling": cooling })
 }
 
 pub fn build_app_router(
