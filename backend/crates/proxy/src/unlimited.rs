@@ -181,6 +181,65 @@ fn note_duplicate_egress_failure() {
         }
     }
 }
+/// Settings-table key holding the persisted egress-block cooling deadlines
+/// (JSON `{"<block>": <until_ms>}`), so a restart does not lose cooling for
+/// quota-spent blocks and `sync_warp_pool` cannot re-register into them.
+pub const WARP_EGRESS_COOLING_KEY: &str = "warp_egress_cooling";
+
+fn encode_egress_cooling(cooling: &std::collections::HashMap<String, i64>) -> String {
+    serde_json::to_string(cooling).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn decode_egress_cooling(raw: &str) -> std::collections::HashMap<String, i64> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+/// Snapshot of the in-memory cooling map (expired entries already pruned).
+fn cooling_snapshot() -> std::collections::HashMap<String, i64> {
+    egress_registry()
+        .lock()
+        .map(|mut g| {
+            prune_expired_cooling(&mut g, now_ms_wall());
+            g.cooling.clone()
+        })
+        .unwrap_or_default()
+}
+
+async fn persist_egress_cooling(store: &tesie_store::Store) {
+    let snapshot = cooling_snapshot();
+    if snapshot.is_empty() {
+        return;
+    }
+    let _ = store
+        .settings()
+        .set_raw_entry(WARP_EGRESS_COOLING_KEY, &encode_egress_cooling(&snapshot))
+        .await;
+}
+
+/// Loads persisted cooling deadlines into the registry (exp-only merge:
+/// entries keep the later deadline, expired ones are dropped). Called at
+/// `sync_warp_pool` start so cooling survives restarts before any
+/// re-registration decision is made.
+pub async fn load_egress_cooling(store: &tesie_store::Store) {
+    let Ok(Some(raw)) = store.settings().get_raw(WARP_EGRESS_COOLING_KEY).await else {
+        return;
+    };
+    let stored = decode_egress_cooling(&raw);
+    if stored.is_empty() {
+        return;
+    }
+    let now = now_ms_wall();
+    if let Ok(mut g) = egress_registry().lock() {
+        prune_expired_cooling(&mut g, now);
+        for (block, until) in stored {
+            if until > now {
+                let entry = g.cooling.entry(block).or_insert(until);
+                *entry = (*entry).max(until);
+            }
+        }
+    }
+}
+
 
 /// Parses a `Retry-After` header value (delta-seconds or HTTP-date) into ms.
 pub fn parse_retry_after_header(value: &str) -> Option<i64> {
@@ -1039,6 +1098,7 @@ async fn repair_stored_warp_outbound(obj: &mut serde_json::Map<String, Value>) -
 /// `TESIE_WARP_ENABLED` / `TESIE_WARP_POOL_SIZE` / `TESIE_WARP_SOCKS_UDP_RELAY`
 /// environment variables provide the initial default.
 pub async fn sync_warp_pool(store: &tesie_store::Store) {
+    load_egress_cooling(store).await;
     let raw_enabled = store
         .settings()
         .get_raw("warp_enabled")
@@ -1463,6 +1523,7 @@ pub async fn retire_warp_node(
         .unwrap_or_default();
     if !block.is_empty() {
         cool_egress_block(&block, cooldown_ms.max(WARP_EGRESS_COOLDOWN_MS));
+        persist_egress_cooling(store).await;
     }
     let _ = store
         .proxies()
@@ -1717,6 +1778,65 @@ mod tests {
             .to_rfc2822();
         let ms = parse_retry_after_header(&future).expect("http-date parses");
         assert!((60_000..120_000).contains(&ms), "got {ms}");
+    }
+
+    #[test]
+    fn egress_cooling_encode_decode_round_trip() {
+        let mut cooling = std::collections::HashMap::new();
+        cooling.insert("2606:4700:110:83c7".to_string(), 1_700_000_000_000i64);
+        cooling.insert("103.17.36.115".to_string(), 1_700_000_060_000i64);
+        let encoded = encode_egress_cooling(&cooling);
+        assert_eq!(decode_egress_cooling(&encoded), cooling);
+        // Corrupt/legacy payloads decode to empty instead of panicking.
+        assert!(decode_egress_cooling("not json").is_empty());
+        assert!(decode_egress_cooling("{}").is_empty());
+        assert!(decode_egress_cooling(r#"{"a": "soon"}"#).is_empty());
+    }
+
+    #[tokio::test]
+    async fn egress_cooling_persists_and_reloads_across_restart() {
+        let store = tesie_store::Store::connect_in_memory().await.unwrap();
+        let uniq = format!("2606:4700:2{:x}:9::1", rand::thread_rng().next_u32() & 0xffff);
+        let block = egress_block_key(&uniq);
+        let until = now_ms_wall() + 30 * 60 * 1000;
+        {
+            let mut g = egress_registry().lock().unwrap();
+            prune_expired_cooling(&mut g, now_ms_wall());
+            // A parallel test may have cooled this block via retire; clear it
+            // so the precondition is deterministic.
+            g.cooling.remove(&block);
+            g.cooling.insert(block.clone(), until);
+        }
+        persist_egress_cooling(&store).await;
+        let raw = store
+            .settings()
+            .get_raw(WARP_EGRESS_COOLING_KEY)
+            .await
+            .unwrap()
+            .expect("cooling persisted to settings");
+        assert_eq!(decode_egress_cooling(&raw).get(&block), Some(&until));
+        // Simulate a restart: drop the in-memory entry, reload from the store.
+        {
+            let mut g = egress_registry().lock().unwrap();
+            g.cooling.remove(&block);
+        }
+        assert!(!egress_block_unavailable(&block, None));
+        load_egress_cooling(&store).await;
+        assert!(egress_block_unavailable(&block, None));
+        // Expired entries are pruned on load, never resurrected.
+        store
+            .settings()
+            .set_raw_entry(
+                WARP_EGRESS_COOLING_KEY,
+                &encode_egress_cooling(&std::collections::HashMap::from([(
+                    "2606:4700:dead:0".to_string(),
+                    now_ms_wall() - 1_000,
+                )])),
+            )
+            .await
+            .unwrap();
+        load_egress_cooling(&store).await;
+        assert!(!egress_block_unavailable("2606:4700:dead:0", None));
     }
 
     #[test]

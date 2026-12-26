@@ -500,6 +500,13 @@ impl SettingsRepo {
         Ok(ok)
     }
 
+    /// Upserts one raw `settings` row. Callers persisting opaque auxiliary
+    /// state (e.g. WARP egress-block cooling deadlines) use this instead of
+    /// widening `UpdateSettingsInput` for every internal key.
+    pub async fn set_raw_entry(&self, key: &str, value: &str) -> Result<()> {
+        self.set_raw(key, value, now_ms()).await
+    }
+
     async fn set_raw(&self, key: &str, value: &str, now: i64) -> Result<()> {
         sqlx::query(
             "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
