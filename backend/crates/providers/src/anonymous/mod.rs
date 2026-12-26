@@ -313,7 +313,9 @@ impl AnonymousEngine {
                     // Total request + SSE stream budget (dialProxyRawConn already aborts dead proxies in 14s).
                     timeout_ms: 120_000,
                     upstream_authorization: self.spec.upstream_authorization.map(str::to_string),
-                    fresh_connection: false,
+                    // Rotating gateways must dial fresh per attempt to land on a
+                    // new exit; static proxies keep the pooled connection.
+                    fresh_connection: candidate.proxy.is_pool_proxy(),
                     headers,
                     body: body_bytes.clone(),
                 })

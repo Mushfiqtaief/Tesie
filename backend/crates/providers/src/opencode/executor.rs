@@ -34,6 +34,7 @@ use crate::opencode::fingerprint::{
     is_opencode_title_request, is_stale_reasoning_reference, normalize_opencode_request_for_lane,
     strip_forced_thinking_level, strip_stale_reasoning_inputs, synthesize_title_from_body,
 };
+use crate::opencode::availability::PassiveAvailability;
 use crate::opencode::session::{
     OPENCODE_CLIENT, OPENCODE_V2_UA, canonical_session_id, extract_child_session,
     extract_conversation_hint, extract_native_opencode_session, extract_parent_session,
@@ -231,6 +232,9 @@ pub struct OpenCodeEngine {
     /// Anonymous-lane circuit breaker state (consecutive failures, open
     /// until, half-open probe flag). See `LaneBreaker`.
     lane_breaker: Arc<Mutex<LaneBreaker>>,
+    /// Passive model availability: last authoritative observation per model
+    /// (`is_model_unavailable` errors vs successes). See `availability`.
+    passive_availability: Arc<PassiveAvailability>,
 }
 
 /// Per-lane circuit breaker for the OpenCode free lane: after
@@ -305,6 +309,20 @@ impl LaneBreaker {
         }
     }
 
+    /// Opens the breaker immediately for one window at the next strike level,
+    /// without counting toward `LANE_BREAKER_THRESHOLD` first. Used when the
+    /// candidate list is empty because every exit is cooling: the lane is
+    /// effectively exhausted, so pause it for one window instead of letting
+    /// each request re-walk an empty candidate set.
+    fn force_open(&mut self, now: i64) {
+        self.probe_in_flight = false;
+        self.consecutive_failures = 0;
+        self.strikes = self.strikes.saturating_add(1);
+        let shift = (self.strikes - 1).min(6);
+        let window = (LANE_BREAKER_BASE_MS << shift).min(LANE_BREAKER_MAX_MS);
+        self.open_until_ms = now.saturating_add(window);
+    }
+
     fn remaining_ms(&self, now: i64) -> i64 {
         (self.open_until_ms - now).max(0)
     }
@@ -347,7 +365,15 @@ impl OpenCodeEngine {
             last_bridge_event: Arc::new(Mutex::new(None)),
             bridge_stats: Arc::new(Mutex::new(tesie_core::BridgeStats::default())),
             lane_breaker: Arc::new(Mutex::new(LaneBreaker::new())),
+            passive_availability: Arc::new(PassiveAvailability::new()),
         }
+    }
+
+    /// True only when the last authoritative observation for `model` was an
+    /// explicit upstream "model unavailable" error. Unknown models and models
+    /// whose last observation was a success read as available.
+    pub fn passive_model_unavailable(&self, model: &str) -> bool {
+        self.passive_availability.is_unavailable(model)
     }
 
     pub fn record_bridge_event(&self, event: tesie_core::BridgeEvent) {
@@ -786,6 +812,10 @@ impl OpenCodeEngine {
                 .store
                 .quotas()
                 .record_rate_limit(&ip_key, cooldown_ms, &err_body, now_ms())
+                .await;
+            // A probed WARP exit that is still quota-walled is spent: retire
+            // the node (background refill) rather than only cooling its key.
+            self.retire_warp_node_for_proxy(&proxy, cooldown_ms.unwrap_or(next_probe_ms))
                 .await;
             return SingleProbeOutcome::Cooling;
         }
@@ -1339,6 +1369,31 @@ impl OpenCodeEngine {
         }
     }
 
+    /// Retires a quota-walled WARP node reached by a bare `&ProxyNode` (the
+    /// quota-probe path has no `IpCandidate`). Mirrors `retire_warp_if_needed`
+    /// for the probe's 429/403 outcome: a probed `WARP_IPV6_*` exit that is
+    /// still quota-walled is spent, so retire the node (and refill in the
+    /// background) instead of only cooling its `ip_key`. No-op for non-WARP
+    /// proxies (`retire_warp_node` itself gates on the WARP name).
+    async fn retire_warp_node_for_proxy(&self, proxy: &ProxyNode, cooldown_ms: i64) {
+        let egress = proxy
+            .egress_ip
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(proxy.ip.as_deref());
+        if tesie_proxy::unlimited::retire_warp_node(
+            &self.store,
+            &proxy.name,
+            egress,
+            cooldown_ms,
+        )
+        .await
+        {
+            self.mihomo.mark_proxy_unhealthy(&proxy.name, now_ms());
+            self.mihomo.request_background_reload(&self.store);
+        }
+    }
+
     /// Quarantines static proxies only: rotating-gateway (`#pool`) exits are
     /// per-connection, so one failed attempt must never sideline the gateway.
     async fn quarantine_proxy_if_static(&self, proxy: &ProxyNode) {
@@ -1381,6 +1436,15 @@ impl OpenCodeEngine {
     ) -> Result<ProviderStreamResponse> {
         // Lane breaker: after repeated quota exhaustion the whole free lane
         // pauses instead of burning every candidate per request.
+        //
+        // Accounting is per-request (terminal), not per-attempt: each leg
+        // already records its own exit-IP rate limit, and counting every leg
+        // here would trip the breaker after a single exhaustive failover
+        // walk. Exactly one terminal outcome is recorded per request that
+        // passed `allow()` — `on_success` at the wrap point, `on_quota_failure`
+        // on quota terminals (including the `!exhaustive_failover` early
+        // returns below), and `on_neutral` for everything else — so a
+        // half-open probe slot can never strand set.
         {
             let mut breaker = self.lane_breaker.lock().unwrap();
             if !breaker.allow(now) {
@@ -1412,6 +1476,7 @@ impl OpenCodeEngine {
 
         if candidates.is_empty() {
             if is_title_call {
+                self.lane_breaker.lock().unwrap().on_neutral();
                 return Ok(synthesize_title_stream(
                     provider,
                     &parsed.model_id,
@@ -1419,6 +1484,10 @@ impl OpenCodeEngine {
                     &req.body,
                 ));
             }
+            // Every exit is cooling: the lane is effectively exhausted, so
+            // trip the breaker immediately (one window, no threshold) instead
+            // of letting each request re-walk an empty candidate set.
+            self.lane_breaker.lock().unwrap().force_open(now);
             return Err(TesRouteError::ModelQuotaExhausted(format!(
                 "No quota available for {model_label}."
             )));
@@ -1572,6 +1641,7 @@ impl OpenCodeEngine {
                         self.mark_error_provider(provider.id());
                         if is_local_relay_unreachable {
                             warn!("local TesieCore relay daemon (port 29090) is unreachable; aborting candidate pool rotation immediately");
+                            self.lane_breaker.lock().unwrap().on_neutral();
                             return Err(TesRouteError::ProxyRelay(
                                 "TesieCore local relay daemon is unreachable (port 29090). Ensure tesie-core is running.".into(),
                             ));
@@ -1657,6 +1727,22 @@ impl OpenCodeEngine {
                                 .reset_proxy_failures(&candidate.proxy.id, now_ms())
                                 .await;
                             self.lane_breaker.lock().unwrap().on_success();
+                            // Authoritative success: model is available again.
+                            self.passive_availability
+                                .record_passive(&parsed.model_id, true, now_ms());
+                            // Thread resume context into the stream wrapper:
+                            // the exact upstream body/bytes and downstream
+                            // headers it needs to relay one continuation on
+                            // the same proxy if the stream dies mid-answer.
+                            let resume_ctx = StreamResumeCtx {
+                                upstream_body: upstream_body.clone(),
+                                body_bytes: body_bytes.clone(),
+                                downstream_headers: req.headers.clone(),
+                                target_format,
+                                proxy_name: candidate.proxy.name.clone(),
+                                fresh_connection: candidate.proxy.is_pool_proxy(),
+                                timeout_ms: effective_timeout_ms,
+                            };
                             return Ok(self.wrap_success_stream(
                                 stream,
                                 req,
@@ -1670,6 +1756,7 @@ impl OpenCodeEngine {
                                 reasoning_level,
                                 candidate,
                                 attempt_start,
+                                Some(resume_ctx),
                             ));
                         }
                         SsePreCommit::UpstreamError {
@@ -1785,6 +1872,10 @@ impl OpenCodeEngine {
                             self.mark_error_provider(provider.id());
                             last_error = Some(raw_detail);
                             if is_quota && !exhaustive_failover {
+                                // Terminal quota outcome: count it (and release
+                                // any half-open probe slot) before returning —
+                                // bypassing this stranded `probe_in_flight`.
+                                self.lane_breaker.lock().unwrap().on_quota_failure(now);
                                 return Err(TesRouteError::ModelQuotaExhausted(format!(
                                     "No quota available for {model_label}."
                                 )));
@@ -2038,6 +2129,10 @@ impl OpenCodeEngine {
 
                     last_error = Some(format!("[{status}] {err_body}"));
                     if !exhaustive_failover {
+                        // Terminal quota outcome: count it (and release any
+                        // half-open probe slot) before returning — bypassing
+                        // this stranded `probe_in_flight`.
+                        self.lane_breaker.lock().unwrap().on_quota_failure(now);
                         return Err(TesRouteError::ModelQuotaExhausted(format!(
                             "No quota available for {model_label}."
                         )));
@@ -2091,13 +2186,22 @@ impl OpenCodeEngine {
                         proxy = %candidate.proxy.name,
                         "context length exceeded; fast-failing direct to client without proxy cooldown"
                     );
+                    self.lane_breaker.lock().unwrap().on_neutral();
                     return Err(TesRouteError::ContextLengthExceeded(
                         tesie_core::extract_clean_context_message(&err_body),
                     ));
                 }
 
                 // Request-scoped deterministic error (400/404/422/5xx) — do NOT cool down exit IP
-                let err_kind = if is_model_unavailable(status, &err_body) {
+                let model_unavailable = is_model_unavailable(status, &err_body);
+                if model_unavailable {
+                    // Authoritative unavailable observation. Generic
+                    // 429/403/5xx/timeout outcomes never reach this branch and
+                    // never mark the model unavailable.
+                    self.passive_availability
+                        .record_passive(&parsed.model_id, false, now_ms());
+                }
+                let err_kind = if model_unavailable {
                     "model_unavailable_400".to_string()
                 } else {
                     format!("http_{status}")
@@ -2152,6 +2256,7 @@ impl OpenCodeEngine {
                     break;
                 }
 
+                self.lane_breaker.lock().unwrap().on_neutral();
                 return Err(TesRouteError::Upstream {
                     status,
                     message: err_body,
@@ -2203,11 +2308,13 @@ impl OpenCodeEngine {
         reasoning_level: Option<String>,
         candidate: IpCandidate,
         attempt_start: i64,
+        resume_ctx: Option<StreamResumeCtx>,
     ) -> ProviderStreamResponse
     where
         S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send + Unpin + 'static,
     {
         let store = self.store.clone();
+        let mihomo = self.mihomo.clone();
         let source_format = req.source_format;
         let wire_format_label = target_format.as_str().to_string();
         let translator = StreamTranslator::new(
@@ -2246,13 +2353,14 @@ impl OpenCodeEngine {
         };
         let last_provider = self.last_provider.clone();
 
-        struct StreamState<S> {
-            upstream: S,
+        struct StreamState {
+            upstream: UpstreamStream,
             translator: StreamTranslator,
             pending: std::collections::VecDeque<Bytes>,
             finished: bool,
             committed: bool,
             store: Store,
+            mihomo: Arc<MihomoController>,
             ip_key: String,
             proxy_name: String,
             egress_ip: Option<String>,
@@ -2269,7 +2377,27 @@ impl OpenCodeEngine {
             first_token_at: Option<i64>,
             _guard: ActiveStreamGuard,
             last_provider: Arc<Mutex<Option<(String, i64)>>>,
+            // --- Stream resume (Chat lane, transport EOF only) ---
+            resume_ctx: Option<StreamResumeCtx>,
+            /// Whether resume may run at all for this request (Chat target).
+            resume_eligible: bool,
+            /// Accumulated emitted assistant text (best-effort, Chat frames).
+            partial_text: String,
+            /// True once any `tool_calls` delta was seen; disables resume.
+            saw_tool_call: bool,
+            resume_attempts: u32,
+            /// Continuation output buffered until overlap with `partial_text`
+            /// can be trimmed (non-empty only while a resume is in flight).
+            resume_buffer: String,
+            resume_buffering: bool,
         }
+
+        let resume_eligible = resume_ctx.is_some()
+            && target_format == WireFormat::OpenAiChat
+            && stream_resume_enabled();
+        // Box the initial upstream so a resume leg can replace it with the
+        // pre-commit boxed stream without a generic-type mismatch.
+        let upstream: UpstreamStream = Box::pin(upstream);
 
         let initial = StreamState {
             upstream,
@@ -2278,6 +2406,7 @@ impl OpenCodeEngine {
             finished: false,
             committed: false,
             store,
+            mihomo,
             ip_key,
             proxy_name: proxy_name.clone(),
             egress_ip: egress_ip.clone(),
@@ -2294,6 +2423,13 @@ impl OpenCodeEngine {
             first_token_at: None,
             _guard: guard,
             last_provider,
+            resume_ctx,
+            resume_eligible,
+            partial_text: String::new(),
+            saw_tool_call: false,
+            resume_attempts: 0,
+            resume_buffer: String::new(),
+            resume_buffering: false,
         };
 
         let out_stream = futures::stream::unfold(initial, |mut st| async move {
@@ -2401,10 +2537,132 @@ impl OpenCodeEngine {
                             st.first_token_at = Some(now_ms());
                         }
                         for frame in frames {
+                            if st.resume_buffering {
+                                // Continuation leg: hold text back until the
+                                // overlap with the partial tail is trimmed.
+                                let (text, tool) = extract_chat_text_delta(&frame);
+                                if tool {
+                                    st.saw_tool_call = true;
+                                }
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                st.resume_buffer.push_str(&text);
+                                let trimmed =
+                                    trim_overlap(&st.partial_text, &st.resume_buffer);
+                                // Emit only the part that can no longer be
+                                // overlap: everything except a possible
+                                // in-progress repeat of the partial tail.
+                                let keep_back = 200usize
+                                    .min(st.partial_text.chars().count())
+                                    .min(trimmed.chars().count());
+                                let emit_len = trimmed.chars().count() - keep_back;
+                                if emit_len > 0 {
+                                    let emit: String =
+                                        trimmed.chars().take(emit_len).collect();
+                                    st.partial_text.push_str(&emit);
+                                    let done_frame = json!({
+                                        "id": format!("chatcmpl-resume-{}", now_ms()),
+                                        "object": "chat.completion.chunk",
+                                        "created": now_ms() / 1000,
+                                        "model": st.model_id.clone(),
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": { "content": emit },
+                                            "finish_reason": Value::Null
+                                        }]
+                                    });
+                                    st.pending.push_back(crate::translator::sse::format_sse_frame(
+                                        None,
+                                        &done_frame,
+                                    ));
+                                    st.resume_buffer = trimmed
+                                        .chars()
+                                        .skip(emit_len)
+                                        .collect();
+                                }
+                                continue;
+                            }
+                            // Normal leg: track emitted assistant text so a
+                            // later transport EOF can resume from it. Frames
+                            // are client-facing; text/tool_calls are extracted
+                            // best-effort from Chat-shaped frames.
+                            let (text, tool) = extract_chat_text_delta(&frame);
+                            if tool {
+                                st.saw_tool_call = true;
+                            }
+                            if !text.is_empty() && st.partial_text.len() < MAX_RESUME_PARTIAL_BYTES {
+                                st.partial_text.push_str(&text);
+                            }
                             st.pending.push_back(frame);
                         }
                     }
                     Some(Err(err)) => {
+                        // Server-side stream resume (Chat lane only): a
+                        // transport EOF mid-answer with usable partial text
+                        // relays ONE continuation through the same proxy.
+                        // Quota errors never reach here (they are failed
+                        // HTTP/pre-commit legs), and non-EOF transport
+                        // errors do not resume.
+                        let can_resume = st.resume_eligible
+                            && !st.finished
+                            && !st.saw_tool_call
+                            && st.resume_attempts < MAX_STREAM_RESUME
+                            && !st.partial_text.is_empty()
+                            && st.partial_text.len() <= MAX_RESUME_PARTIAL_BYTES
+                            && is_transport_eof(&err)
+                            && st.resume_ctx.is_some();
+                        if can_resume {
+                            // Take the ctx out so no borrow of `st` is held
+                            // across the relay; put it back afterwards.
+                            let ctx = st.resume_ctx.take().expect("resume ctx present");
+                            let new_stream = attempt_stream_resume(
+                                &st.mihomo,
+                                &ctx,
+                                &ctx.upstream_body,
+                                &st.partial_text.clone(),
+                                &st.session_id.clone(),
+                                &st.target_url.clone(),
+                                &st.model_id.clone(),
+                                &mut st.prior_legs,
+                                st.attempt_start,
+                            )
+                            .await;
+                            st.resume_ctx = Some(ctx);
+                            if let Some(fresh) = new_stream {
+                                st.upstream = fresh;
+                                st.resume_attempts += 1;
+                                st.resume_buffer.clear();
+                                st.resume_buffering = true;
+                                continue;
+                            }
+                        }
+                        if st.resume_buffering {
+                            // Flush whatever continuation text was buffered
+                            // (overlap-trimmed) before surfacing the error.
+                            let trimmed =
+                                trim_overlap(&st.partial_text, &st.resume_buffer);
+                            if !trimmed.is_empty() {
+                                st.partial_text.push_str(&trimmed);
+                                let done_frame = json!({
+                                    "id": format!("chatcmpl-resume-{}", now_ms()),
+                                    "object": "chat.completion.chunk",
+                                    "created": now_ms() / 1000,
+                                    "model": st.model_id.clone(),
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": { "content": trimmed.clone() },
+                                        "finish_reason": Value::Null
+                                    }]
+                                });
+                                st.pending.push_back(crate::translator::sse::format_sse_frame(
+                                    None,
+                                    &done_frame,
+                                ));
+                            }
+                            st.resume_buffer.clear();
+                            st.resume_buffering = false;
+                        }
                         st.finished = true;
                         return Some((
                             Err(TesRouteError::ProxyRelay(format!(
@@ -2414,6 +2672,32 @@ impl OpenCodeEngine {
                         ));
                     }
                     None => {
+                        if st.resume_buffering {
+                            // Continuation leg finished cleanly: flush the
+                            // overlap-trimmed remainder, then finish normally.
+                            let trimmed =
+                                trim_overlap(&st.partial_text, &st.resume_buffer);
+                            if !trimmed.is_empty() {
+                                st.partial_text.push_str(&trimmed);
+                                let done_frame = json!({
+                                    "id": format!("chatcmpl-resume-{}", now_ms()),
+                                    "object": "chat.completion.chunk",
+                                    "created": now_ms() / 1000,
+                                    "model": st.model_id.clone(),
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": { "content": trimmed.clone() },
+                                        "finish_reason": Value::Null
+                                    }]
+                                });
+                                st.pending.push_back(crate::translator::sse::format_sse_frame(
+                                    None,
+                                    &done_frame,
+                                ));
+                            }
+                            st.resume_buffer.clear();
+                            st.resume_buffering = false;
+                        }
                         for frame in st.translator.finish() {
                             st.pending.push_back(frame);
                         }
@@ -2699,6 +2983,273 @@ pub fn extract_dial_phase(err_txt: &str) -> String {
     }
 }
 
+/// Context needed to relay a mid-stream continuation ("resume") through the
+/// same proxy when the upstream stream dies after partial assistant text.
+/// Carried into `wrap_success_stream` on the success path only.
+#[derive(Debug, Clone)]
+struct StreamResumeCtx {
+    /// The `upstream_body` Value actually sent (before `body_bytes` encoding).
+    upstream_body: Value,
+    /// Encoded bytes of the original request (unused by resume today; kept so
+    /// the threaded context is complete and future byte-exact replays do not
+    /// need new plumbing).
+    #[allow(dead_code)]
+    body_bytes: Bytes,
+    downstream_headers: Vec<(String, String)>,
+    target_format: WireFormat,
+    proxy_name: String,
+    fresh_connection: bool,
+    timeout_ms: u64,
+}
+
+/// How many times a single stream may be resumed after a transport EOF.
+const MAX_STREAM_RESUME: u32 = 1;
+/// Partial assistant text must be within this bound to be replayed as the
+/// continuation prefix (512 KiB); beyond it the prefix cost outweighs the win.
+const MAX_RESUME_PARTIAL_BYTES: usize = 512 * 1024;
+/// Continuation instruction appended after the partial assistant message.
+const STREAM_RESUME_INSTRUCTION: &str =
+    "Continue exactly where you stopped. Do not repeat anything already written.";
+
+/// Server-side stream resume is on unless `TESIE_STREAM_RESUME=0`.
+fn stream_resume_enabled() -> bool {
+    !matches!(
+        std::env::var("TESIE_STREAM_RESUME").as_deref(),
+        Ok("0") | Ok("false") | Ok("no")
+    )
+}
+
+/// True when a reqwest stream error is a transport EOF / dropped connection
+/// (retryable via same-proxy resume) as opposed to a timeout or other error.
+fn is_transport_eof(err: &reqwest::Error) -> bool {
+    if err.is_body() || err.is_connect() {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("eof")
+        || msg.contains("connection closed")
+        || msg.contains("connection reset")
+        || msg.contains("broken pipe")
+        || msg.contains("incomplete message")
+}
+
+/// Best-effort extraction of assistant text deltas from one client-facing
+/// translator frame (`data: {...}\n\n`). Returns `(text, saw_tool_call)` for
+/// OpenAI-Chat-shaped frames; other shapes contribute no text. Frames are
+/// best-effort: unparseable frames simply yield no text.
+fn extract_chat_text_delta(frame: &[u8]) -> (String, bool) {
+    let text = String::from_utf8_lossy(frame);
+    let mut out = String::new();
+    let mut saw_tool_call = false;
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let data = rest.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(payload) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if payload.get("choices").is_none() {
+            continue;
+        }
+        if let Some(choices) = payload.get("choices").and_then(Value::as_array) {
+            for choice in choices {
+                let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+                    continue;
+                };
+                if delta.contains_key("tool_calls") {
+                    saw_tool_call = true;
+                }
+                match delta.get("content") {
+                    Some(Value::String(s)) => out.push_str(s),
+                    Some(Value::Array(parts)) => {
+                        for part in parts {
+                            if let Some(s) = part.get("text").and_then(Value::as_str) {
+                                out.push_str(s);
+                            } else if let Some(s) = part.as_str() {
+                                out.push_str(s);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (out, saw_tool_call)
+}
+
+/// Trims overlap between the already-emitted `partial` assistant text and the
+/// start of a continuation response `next`: a resumed model often repeats
+/// the tail of `partial` before continuing. Finds the largest `k` in
+/// `4..=200` (chars) such that `partial` ends with `next[..k]` and returns
+/// `next[k..]`. Returns `next` unchanged when no overlap is found.
+fn trim_overlap(partial: &str, next: &str) -> String {
+    if partial.is_empty() || next.is_empty() {
+        return next.to_string();
+    }
+    let next_chars: Vec<char> = next.chars().collect();
+    let partial_tail: String = partial.chars().rev().take(200).collect::<String>()
+        .chars().rev().collect();
+    let max_k = 200.min(next_chars.len()).min(partial_tail.chars().count());
+    // Largest overlap first: check k descending within [4, max_k].
+    for k in (4..=max_k).rev() {
+        let prefix: String = next_chars[..k].iter().collect();
+        if partial_tail.ends_with(&prefix) {
+            return next_chars[k..].iter().collect();
+        }
+    }
+    next.to_string()
+}
+
+/// Builds the continuation request body: the original `upstream_body` plus
+/// an assistant message carrying the partial text and a user instruction to
+/// continue without repeating. Chat-shaped bodies get message appends;
+/// other shapes are returned unchanged (resume is Chat-lane only, gated by
+/// the caller).
+fn build_continuation_body(base: &Value, partial: &str) -> Value {
+    let mut body = base.clone();
+    if let Some(messages) = body
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+    {
+        messages.push(json!({ "role": "assistant", "content": partial }));
+        messages.push(json!({ "role": "user", "content": STREAM_RESUME_INSTRUCTION }));
+    }
+    body
+}
+
+type UpstreamStream = Pin<Box<dyn Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send>>;
+
+/// Attempts ONE same-proxy continuation after a transport EOF. Relays the
+/// continuation through the same proxy (no candidate walk: the wrapper does
+/// not own the candidate list or session-rotation machinery; the proxy that
+/// just EOF'd may still serve a fresh connection). Returns the new upstream
+/// stream on success; the caller swaps it into `st.upstream`. A failed
+/// continuation surfaces the original stream error to the client.
+///
+/// The leg is marked `phase: "stream_resume"` and appended to `prior_legs`
+/// so the final usage log shows both legs. The same `StreamTranslator`
+/// continues accumulating usage across the resume (max-per-field semantics
+/// in `UsageAccumulator` apply naturally).
+async fn attempt_stream_resume(
+    mihomo: &Arc<MihomoController>,
+    ctx: &StreamResumeCtx,
+    upstream_body: &Value,
+    partial_text: &str,
+    session_id: &str,
+    target_url: &str,
+    model_id: &str,
+    prior_legs: &mut Vec<AttemptLeg>,
+    attempt_start: i64,
+) -> Option<UpstreamStream> {
+    let continuation = build_continuation_body(upstream_body, partial_text);
+    let body_bytes = match encode_opencode_body(&continuation, ctx.target_format) {
+        Ok(b) => b,
+        Err(_) => return None,
+    };
+    // Fresh headers via the free-lane builder equivalent: the wrapper has no
+    // `&self`, so rebuild the essential free headers from the session.
+    let headers = build_resume_headers(&ctx.downstream_headers, session_id, ctx.target_format);
+    let relay_resp = mihomo
+        .relay(RelayRequest {
+            target_url: target_url.to_string(),
+            proxy_name: ctx.proxy_name.clone(),
+            method: "POST".to_string(),
+            fingerprint: "opencode".to_string(),
+            timeout_ms: ctx.timeout_ms,
+            upstream_authorization: if ctx.target_format == WireFormat::AnthropicMessages {
+                None
+            } else {
+                Some("Bearer public".to_string())
+            },
+            fresh_connection: ctx.fresh_connection,
+            headers,
+            body: body_bytes,
+        })
+        .await;
+    let resp = match relay_resp {
+        Ok(r) => r,
+        Err(_) => return None,
+    };
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let _ = resp.bytes().await;
+        return None;
+    }
+    match pre_commit_sse_response(resp).await {
+        SsePreCommit::Ok { stream } => {
+            let lat = (now_ms() - attempt_start).max(0);
+            prior_legs.push(AttemptLeg {
+                attempt: prior_legs.len() + 1,
+                proxy: ctx.proxy_name.clone(),
+                egress_ip: None,
+                status: 200,
+                latency_ms: lat,
+                phase: "stream_resume".into(),
+                model: Some(model_id.to_string()),
+                wire_model: None,
+                reasoning_level: None,
+                cooldown_applied: None,
+                session_id: Some(session_id.to_string()),
+                detail: Some(format!(
+                    "resumed after transport EOF; partial {} chars",
+                    partial_text.chars().count()
+                )),
+            });
+            Some(stream)
+        }
+        _ => None,
+    }
+}
+
+/// Rebuilds the essential free-lane headers for a continuation relay. The
+/// stream wrapper runs without `&self`, so this mirrors
+/// `build_free_headers_with_lineage`'s essentials (UA/client/project/session)
+/// using the same session helpers.
+fn build_resume_headers(
+    downstream_headers: &[(String, String)],
+    session: &str,
+    target_format: WireFormat,
+) -> Vec<(String, String)> {
+    let downstream_ua = header_ci(downstream_headers, "user-agent").unwrap_or("");
+    let ua = if has_valid_opencode_v2_ua(downstream_ua) {
+        downstream_ua.to_string()
+    } else {
+        OPENCODE_V2_UA.to_string()
+    };
+    let client = header_ci(downstream_headers, "x-opencode-client").unwrap_or(OPENCODE_CLIENT);
+    let project = match header_ci(downstream_headers, "x-opencode-project")
+        .map(str::trim)
+        .filter(|s| is_valid_v2_project_id(s))
+    {
+        Some(p) => p.to_string(),
+        None => opencode_project_for_session(session).unwrap_or_else(random_project_id),
+    };
+    let mut headers = vec![
+        ("Content-Type".into(), "application/json".into()),
+        ("User-Agent".into(), ua),
+        ("x-opencode-client".into(), client.to_string()),
+        ("x-opencode-session".into(), session.to_string()),
+        ("x-opencode-session-id".into(), session.to_string()),
+        ("x-session-affinity".into(), session.to_string()),
+        ("X-Session-Id".into(), session.to_string()),
+        ("x-opencode-project".into(), project),
+    ];
+    if target_format == WireFormat::AnthropicMessages {
+        headers.push(("x-api-key".into(), "public".into()));
+        headers.push(("anthropic-version".into(), "2023-06-01".into()));
+        headers.push((
+            "anthropic-beta".into(),
+            "interleaved-thinking-2025-05-14".into(),
+        ));
+    }
+    headers
+}
+
 fn is_network_abuse_block(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     if lower.contains("abusive traffic")
@@ -2843,6 +3394,27 @@ mod tests {
     }
 
     #[test]
+    fn lane_breaker_force_open_trips_immediately_and_releases_probe() {
+        let mut b = LaneBreaker::new();
+        let t0 = 9_000_000i64;
+        assert!(b.allow(t0));
+        b.force_open(t0);
+        // Tripped without reaching the failure threshold.
+        assert!(!b.allow(t0 + 1));
+        assert!(b.remaining_ms(t0) > 0);
+        // Half-open probe admitted exactly once after the window; a second
+        // force_open clears the stranded probe slot and re-opens.
+        let t1 = t0 + b.remaining_ms(t0) + 1;
+        assert!(b.allow(t1));
+        assert!(!b.allow(t1)); // probe slot held
+        b.force_open(t1);
+        assert!(!b.allow(t1 + 1));
+        // Probe released by force_open: after the new window a probe is admitted.
+        let t2 = t1 + b.remaining_ms(t1) + 1;
+        assert!(b.allow(t2));
+    }
+
+    #[test]
     fn quota_cooldown_honors_retry_after_within_bounds() {
         let mut hm = HeaderMap::new();
         hm.insert("Retry-After", "180".parse().unwrap());
@@ -2859,6 +3431,69 @@ mod tests {
             OpenCodeEngine::quota_cooldown_ms(Some(&tiny), "", 30),
             30_000
         );
+    }
+
+    #[test]
+    fn trim_overlap_strips_repeated_tail_only() {
+        // Repeated tail (>=4 chars) is trimmed.
+        assert_eq!(
+            trim_overlap("hello world", "world peace"),
+            " peace"
+        );
+        assert_eq!(
+            trim_overlap("abcdefghij", "defghijXYZ"),
+            "XYZ"
+        );
+        // Overlap longer than the window cap is not trimmed beyond 200.
+        let long_tail = "a".repeat(250);
+        let next = format!("{}b", "a".repeat(200));
+        assert_eq!(trim_overlap(&long_tail, &next), "b");
+        // Short (<4) incidental matches are left alone.
+        assert_eq!(trim_overlap("abc", "bcd"), "bcd");
+        assert_eq!(trim_overlap("xyz", "yzw"), "yzw");
+        // No overlap and empty inputs pass through.
+        assert_eq!(trim_overlap("hello", "world"), "world");
+        assert_eq!(trim_overlap("", "world"), "world");
+        assert_eq!(trim_overlap("hello", ""), "");
+    }
+
+    #[test]
+    fn extract_chat_text_delta_reads_content_and_tool_calls() {
+        let frame = b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n";
+        let (text, tool) = extract_chat_text_delta(frame);
+        assert_eq!(text, "Hel");
+        assert!(!tool);
+
+        let tool_frame =
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"f\"}}]}}]}\n\n";
+        let (text2, tool2) = extract_chat_text_delta(tool_frame);
+        assert!(text2.is_empty());
+        assert!(tool2);
+
+        let (text3, tool3) = extract_chat_text_delta(b"data: [DONE]\n\n");
+        assert!(text3.is_empty());
+        assert!(!tool3);
+    }
+
+    #[test]
+    fn continuation_body_appends_assistant_and_instruction() {
+        let base = json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let cont = build_continuation_body(&base, "partial ans");
+        let msgs = cont["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"], "partial ans");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(
+            msgs[2]["content"],
+            "Continue exactly where you stopped. Do not repeat anything already written."
+        );
+        // Non-message bodies are returned unchanged (resume is Chat-gated).
+        let other = json!({ "input": [{ "role": "user", "content": "hi" }] });
+        assert_eq!(build_continuation_body(&other, "x"), other);
     }
 
     #[test]
