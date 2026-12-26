@@ -566,6 +566,7 @@ impl FreebuffEngine {
                 fingerprint: "opencode".into(),
                 timeout_ms: 15_000,
                 upstream_authorization: Some(format!("Bearer {token}")),
+                fresh_connection: false,
                 headers: vec![("User-Agent".into(), FREEBUFF_RUNTIME_UA.into())],
                 body: Bytes::new(),
             })
@@ -650,6 +651,7 @@ impl FreebuffEngine {
                     fingerprint: "opencode".into(),
                     timeout_ms: 15_000,
                     upstream_authorization: Some(format!("Bearer {token}")),
+                    fresh_connection: false,
                     headers,
                     body: Bytes::from(body),
                 })
@@ -707,6 +709,7 @@ impl FreebuffEngine {
                 fingerprint: "opencode".into(),
                 timeout_ms: 30_000,
                 upstream_authorization: Some(format!("Bearer {token}")),
+                fresh_connection: false,
                 headers,
                 body: Bytes::new(),
             })
@@ -768,6 +771,7 @@ impl FreebuffEngine {
                 fingerprint: "opencode".into(),
                 timeout_ms: 30_000,
                 upstream_authorization: Some(format!("Bearer {token}")),
+                fresh_connection: false,
                 headers,
                 body: Bytes::new(),
             })
@@ -842,6 +846,7 @@ impl FreebuffEngine {
                 fingerprint: "opencode".into(),
                 timeout_ms: 30_000,
                 upstream_authorization: Some(format!("Bearer {token}")),
+                fresh_connection: false,
                 headers,
                 body: Bytes::from(body),
             })
@@ -894,6 +899,7 @@ impl FreebuffEngine {
                     fingerprint: "opencode".into(),
                     timeout_ms: 10_000,
                     upstream_authorization: Some(format!("Bearer {token}")),
+                    fresh_connection: false,
                     headers,
                     body: Bytes::from(body),
                 })
@@ -1569,6 +1575,7 @@ impl FreebuffEngine {
                         fingerprint: "opencode".into(),
                         timeout_ms: 120_000,
                         upstream_authorization: Some(format!("Bearer {token}")),
+                        fresh_connection: false,
                         headers: chat_headers,
                         body: Bytes::from(body_bytes),
                     })

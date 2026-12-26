@@ -330,6 +330,7 @@ pub async fn fetch_live_quota(
             fingerprint: "opencode".into(),
             timeout_ms: 20_000,
             upstream_authorization: Some(format!("Bearer {token}")),
+            fresh_connection: false,
             headers,
             body: Bytes::new(),
         })
