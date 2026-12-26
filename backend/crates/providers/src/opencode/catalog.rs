@@ -310,11 +310,18 @@ pub struct ModelCatalogCache {
     live_free: Mutex<Option<(i64, Vec<OpenAiModelEntry>)>>,
     live_ovh: Mutex<Option<(i64, Vec<OpenAiModelEntry>)>>,
     live_kilocode: Mutex<Option<(i64, Vec<OpenAiModelEntry>)>>,
+    live_freecode: Mutex<Option<Vec<(String, String)>>>,
 }
 
 impl ModelCatalogCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_live_freecode(&self, models: Vec<(String, String)>) {
+        if let Ok(mut guard) = self.live_freecode.lock() {
+            *guard = Some(models);
+        }
     }
 
     pub async fn force_fetch_live_free(
@@ -797,7 +804,7 @@ impl ModelCatalogCache {
             }
         }
 
-        // Include Freecode models if the freecode provider is enabled
+        // Include Freecode models (live funded-models catalog when available, plus custom IDs).
         let freecode_enabled = store
             .provider_configs()
             .get_or_default("freecode")
@@ -806,15 +813,40 @@ impl ModelCatalogCache {
             .unwrap_or(true);
 
         if freecode_enabled {
-            for m in curated_models_for_provider(ProviderKind::Freecode) {
-                if seen.insert(m.id.to_string()) {
+            let live = self
+                .live_freecode
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|list| !list.is_empty());
+            let mut source: Vec<(String, String)> = match live {
+                Some(list) => list,
+                None => curated_models_for_provider(ProviderKind::Freecode)
+                    .iter()
+                    .map(|m| (m.id.to_string(), m.name.to_string()))
+                    .collect(),
+            };
+            if let Ok(Some(raw_custom)) = store
+                .settings()
+                .get_raw(crate::freecode::catalog::CUSTOM_MODELS_SETTING_KEY)
+                .await
+            {
+                for id in crate::freecode::catalog::parse_custom_models(Some(raw_custom)) {
+                    if !source.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&id)) {
+                        source.push((id.clone(), id));
+                    }
+                }
+            }
+
+            for (model_id, label) in source {
+                if seen.insert(model_id.clone()) {
                     let (supported_levels, default_level) = model_level_capabilities(
                         ProviderKind::Freecode,
-                        m.id,
+                        &model_id,
                         None,
                         None,
                     );
-                    let meta = freecode_model_metadata(m.id);
+                    let meta = freecode_model_metadata(&model_id);
                     let supports_vision = meta.map(|(_, v)| v).unwrap_or(false);
                     let live_limit = meta.map(|(ctx, _)| ModelLimitInfo {
                         context: Some(ctx as i64),
@@ -829,20 +861,20 @@ impl ModelCatalogCache {
                     let reasoning_hint = Some(!supported_levels.is_empty());
                     let (attachment, reasoning, modalities, tool_call) =
                         infer_model_capabilities(
-                            m.id,
+                            &model_id,
                             Some(supports_vision),
                             reasoning_hint,
                             live_modalities,
                             None,
                         );
                     let (limit, context_length, max_output_tokens) =
-                        infer_model_limits(m.id, live_limit);
+                        infer_model_limits(&model_id, live_limit);
                     out.push(OpenAiModelEntry {
-                        id: m.id.to_string(),
+                        id: model_id,
                         object: "model",
                         created: created_sec,
                         owned_by: "freecode".to_string(),
-                        display_name: m.name.to_string(),
+                        display_name: label,
                         supported_levels,
                         default_level,
                         attachment,

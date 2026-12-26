@@ -1123,7 +1123,7 @@ export function App() {
   const handleFetchCustomModels = useCallback(
     async (id: string) => {
       try {
-        if (id === "opencode" || id === "ovh" || id === "kilocode") {
+        if (id === "opencode" || id === "ovh" || id === "kilocode" || id === "freecode") {
           const res = await api.fetchProviderModels(id);
           notify(`Synced ${res.count ?? 0} live model(s) from ${res.name || id}`);
           await refreshActiveRoute();

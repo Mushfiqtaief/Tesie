@@ -748,6 +748,7 @@ export interface ProviderConnectionRecord {
 }
 
 export interface ProviderCatalogItem {
+  custom_models?: string[];
   id: string;
   name: string;
   prefix: string;

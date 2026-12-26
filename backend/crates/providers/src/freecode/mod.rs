@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod dpop;
 pub mod identity;
 pub mod oauth;
@@ -26,7 +27,7 @@ use crate::freecode::oauth::UpstreamError;
 use crate::freecode::protocol::{
     FreecodeAuthData, FREECODE_DEFAULT_API_ORIGIN, FREECODE_DEFAULT_AUTH_ORIGIN,
     FREECODE_DEFAULT_CLIENT_VERSION, HEADER_CONVERSATION, HEADER_CONVERSATION_CREATED_AT,
-    HEADER_SURFACE, PATH_MESSAGES, PATH_SESSION, PATH_USAGE,
+    HEADER_FUNDED_CATALOG, HEADER_SURFACE, PATH_CATALOG, PATH_MESSAGES, PATH_SESSION, PATH_USAGE,
 };
 use crate::opencode::executor::{
     ActiveRequestInfo, AttemptLeg, ProviderRequest, ProviderStreamResponse, extract_dial_phase,
@@ -37,6 +38,7 @@ use crate::translator::sse::{SsePreCommit, pre_commit_sse_response};
 use crate::translator::translate_request;
 
 const CONVERSATION_CACHE_LIMIT: usize = 512;
+const CATALOG_TTL_MS: i64 = 10 * 60 * 1000;
 const DEFAULT_COOLDOWN_MS: i64 = 45_000;
 const MAX_COOLDOWN_MS: i64 = 5 * 60 * 1000;
 
@@ -164,6 +166,8 @@ pub struct FreecodeEngine {
     oauth_sessions: Arc<Mutex<HashMap<String, OAuthSessionPollStatus>>>,
     token_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     conversations: Arc<Mutex<HashMap<String, (String, i64)>>>,
+    catalog_cache: Arc<Mutex<HashMap<String, (i64, Vec<(String, String)>)>>>,
+    catalog_labels: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl FreecodeEngine {
@@ -208,6 +212,8 @@ impl FreecodeEngine {
             oauth_sessions: Arc::new(Mutex::new(HashMap::new())),
             token_locks: Arc::new(Mutex::new(HashMap::new())),
             conversations: Arc::new(Mutex::new(HashMap::new())),
+            catalog_cache: Arc::new(Mutex::new(HashMap::new())),
+            catalog_labels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -384,12 +390,11 @@ impl FreecodeEngine {
             return Err(UpstreamError::from_body(status, &text).into());
         }
         let payload: Value = serde_json::from_str(&text).unwrap_or_default();
-        let models: Vec<String> = tesie_core::curated_models_for_provider(
-            tesie_core::ProviderKind::Freecode,
-        )
-        .iter()
-        .map(|m| m.id.to_string())
-        .collect();
+        let models: Vec<String> = self
+            .fetch_funded_models_for(&conn, &auth, &access, &proxy_name)
+            .await
+            .map(|(list, _)| list.into_iter().map(|(id, _)| id).collect())
+            .unwrap_or_default();
         let snapshot = quota::parse_usage_snapshot(&payload, models);
         let json =
             serde_json::to_string(&snapshot).map_err(|e| TesRouteError::Internal(e.to_string()))?;
@@ -399,6 +404,211 @@ impl FreecodeEngine {
             .update_quota_snapshot(&conn.id, &json, now_ms())
             .await;
         Ok(snapshot)
+    }
+
+    async fn fetch_funded_models_for(
+        &self,
+        conn: &ProviderConnection,
+        auth: &FreecodeAuthData,
+        access_token: &str,
+        proxy_name: &str,
+    ) -> Result<(Vec<(String, String)>, Option<String>)> {
+        let url = format!("{}{}", self.api_origin, PATH_CATALOG);
+        let extra = vec![(HEADER_FUNDED_CATALOG.to_string(), "1".to_string())];
+        let mut resp = self
+            .relay_authed(
+                auth,
+                access_token,
+                "GET",
+                &url,
+                Bytes::new(),
+                extra.clone(),
+                proxy_name,
+                20_000,
+            )
+            .await?;
+        let mut status = resp.status().as_u16();
+        let mut text = resp.text().await.unwrap_or_default();
+        if status == 403
+            && protocol::is_device_verification_error(
+                status,
+                protocol::extract_error_fields(&text).0.as_deref(),
+                &text,
+            )
+            && self.register_device(auth, access_token, proxy_name).await.is_ok()
+        {
+            resp = self
+                .relay_authed(
+                    auth,
+                    access_token,
+                    "GET",
+                    &url,
+                    Bytes::new(),
+                    extra,
+                    proxy_name,
+                    20_000,
+                )
+                .await?;
+            status = resp.status().as_u16();
+            text = resp.text().await.unwrap_or_default();
+        }
+        if !(200..300).contains(&status) {
+            return Err(UpstreamError::from_body(status, &text).into());
+        }
+        let payload: Value = serde_json::from_str(&text).map_err(|e| {
+            TesRouteError::Upstream {
+                status: 502,
+                message: format!("FreeCode catalog parse failed: {e}"),
+            }
+        })?;
+        let (models, default_model) = catalog::parse_funded_models(&payload);
+        if models.is_empty() {
+            return Err(TesRouteError::Upstream {
+                status: 502,
+                message: "FreeCode funded-models catalog is empty".into(),
+            });
+        }
+        let pairs: Vec<(String, String)> =
+            models.into_iter().map(|m| (m.id, m.label)).collect();
+        let now = now_ms();
+        if let Ok(mut guard) = self.catalog_cache.lock() {
+            guard.insert(conn.id.clone(), (now, pairs.clone()));
+        }
+        if let Ok(mut labels) = self.catalog_labels.lock() {
+            for (id, label) in &pairs {
+                labels.insert(id.clone(), label.clone());
+            }
+        }
+        Ok((pairs, default_model))
+    }
+
+    /// Live union of model catalogs across connected accounts (10-minute cache).
+    /// Pass `force = true` to re-fetch every account's funded-models catalog.
+    pub async fn live_models(&self, force: bool) -> Vec<(String, String)> {
+        let now = now_ms();
+        let conns = self
+            .store
+            .connections()
+            .list_enabled_for_provider("freecode", now)
+            .await
+            .unwrap_or_default();
+        let cfg = self
+            .store
+            .provider_configs()
+            .get_or_default("freecode")
+            .await
+            .ok();
+        let proxies = match &cfg {
+            Some(c) => self
+                .store
+                .proxies()
+                .list_for_provider_config(c)
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mihomo_states = self.mihomo.fetch_proxy_states().await.unwrap_or_default();
+
+        for conn in &conns {
+            let stale = {
+                let guard = self.catalog_cache.lock().unwrap();
+                guard
+                    .get(&conn.id)
+                    .map(|(ts, list)| force || now.saturating_sub(*ts) > CATALOG_TTL_MS || list.is_empty())
+                    .unwrap_or(true)
+            };
+            if !stale {
+                continue;
+            }
+            let mut auth = quota::parse_auth(conn);
+            if !auth.credential_ready() {
+                continue;
+            }
+            let Ok(access) = self.ensure_access_token(&conn.id, &mut auth).await else {
+                continue;
+            };
+            let (proxy_name, _) =
+                self.resolve_proxy_for_conn(conn, &proxies, &mihomo_states);
+            let _ = self
+                .fetch_funded_models_for(conn, &auth, &access, &proxy_name)
+                .await;
+        }
+
+        let mut merged: HashMap<String, String> = HashMap::new();
+        if let Ok(labels) = self.catalog_labels.lock() {
+            for (id, label) in labels.iter() {
+                merged.insert(id.clone(), label.clone());
+            }
+        }
+        if let Ok(cache) = self.catalog_cache.lock() {
+            for (ts, list) in cache.values() {
+                if now.saturating_sub(*ts) <= CATALOG_TTL_MS || merged.is_empty() {
+                    for (id, label) in list {
+                        merged.entry(id.clone()).or_insert_with(|| label.clone());
+                    }
+                }
+            }
+        }
+        let mut out: Vec<(String, String)> = merged.into_iter().collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn forget_account_model(&self, conn_id: &str, model_id: &str) {
+        let mut cache = self.catalog_cache.lock().unwrap();
+        if let Some((_, list)) = cache.get_mut(conn_id) {
+            list.retain(|(id, _)| !id.eq_ignore_ascii_case(model_id));
+        }
+    }
+
+    pub async fn custom_models(&self) -> Vec<String> {
+        let raw = self
+            .store
+            .settings()
+            .get_raw(catalog::CUSTOM_MODELS_SETTING_KEY)
+            .await
+            .ok()
+            .flatten();
+        catalog::parse_custom_models(raw)
+    }
+
+    pub async fn add_custom_model(&self, model_id: &str) -> Result<Vec<String>> {
+        let mut raw = model_id.trim();
+        if let Some(rest) = raw.strip_prefix("freecode/") {
+            raw = rest;
+        } else if let Some(rest) = raw.strip_prefix("fc/") {
+            raw = rest;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 200 || trimmed.chars().any(char::is_whitespace) {
+            return Err(TesRouteError::BadRequest(
+                "Custom model ID must be a non-empty model slug without spaces".into(),
+            ));
+        }
+        let mut models = self.custom_models().await;
+        if !models.iter().any(|m| m.eq_ignore_ascii_case(trimmed)) {
+            models.push(trimmed.to_string());
+        }
+        let json = serde_json::to_string(&models)
+            .map_err(|e| TesRouteError::Internal(e.to_string()))?;
+        self.store
+            .settings()
+            .set_raw_entry(catalog::CUSTOM_MODELS_SETTING_KEY, &json)
+            .await?;
+        Ok(models)
+    }
+
+    pub async fn remove_custom_model(&self, model_id: &str) -> Result<Vec<String>> {
+        let trimmed = model_id.trim();
+        let mut models = self.custom_models().await;
+        models.retain(|m| !m.eq_ignore_ascii_case(trimmed));
+        let json = serde_json::to_string(&models)
+            .map_err(|e| TesRouteError::Internal(e.to_string()))?;
+        self.store
+            .settings()
+            .set_raw_entry(catalog::CUSTOM_MODELS_SETTING_KEY, &json)
+            .await?;
+        Ok(models)
     }
 
     fn resolve_proxy_for_conn(
@@ -952,6 +1162,37 @@ impl FreecodeEngine {
                             status: 409,
                             message: msg,
                         });
+                        break;
+                    }
+                    _ if matches!(
+                        code.as_deref(),
+                        Some(
+                            "unsupported_model_route"
+                                | "model_not_available"
+                                | "model_unavailable"
+                                | "model_not_found"
+                        )
+                    ) =>
+                    {
+                        let msg = format!(
+                            "FreeCode model '{canonical_model}' not available on account ({}): {}",
+                            code.clone().unwrap_or_default(),
+                            err_text.chars().take(220).collect::<String>()
+                        );
+                        attempt_legs.push(attempt_leg(
+                            attempt_num,
+                            &proxy_name,
+                            egress_display.clone(),
+                            status,
+                            lat,
+                            "unsupported_model_route",
+                            &parsed.model_id,
+                            &canonical_model,
+                            None,
+                            Some(msg.clone()),
+                        ));
+                        self.forget_account_model(&conn.id, &canonical_model);
+                        last_error = Some(msg);
                         break;
                     }
                     400 | 404 | 413 | 422 => {

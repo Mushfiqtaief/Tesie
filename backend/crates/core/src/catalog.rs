@@ -881,17 +881,23 @@ pub fn freecode_model_metadata(canonical_id: &str) -> Option<(u64, bool)> {
 /// Normalizes a FreeCode model id (strips `freecode/` / `fc/` prefixes and
 /// maps known aliases) into `(canonical_id, display_name)`.
 pub fn canonical_freecode_model(raw_id: &str) -> (String, String) {
-    let clean = base_model_id(raw_id).trim().to_ascii_lowercase();
-    let stripped = clean
-        .strip_prefix("freecode/")
-        .or_else(|| clean.strip_prefix("fc/"))
-        .unwrap_or(&clean);
+    let base = base_model_id(raw_id).trim();
+    let lower = base.to_ascii_lowercase();
+    let cut = if lower.starts_with("freecode/") {
+        "freecode/".len()
+    } else if lower.starts_with("fc/") {
+        3
+    } else {
+        0
+    };
+    let stripped = &base[cut..];
     if let Some(m) = FREECODE_MODELS
         .iter()
         .find(|m| m.id.eq_ignore_ascii_case(stripped))
     {
         return (m.id.to_string(), m.name.to_string());
     }
+    // Unknown / custom model IDs pass through verbatim to the upstream catalog.
     (stripped.to_string(), stripped.to_string())
 }
 

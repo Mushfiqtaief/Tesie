@@ -181,6 +181,10 @@ pub fn admin_router(state: AdminState) -> Router {
             "/freecode/accounts/{id}/refresh-quota",
             post(refresh_single_freecode_quota),
         )
+        .route(
+            "/freecode/models",
+            post(add_freecode_model).delete(remove_freecode_model),
+        )
         .route("/connections", get(list_connections).post(create_connection))
         .route(
             "/connections/{id}",
@@ -679,6 +683,8 @@ struct ProxyWithQuota {
 async fn list_models_admin(
     State(state): State<AdminState>,
 ) -> std::result::Result<Json<Value>, Response> {
+    let fc_live = state.engine.freecode().live_models(false).await;
+    state.catalog.set_live_freecode(fc_live);
     let models = state
         .catalog
         .list_models(
@@ -2019,6 +2025,48 @@ async fn refresh_freecode_quotas(
     })))
 }
 
+#[derive(Deserialize)]
+struct FreecodeModelInput {
+    #[serde(alias = "model", alias = "id")]
+    model_id: String,
+}
+
+async fn add_freecode_model(
+    State(state): State<AdminState>,
+    Json(input): Json<FreecodeModelInput>,
+) -> std::result::Result<Json<Value>, Response> {
+    let custom = state
+        .engine
+        .freecode()
+        .add_custom_model(&input.model_id)
+        .await
+        .map_err(err_resp)?;
+    let live = state.engine.freecode().live_models(false).await;
+    let mut models: Vec<String> = live.into_iter().map(|(id, _)| format!("fc/{id}")).collect();
+    for m in &custom {
+        if !models.contains(m) && !models.iter().any(|x| x.eq_ignore_ascii_case(&format!("fc/{m}"))) {
+            models.push(format!("fc/{m}"));
+        }
+    }
+    Ok(Json(json!({
+        "custom_models": custom,
+        "models": models
+    })))
+}
+
+async fn remove_freecode_model(
+    State(state): State<AdminState>,
+    Json(input): Json<FreecodeModelInput>,
+) -> std::result::Result<Json<Value>, Response> {
+    let custom = state
+        .engine
+        .freecode()
+        .remove_custom_model(&input.model_id)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "custom_models": custom })))
+}
+
 async fn refresh_single_freecode_quota(
     State(state): State<AdminState>,
     Path(id): Path<String>,
@@ -3097,6 +3145,9 @@ async fn list_providers(
     State(state): State<AdminState>,
 ) -> std::result::Result<Json<Value>, Response> {
     let now = now_ms();
+    let fc_live = state.engine.freecode().live_models(false).await;
+    state.catalog.set_live_freecode(fc_live);
+    let freecode_custom_models = state.engine.freecode().custom_models().await;
     let (
         settings_res,
         oc_cfg_res,
@@ -3608,6 +3659,7 @@ async fn list_providers(
         "cooling_units": freecode_cooling,
         "total_units": freecode_accounts.len(),
         "accounts": freecode_accounts,
+        "custom_models": freecode_custom_models,
         "refreshed_at": now,
         "models": freecode_models
     }));
@@ -4339,6 +4391,17 @@ async fn fetch_provider_models_handler(
                 "status": "ok",
                 "provider": "kilocode",
                 "name": "KiloCode",
+                "count": count,
+                "models": live,
+            })))
+        }
+        "freecode" => {
+            let live = state.engine.freecode().live_models(true).await;
+            let count = live.len();
+            Ok(Json(json!({
+                "status": "ok",
+                "provider": "freecode",
+                "name": "FreeCode",
                 "count": count,
                 "models": live,
             })))

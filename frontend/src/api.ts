@@ -617,6 +617,24 @@ export const api = {
     });
   },
 
+  addFreecodeModel: async (
+    modelId: string,
+  ): Promise<{ custom_models: string[]; models: string[] }> => {
+    return requestJson("/api/admin/freecode/models", {
+      method: "POST",
+      body: JSON.stringify({ model_id: modelId }),
+    });
+  },
+
+  removeFreecodeModel: async (
+    modelId: string,
+  ): Promise<{ custom_models: string[] }> => {
+    return requestJson("/api/admin/freecode/models", {
+      method: "DELETE",
+      body: JSON.stringify({ model_id: modelId }),
+    });
+  },
+
   refreshSingleFreecodeQuota: async (
     id: string,
   ): Promise<{ quota: FreecodeAccountView["quota"]; accounts: FreecodeAccountView[] }> => {

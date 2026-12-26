@@ -169,6 +169,8 @@ async fn list_models(
         .get_settings()
         .await
         .unwrap_or_default();
+    let fc_live = state.engine.freecode().live_models(false).await;
+    state.catalog.set_live_freecode(fc_live);
     let mut models = state
         .catalog
         .list_models(

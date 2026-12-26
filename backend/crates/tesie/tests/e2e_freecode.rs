@@ -177,6 +177,27 @@ async fn mock_session(State(st): State<MockFreecodeState>, headers: HeaderMap) -
         .unwrap()
 }
 
+async fn mock_funded_models(State(_st): State<MockFreecodeState>, headers: HeaderMap) -> Response {
+    assert_eq!(
+        header_str(&headers, "x-freecode-desktop-funded-catalog"),
+        "1"
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({
+                "models": [
+                    { "id": "free", "label": "DeepSeek 4.1 Flash" },
+                    { "id": "custom-live", "label": "Account Custom Model" }
+                ],
+                "defaultModel": "free"
+            })
+            .to_string(),
+        ))
+        .unwrap()
+}
+
 async fn mock_usage(State(st): State<MockFreecodeState>, headers: HeaderMap) -> Response {
     assert!(header_str(&headers, "authorization").starts_with("DPoP "));
     st.session_calls.fetch_add(1, Ordering::SeqCst);
@@ -284,6 +305,7 @@ async fn setup_app(
         .route("/api/auth/oauth2/token", post(mock_token))
         .route("/api/auth/get-session", get(mock_session))
         .route("/api/workspace/usage", get(mock_usage))
+        .route("/api/workspace/funded-models", get(mock_funded_models))
         .route("/api/workspace/inference/v1/messages", post(mock_messages))
         .with_state(mock);
 
@@ -444,8 +466,10 @@ async fn e2e_freecode_device_oauth_and_inference() {
         .iter()
         .filter_map(|m| m["id"].as_str())
         .collect();
+    // Live funded-models catalog drives /v1/models once an account is connected.
     assert!(ids.contains(&"free"), "expected free model, got {ids:?}");
-    assert!(ids.contains(&"gemini-neon"));
+    assert!(ids.contains(&"custom-live"), "expected live catalog model, got {ids:?}");
+    assert!(!ids.contains(&"gemini-neon"), "unfunded curated model should not be advertised");
 
     // 3) Inference: 403 device_verification_required -> get-session -> retry.
     mock.device_check_once.store(true, Ordering::SeqCst);
@@ -577,4 +601,111 @@ async fn e2e_freecode_import_fcv3_credential_and_stream() {
         .unwrap();
     assert_eq!(conns.len(), 1);
     assert!(conns[0].name.contains("Imported") || conns[0].email.as_deref() == Some("dev@example.com"));
+}
+
+
+#[tokio::test]
+async fn e2e_freecode_live_catalog_and_custom_models() {
+    let mock = MockFreecodeState::default();
+    let (base, _mock_base, _store, _mihomo, _work_dir, jwk) = setup_app(mock).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Seed one account so funded-models can be fetched.
+    let cred = format!(
+        "fcv3:{}",
+        json!({
+            "refreshToken": "fc_rt_catalog",
+            "dpopPrivateJwk": jwk
+        })
+    );
+    client
+        .post(format!("{base}/api/admin/freecode/accounts/import"))
+        .json(&json!({ "label": "Cat", "auth_token": cred }))
+        .send()
+        .await
+        .unwrap();
+
+    // Force live model fetch via admin endpoint.
+    let fetched: Value = client
+        .post(format!("{base}/api/admin/providers/freecode/fetch-models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched["count"], 2, "{fetched}");
+
+    // /v1/models reflects live upstream catalog, not the static curated guesses.
+    let models: Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<String> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["owned_by"] == "freecode")
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect();
+    assert!(ids.contains(&"free".to_string()));
+    assert!(ids.contains(&"custom-live".to_string()));
+    assert!(!ids.contains(&"gemini-neon".to_string()), "stale curated id should not be listed: {ids:?}");
+
+    // Add a custom model ID and verify it appears and passes through verbatim.
+    let added: Value = client
+        .post(format!("{base}/api/admin/freecode/models"))
+        .json(&json!({ "model_id": "MyCustom-Slug" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(added["custom_models"].as_array().unwrap().contains(&json!("MyCustom-Slug")));
+
+    let models: Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let has_custom = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["owned_by"] == "freecode" && m["id"] == "MyCustom-Slug");
+    assert!(has_custom, "custom model missing from /v1/models");
+
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "freecode/MyCustom-Slug",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("hi from freecode"), "{text}");
+
+    // Remove custom model.
+    let removed: Value = client
+        .delete(format!("{base}/api/admin/freecode/models"))
+        .json(&json!({ "model_id": "MyCustom-Slug" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(removed["custom_models"].as_array().unwrap().is_empty());
 }

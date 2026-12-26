@@ -1052,6 +1052,52 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
     return (fbProv?.accounts as FreebuffAccountView[]) ?? [];
   }, [activeProvider, freebuffAccounts, providers]);
 
+  const [fcCustomModelInput, setFcCustomModelInput] = useState("");
+  const [fcCustomLocal, setFcCustomLocal] = useState<string[] | null>(null);
+  const [fcCustomBusy, setFcCustomBusy] = useState(false);
+  const [fcCustomError, setFcCustomError] = useState<string | null>(null);
+  useEffect(() => {
+    setFcCustomLocal(null);
+    setFcCustomError(null);
+    setFcCustomModelInput("");
+  }, [activeProvider?.id]);
+  const fcCustomModels: string[] =
+    fcCustomLocal ?? activeProvider?.custom_models ?? [];
+
+  async function handleAddFreecodeCustomModel(e: React.FormEvent) {
+    e.preventDefault();
+    const value = fcCustomModelInput.trim();
+    if (!value) return;
+    setFcCustomBusy(true);
+    setFcCustomError(null);
+    try {
+      const res = await api.addFreecodeModel(value);
+      setFcCustomLocal(res.custom_models || []);
+      setFcCustomModelInput("");
+      if (onModelsChanged) await onModelsChanged();
+      else await onRefreshQuotas();
+    } catch (err) {
+      setFcCustomError(err instanceof Error ? err.message : "Failed to add model");
+    } finally {
+      setFcCustomBusy(false);
+    }
+  }
+
+  async function handleRemoveFreecodeCustomModel(modelId: string) {
+    setFcCustomBusy(true);
+    setFcCustomError(null);
+    try {
+      const res = await api.removeFreecodeModel(modelId);
+      setFcCustomLocal(res.custom_models || []);
+      if (onModelsChanged) await onModelsChanged();
+      else await onRefreshQuotas();
+    } catch (err) {
+      setFcCustomError(err instanceof Error ? err.message : "Failed to remove model");
+    } finally {
+      setFcCustomBusy(false);
+    }
+  }
+
   const externalPoolProxies = useMemo(
     () => proxies.filter((p) => !p.is_direct),
     [proxies],
@@ -2640,7 +2686,8 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               (isCustom ||
                 activeProvider.id === "opencode" ||
                 activeProvider.id === "ovh" ||
-                activeProvider.id === "kilocode") && (
+                activeProvider.id === "kilocode" ||
+                activeProvider.id === "freecode") && (
                 <Button
                   variant="secondary"
                   size="sm"
@@ -3510,6 +3557,77 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               })}
             </div>
           )}
+        </section>
+      )}
+
+      {isFreecode && (
+        <section className="space-y-3.5">
+          <div className="tr-surface-card space-y-4 rounded-2xl p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                  FreeCode Model Catalog
+                </h3>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                  Models are synced live from your account&apos;s <code className="font-mono">/api/workspace/funded-models</code> catalog (use Fetch /models above to refresh).
+                  Only models returned by upstream are published by default. You can also add custom upstream model IDs or call any ID as <code className="font-mono">fc/&lt;model-id&gt;</code>.
+                </p>
+              </div>
+            </div>
+
+            {fcCustomError && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {fcCustomError}
+              </div>
+            )}
+
+            <form onSubmit={handleAddFreecodeCustomModel} className="flex flex-wrap items-end gap-2">
+              <div className="min-w-56 flex-1">
+                <label className="mb-1 block text-xs text-[var(--text-muted)]">
+                  Add custom upstream model ID
+                </label>
+                <input
+                  type="text"
+                  value={fcCustomModelInput}
+                  onChange={(e) => setFcCustomModelInput(e.target.value)}
+                  placeholder="e.g. ergo or muse-ember (exact upstream model id)"
+                  className={`${INPUT_CLASS} font-mono text-xs`}
+                  autoComplete="off"
+                />
+              </div>
+              <Button
+                type="submit"
+                variant="secondary"
+                size="md"
+                disabled={fcCustomBusy || !fcCustomModelInput.trim()}
+              >
+                <Plus className="h-4 w-4" />
+                Add Model
+              </Button>
+            </form>
+
+            {fcCustomModels.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {fcCustomModels.map((id) => (
+                  <span
+                    key={id}
+                    className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-xs text-[var(--text-secondary)]"
+                  >
+                    {id}
+                    <button
+                      type="button"
+                      disabled={fcCustomBusy}
+                      onClick={() => void handleRemoveFreecodeCustomModel(id)}
+                      className="text-rose-400 hover:text-rose-300 disabled:opacity-50"
+                      aria-label={`Remove ${id}`}
+                    >
+                      ✕
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
         </section>
       )}
 
