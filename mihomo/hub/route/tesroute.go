@@ -39,6 +39,9 @@ import (
 const (
 	// Sorted non-GREASE cipher-suite SHA-256 prefix matching Bun 1.4.x BoringSSL:
 	// JA4 = t13d1713h1_5b57614c22b0_...
+	// Only the cipher segment is claimed here: the signature-algorithm segment
+	// follows the Bun capture order in newOpenCodeClientHelloSpec and has not
+	// been re-measured, so a full JA4 sig hash should be treated as approx.
 	opencodeJA4CipherHash = "5b57614c22b0"
 	defaultTraceURL       = "https://www.cloudflare.com/cdn-cgi/trace"
 )
@@ -70,7 +73,10 @@ func mustBuildDirectProxy() C.Proxy {
 
 // newOpenCodeClientHelloSpec returns the exact TLS ClientHelloSpec captured from
 // Bun 1.4.3's BoringSSL runtime (used by official OpenCode 1.x & 2.x CLI builds):
-//   - JA4 = t13d1713h1_5b57614c22b0_...
+//   - JA4 = t13d1713h1_5b57614c22b0_... (signature-algorithm segment follows
+//     the Bun capture order below — 0x0807 Ed25519 and 0x0603
+//     ECDSAWithP521AndSHA512 after the SHA-512 entries — and is not
+//     re-measured, so treat the full sig hash as approx)
 //   - 17 cipher suites, no GREASE, no padding
 //   - ALPN: ["http/1.1"] ONLY (Bun's fetch speaks HTTP/1.1 only)
 //   - 13 extensions in exact BoringSSL order including status_request (0x0005),
@@ -120,10 +126,10 @@ func newOpenCodeClientHelloSpec() utls.ClientHelloSpec {
 				utls.ECDSAWithP384AndSHA384,
 				utls.PSSWithSHA384,
 				utls.PKCS1WithSHA384,
-				utls.Ed25519,
-				utls.ECDSAWithP521AndSHA512,
 				utls.PSSWithSHA512,
 				utls.PKCS1WithSHA512,
+				utls.SignatureScheme(0x0807), // Ed25519
+				utls.SignatureScheme(0x0603), // ECDSAWithP521AndSHA512
 				utls.PKCS1WithSHA1,
 			}},
 			&utls.SCTExtension{},
@@ -230,12 +236,14 @@ func dialProxyRawConn(ctx context.Context, proxy C.Proxy, host string, port stri
 //      `Accept: */*`, `Host: ...`, and `Accept-Encoding: gzip, deflate, br, zstd`.
 //   2. Idle pooled connections run a background 1-byte Peek watcher so connections
 //      closed by upstream or SOCKS5 proxies while idle are evicted immediately, and
-//      any reused connection that drops before sending a response byte is retried
-//      once on a fresh TCP/TLS tunnel (eliminating spurious `Post "...": EOF` errors).
+//      a reused connection that drops before sending a response byte is retried
+//      once on a fresh TCP/TLS tunnel only when the request is replayable
+//      (GET/HEAD/OPTIONS, or any method carrying an Idempotency-Key; a POST
+//      without one surfaces the error instead of risking duplicate inference).
 
 var bunCommonHeaders = []string{
 	"Accept", "Accept-Charset", "Accept-Encoding", "Accept-Language", "Authorization", "Cache-Control",
-	"Connection", "Content-Encoding", "Content-Language", "Content-Length", "Content-Type", "Cookie", "DNT",
+	"Connection", "Content-Encoding", "Content-Language", "Content-Type", "Cookie", "DNT",
 	"Expect", "Host", "If-None-Match", "Keep-Alive", "Last-Event-Id", "Origin", "Pragma",
 	"Proxy-Authorization", "Range", "Referer", "Sec-Fetch-Mode", "TE", "Upgrade-Insecure-Requests",
 	"User-Agent",
@@ -312,8 +320,11 @@ func (t *bunRelayTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			return resp, nil
 		}
 		// If a pooled keep-alive connection was closed by the SOCKS5/HTTP proxy or
-		// upstream right before the first response byte, dial one fresh connection.
-		if wasReused && dropped && !retried && ctx.Err() == nil {
+		// upstream right before the first response byte, dial one fresh connection —
+		// but only when the request is safe to replay (bunReplayable). A POST
+		// without an Idempotency-Key surfaces the error instead of risking a
+		// duplicate inference if the server did process the dropped request.
+		if wasReused && dropped && !retried && ctx.Err() == nil && bunReplayable(req) {
 			continue
 		}
 		if ctx.Err() != nil {
@@ -321,6 +332,24 @@ func (t *bunRelayTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 		return nil, err
 	}
+}
+
+// bunReplayable reports whether a dropped reused connection may be retried
+// once on a fresh connection. Safe methods (GET/HEAD/OPTIONS) always replay;
+// any other method (e.g. POST) replays only when the caller opted into
+// duplicate suppression with an Idempotency-Key header. A POST without one
+// must surface the drop: the server may have processed it, and replaying
+// would double-bill the inference. Mirrors bunReplayable in the Go reference
+// (internal/httpx/bun.go), restricted to the spec'd key to keep the guard tight.
+func bunReplayable(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	switch strings.ToUpper(req.Method) {
+	case "", http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	return strings.TrimSpace(req.Header.Get("Idempotency-Key")) != ""
 }
 
 func readBunRequestBody(req *http.Request) ([]byte, error) {
@@ -727,13 +756,15 @@ func bunRequestHead(req *http.Request, body []byte) ([]byte, bool, error) {
 
 	var head strings.Builder
 	head.WriteString(method + " " + requestURI + " HTTP/1.1\r\n")
-	wroteLength := false
+	// Bun writes Content-Length last in the head (after Accept-Encoding),
+	// not in its alphabetical common-header position. Emit the remaining
+	// common headers here and defer Content-Length to the tail below.
 	for _, name := range bunCommonHeaders {
 		lower := strings.ToLower(name)
-		if lower == "content-length" && body != nil {
-			head.WriteString(name + ": " + strconv.Itoa(len(body)) + "\r\n")
+		if lower == "content-length" {
+			// Defensive if Content-Length ever returns to bunCommonHeaders:
+			// its value is owned by the transport and written last.
 			delete(values, lower)
-			wroteLength = true
 			continue
 		}
 		if value, ok := values[lower]; ok {
@@ -767,7 +798,7 @@ func bunRequestHead(req *http.Request, body []byte) ([]byte, bool, error) {
 	if !hasEncoding {
 		head.WriteString("Accept-Encoding: gzip, deflate, br, zstd\r\n")
 	}
-	if body != nil && !wroteLength {
+	if body != nil {
 		head.WriteString("Content-Length: " + strconv.Itoa(len(body)) + "\r\n")
 	}
 	head.WriteString("\r\n")
@@ -1188,6 +1219,22 @@ func tesrouteEgressProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	delayMs := time.Since(start).Milliseconds()
 
+	// A Cloudflare trace that reports the egress is not behind WARP must not
+	// be reported as a good egress: the caller would pin traffic to a direct
+	// exit believing it is tunneled. Bodies without a warp= field (non-CF
+	// trace endpoints) keep the plain IP-parse behavior below.
+	if warp, hasWarp := parseWarpField(bodyBytes); hasWarp && !strings.EqualFold(warp, "on") {
+		render.Status(r, http.StatusBadGateway)
+		render.JSON(w, r, render.M{
+			"error":  "probe_warp_off",
+			"phase":  "warp_off",
+			"proxy":  proxyName,
+			"status": resp.StatusCode,
+			"detail": fmt.Sprintf("egress probe reports warp=%s (egress is not behind WARP)", warp),
+		})
+		return
+	}
+
 	ip, err := parseEgressIP(bodyBytes)
 	if err != nil {
 		render.Status(r, http.StatusBadGateway)
@@ -1205,6 +1252,21 @@ func tesrouteEgressProbe(w http.ResponseWriter, r *http.Request) {
 		"egress_ip": ip,
 		"delay_ms":  delayMs,
 	})
+}
+
+// parseWarpField extracts the `warp=` value from a Cloudflare /cdn-cgi/trace
+// body. hasWarp is false when the body carries no warp= field at all (e.g. a
+// non-Cloudflare trace endpoint), in which case callers keep their plain
+// IP-parse behavior. Mirrors the warp= check in the reference exit probe
+// (internal/warp/exit.go parseTrace).
+func parseWarpField(body []byte) (string, bool) {
+	for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "warp=") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "warp=")), true
+		}
+	}
+	return "", false
 }
 
 func parseEgressIP(body []byte) (string, error) {

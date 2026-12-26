@@ -15,6 +15,7 @@ import (
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptest"
+	utls "github.com/metacubex/utls"
 )
 
 func isGREASEValue(v uint16) bool {
@@ -177,7 +178,6 @@ func TestTesRouteBunRequestHeadWireLayout(t *testing.T) {
 	wantLines := []string{
 		"POST /inference/openai/v1/chat/completions HTTP/1.1",
 		"Authorization: Bearer public",
-		"Content-Length: 15",
 		"Content-Type: application/json",
 		"User-Agent: opencode/latest/2.1.1/cli",
 		"x-opencode-client: cli",
@@ -186,6 +186,8 @@ func TestTesRouteBunRequestHeadWireLayout(t *testing.T) {
 		"Accept: */*",
 		"Host: opencode.ai",
 		"Accept-Encoding: gzip, deflate, br, zstd",
+		// Bun writes Content-Length last in the head, after Accept-Encoding.
+		"Content-Length: 15",
 	}
 	gotLines := strings.Split(strings.TrimSuffix(head, "\r\n\r\n"), "\r\n")
 	if strings.Join(gotLines, "\n") != strings.Join(wantLines, "\n") {
@@ -301,6 +303,106 @@ func TestTesRouteParseEgressIP(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTesRouteBunReplayable(t *testing.T) {
+	cases := []struct {
+		name       string
+		method     string
+		idemKey    string
+		wantReplay bool
+	}{
+		{name: "GET replays", method: "GET", wantReplay: true},
+		{name: "HEAD replays", method: "HEAD", wantReplay: true},
+		{name: "OPTIONS replays", method: "OPTIONS", wantReplay: true},
+		{name: "empty method replays as GET", method: "", wantReplay: true},
+		{name: "POST without idempotency key must not replay", method: "POST", wantReplay: false},
+		{name: "POST with Idempotency-Key replays", method: "POST", idemKey: "req-123", wantReplay: true},
+		{name: "PUT without key must not replay", method: "PUT", wantReplay: false},
+		{name: "DELETE with blank key must not replay", method: "DELETE", idemKey: "  ", wantReplay: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, "https://opencode.ai/v1/chat/completions", nil)
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			if tc.idemKey != "" {
+				req.Header.Set("Idempotency-Key", tc.idemKey)
+			}
+			if tc.method == "" {
+				// http.NewRequest normalizes "" to GET; clear it explicitly.
+				req.Method = ""
+			}
+			if got := bunReplayable(req); got != tc.wantReplay {
+				t.Fatalf("bunReplayable(method=%q idem=%q) = %v, want %v", tc.method, tc.idemKey, got, tc.wantReplay)
+			}
+		})
+	}
+}
+
+func TestTesRouteSignatureSchemesCaptureOrder(t *testing.T) {
+	spec := newOpenCodeClientHelloSpec()
+	var found *utls.SignatureAlgorithmsExtension
+	for _, ext := range spec.Extensions {
+		if e, ok := ext.(*utls.SignatureAlgorithmsExtension); ok {
+			found = e
+		}
+	}
+	if found == nil {
+		t.Fatal("no SignatureAlgorithmsExtension in spec")
+	}
+	got := make([]uint16, 0, len(found.SupportedSignatureAlgorithms))
+	for _, s := range found.SupportedSignatureAlgorithms {
+		got = append(got, uint16(s))
+	}
+	// Exact Bun 1.3.14 capture order (Go reference bun_dial.go): 0x0807
+	// (Ed25519) and 0x0603 (ECDSAWithP521AndSHA512) sit after the SHA-512
+	// pair and before PKCS1WithSHA1.
+	want := []uint16{
+		0x0403, // ECDSAWithP256AndSHA256
+		0x0804, // PSSWithSHA256
+		0x0401, // PKCS1WithSHA256
+		0x0503, // ECDSAWithP384AndSHA384
+		0x0805, // PSSWithSHA384
+		0x0501, // PKCS1WithSHA384
+		0x0806, // PSSWithSHA512
+		0x0601, // PKCS1WithSHA512
+		0x0807, // Ed25519
+		0x0603, // ECDSAWithP521AndSHA512
+		0x0201, // PKCS1WithSHA1
+	}
+	if len(got) != len(want) {
+		t.Fatalf("signature schemes = %04x (%d), want %04x (%d)", got, len(got), want, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("signature scheme[%d] = 0x%04x, want 0x%04x (full got=%04x want=%04x)", i, got[i], want[i], got, want)
+		}
+	}
+}
+
+func TestTesRouteParseWarpField(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		want    string
+		wantHas bool
+	}{
+		{name: "warp on", body: "fl=1\nh=cloudflare.com\nip=103.35.111.126\nwarp=on\n", want: "on", wantHas: true},
+		{name: "warp off", body: "fl=1\nh=cloudflare.com\nip=103.35.111.126\nwarp=off\n", want: "off", wantHas: true},
+		{name: "no warp field", body: "fl=1\nh=cloudflare.com\nip=103.35.111.126\n", want: "", wantHas: false},
+		{name: "json body has no warp field", body: `{"ip":"198.51.100.42"}`, want: "", wantHas: false},
+		{name: "empty body", body: "", want: "", wantHas: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, has := parseWarpField([]byte(tc.body))
+			if got != tc.want || has != tc.wantHas {
+				t.Fatalf("parseWarpField(%q) = (%q, %v), want (%q, %v)", tc.body, got, has, tc.want, tc.wantHas)
 			}
 		})
 	}
