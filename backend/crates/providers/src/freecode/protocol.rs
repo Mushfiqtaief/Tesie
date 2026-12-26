@@ -134,8 +134,10 @@ pub fn extract_error_fields(body: &str) -> (Option<String>, Option<String>) {
             if code.is_none() {
                 code = obj.get("type").and_then(Value::as_str).map(str::to_string);
             }
-            if message.is_none() {
-                message = obj.get("message").and_then(Value::as_str).map(str::to_string);
+            if let Some(em) = obj.get("message").and_then(Value::as_str).map(str::to_string) {
+                // Nested error.message is the full upstream message; top-level
+                // message can be a truncated copy.
+                message = Some(em);
             }
         } else if let Some(s) = err.as_str()
             && code.is_none()
@@ -144,6 +146,19 @@ pub fn extract_error_fields(body: &str) -> (Option<String>, Option<String>) {
         }
     }
     (code, message)
+}
+
+/// True for upstream device-attestation failures (`device_verification_required`
+/// plus the generic 403 "couldn't verify this device" api_error body).
+pub fn is_device_verification_error(status: u16, code: Option<&str>, body: &str) -> bool {
+    if status != 403 {
+        return false;
+    }
+    if code.map(|c| c == "device_verification_required").unwrap_or(false) {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("verify this device") || lower.contains("device_verification")
 }
 
 #[cfg(test)]

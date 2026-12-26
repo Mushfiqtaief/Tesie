@@ -829,12 +829,22 @@ pub fn salt_suffix(salt: &str) -> String {
 
 pub fn derive_snapshot(base: &MachineSnapshot, salt: &str) -> MachineSnapshot {
     let mut out = base.clone();
-    if !out.machine_id.is_empty() {
-        out.machine_id = derive_uuid(salt, "machine", &out.machine_id);
-    }
-    if !out.system.uuid.is_empty() {
-        out.system.uuid = derive_uuid(salt, "uuid", &out.system.uuid);
-    }
+    // Containers frequently lack a readable machineId / product_uuid (non-root
+    // cannot read root-only /sys DMI ids, and /etc/machine-id is often empty).
+    // Upstream requires quality=strong, so fall back to a salt-derived seed so
+    // every account still presents a strong device identity.
+    let machine_base = if !out.machine_id.is_empty() {
+        out.machine_id.clone()
+    } else {
+        format!("container-seed:{}", out.os.hostname)
+    };
+    let uuid_base = if !out.system.uuid.is_empty() {
+        out.system.uuid.clone()
+    } else {
+        machine_base.clone()
+    };
+    out.machine_id = derive_uuid(salt, "machine", &machine_base);
+    out.system.uuid = derive_uuid(salt, "uuid", &uuid_base);
     if !out.os.hostname.is_empty() {
         out.os.hostname = format!("{}-{}", out.os.hostname, salt_suffix(salt));
     }
@@ -910,6 +920,10 @@ mod tests {
         let id = compute_identity(&sample_snapshot());
         assert_eq!(id.quality, "strong");
         assert_eq!(id.fingerprint, "s8YmnQWmcjQUYaBJFI2mPHtghOdc9ZF2w3WR_YQJNLs");
+        assert_eq!(
+            id.encoded(),
+            "eyJ2IjoxLCJmIjoiczhZbW5RV21jalFVWWFCSkZJMm1QSHRnaE9kYzlaRjJ3M1dSX1lRSk5McyIsInEiOiJzdHJvbmciLCJjIjp7ImhhcmR3YXJlX3NlcmlhbCI6IklxbXNVRWRscENUalVJV2VoQkJsYmFPeW9qa0thOEU4MV9aWC11ZDcwdlUiLCJoYXJkd2FyZV91dWlkIjoiRmVHbnR1YUItcWgyT2pSelh3ODI3azFPRUNaQVVRamtrbV9jTFk2YTZ3USIsImhvc3RuYW1lIjoiSmU1QlVxSUhHczdHbmd2WjB6V2ktMTBpSC1LMTFEV3NZb1lNUW4tZ3JtMCIsIm1hYyI6WyJhYVJSc1E2NkYyWUMxd0Z3bzc5OTVscVNEQjY4ZDZEOVZEVkY0Rlhqd2VnIl0sIm9zX21hY2hpbmUiOiItc0RzV0pyLThQdDJCMzh1QW5uX3pQODRTTUsyY09fd1lmLW5XSTBkdHk0Iiwic3lzdGVtX3NoYXBlIjoiUk5TUHZEMGxpVnIwZkRIVVBIZFU3ZXVBRkhtcWZ0aUpESm5QRnlyV3A4cyJ9fQ"
+        );
         let encoded = id.encoded();
         let raw = URL_SAFE_NO_PAD.decode(encoded).unwrap();
         let payload: Value = serde_json::from_slice(&raw).unwrap();
@@ -987,6 +1001,30 @@ mod tests {
             derive_uuid("aaaa1111111111111111111111111111", "machine", &base.machine_id).len(),
             36
         );
+    }
+
+    #[test]
+    fn derived_identity_is_strong_even_without_host_machine_ids() {
+        // Simulates debian:bookworm-slim container: empty /etc/machine-id and
+        // unreadable root-only product_uuid.
+        let bare = normalize_snapshot(MachineSnapshot {
+            network: SnapshotNetwork {
+                interface_count: 1,
+                mac_addresses: vec!["54:6c:eb:1a:7a:c5".into()],
+            },
+            os: SnapshotOs {
+                hostname: "a1b2c3d4".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_ne!(compute_identity(&bare).quality, "strong");
+        let derived = compute_identity(&derive_snapshot(&bare, "salt-1234567890abcdef"));
+        assert_eq!(derived.quality, "strong");
+        assert!(derived.components.contains_key("os_machine"));
+        assert!(derived.components.contains_key("hardware_uuid"));
+        let again = compute_identity(&derive_snapshot(&bare, "salt-1234567890abcdef"));
+        assert_eq!(derived.fingerprint, again.fingerprint);
     }
 
     #[test]

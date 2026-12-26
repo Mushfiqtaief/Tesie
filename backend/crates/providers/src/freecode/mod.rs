@@ -19,6 +19,7 @@ use tesie_core::{
 };
 use tesie_proxy::{MihomoController, RelayRequest};
 use tesie_store::{Store, now_ms};
+use tracing::warn;
 
 use crate::antigravity::oauth::{OAuthSessionPollStatus, StartedOAuthFlow};
 use crate::freecode::oauth::UpstreamError;
@@ -51,6 +52,8 @@ pub struct FreecodeAccountView {
     pub created_at: i64,
     pub updated_at: i64,
     pub user_id: Option<String>,
+    pub identity_quality: String,
+    pub fingerprint: String,
     pub quota: Option<FreecodeQuotaSnapshot>,
 }
 
@@ -288,6 +291,14 @@ impl FreecodeEngine {
                 created_at: c.created_at,
                 updated_at: c.updated_at,
                 user_id: auth.user_id.clone(),
+                identity_quality: identity::detect_identity_for_salt(
+                    auth.device_salt.as_deref().unwrap_or(""),
+                )
+                .quality,
+                fingerprint: identity::detect_identity_for_salt(
+                    auth.device_salt.as_deref().unwrap_or(""),
+                )
+                .fingerprint,
                 quota: quota::snapshot_for_connection(&c),
             });
         }
@@ -549,6 +560,20 @@ impl FreecodeEngine {
         }
         let payload: Value = serde_json::from_str(&text).unwrap_or_default();
         let user = payload.get("user").cloned().unwrap_or_default();
+        let has_id = user
+            .get("id")
+            .map(|v| match v {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Number(_) => true,
+                _ => false,
+            })
+            .unwrap_or(false);
+        if !has_id {
+            return Err(TesRouteError::Upstream {
+                status: 403,
+                message: "FreeCode get-session returned no user (device not registered)".into(),
+            });
+        }
         Ok(oauth::SessionUser {
             user_id: user
                 .get("id")
@@ -724,9 +749,21 @@ impl FreecodeEngine {
                 }
             };
 
+            if !auth.device_registered {
+                match self.register_device(&auth, &access_token, &proxy_name).await {
+                    Ok(_) => {
+                        auth.device_registered = true;
+                        self.persist_auth(&conn.id, &auth).await;
+                    }
+                    Err(err) => {
+                        warn!(account = %conn.name, "FreeCode device pre-registration failed: {err}");
+                    }
+                }
+            }
+
             let mut conn_fatal: Option<TesRouteError> = None;
 
-            for try_idx in 0..2usize {
+            for try_idx in 0..4usize {
                 attempt_num += 1;
                 let attempt_start = now_ms();
                 let conv_key = conversation_key(&conn.id, &req.headers, &req.body);
@@ -836,7 +873,7 @@ impl FreecodeEngine {
                 let lat = (now_ms() - attempt_start).max(1);
 
                 match status {
-                    401 if try_idx == 0 => {
+                    401 if try_idx < 3 => {
                         attempt_legs.push(attempt_leg(
                             attempt_num,
                             &proxy_name,
@@ -860,7 +897,13 @@ impl FreecodeEngine {
                             }
                         }
                     }
-                    403 if try_idx == 0 && code.as_deref() == Some("device_verification_required") => {
+                    _ if status == 403
+                        && try_idx < 3
+                        && protocol::is_device_verification_error(
+                            status,
+                            code.as_deref(),
+                            &err_text,
+                        ) => {
                         attempt_legs.push(attempt_leg(
                             attempt_num,
                             &proxy_name,
@@ -935,6 +978,8 @@ impl FreecodeEngine {
                         break;
                     }
                     401 | 403 => {
+                        let device_err =
+                            protocol::is_device_verification_error(status, code.as_deref(), &err_text);
                         let phase = format!("upstream_http_{status}");
                         attempt_legs.push(attempt_leg(
                             attempt_num,
@@ -945,18 +990,30 @@ impl FreecodeEngine {
                             &phase,
                             &parsed.model_id,
                             &canonical_model,
-                            Some("account cooldown".into()),
+                            Some(if device_err { "brief retry".into() } else { "account cooldown".into() }),
                             Some(err_text.chars().take(220).collect()),
                         ));
-                        self.record_cooldown(
-                            &conn.id,
-                            5 * 60_000,
-                            &format!("FreeCode HTTP {status} ({})", code.unwrap_or_default()),
-                        );
                         last_error = Some(format!(
                             "FreeCode HTTP {status}: {}",
-                            err_text.chars().take(200).collect::<String>()
+                            err_text.chars().take(400).collect::<String>()
                         ));
+                        if device_err {
+                            // Device attestation issue, not a dead account: short cooldown and try other accounts.
+                            self.record_cooldown(&conn.id, 20_000, "FreeCode device verification failed");
+                            conn_fatal = Some(TesRouteError::Upstream {
+                                status: 403,
+                                message: format!(
+                                    "FreeCode device verification failed (HTTP 403): {}",
+                                    err_text.chars().take(400).collect::<String>()
+                                ),
+                            });
+                        } else {
+                            self.record_cooldown(
+                                &conn.id,
+                                5 * 60_000,
+                                &format!("FreeCode HTTP {status} ({})", code.unwrap_or_default()),
+                            );
+                        }
                         break;
                     }
                     429 => {
