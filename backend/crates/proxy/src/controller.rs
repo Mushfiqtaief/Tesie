@@ -751,6 +751,46 @@ impl MihomoController {
             .sync_mihomo_delays_bulk(&alive_updates, &dead_updates, tested_at)
             .await?;
 
+        // Endpoint-memory write-off: a WARP node that fails its FIRST delay
+        // sweep (never passed one — no stored delay, no probe) was registered
+        // against a peer block that does not answer from here; mark that
+        // stored block dead so later registrations/repairs stop re-picking it.
+        // Established nodes (a prior passing delay/probe) keep their block —
+        // one transient failure says nothing about the peer. The lean sweep
+        // rows above omit `raw_outbound_json`, so fetch each candidate by name.
+        let mut warp_dead_blocks: Vec<String> = Vec::new();
+        for node_name in &dead_updates {
+            if node_name.strip_prefix("WARP_IPV6_").and_then(|s| s.parse::<usize>().ok()).is_none() {
+                continue;
+            }
+            let Ok(Some(stored)) = store.proxies().get_proxy(node_name).await else {
+                continue;
+            };
+            if stored.last_delay_ms.is_some()
+                || stored.last_probed_at.is_some()
+                || stored.egress_ip.is_some()
+            {
+                continue;
+            }
+            let Some(server) = stored
+                .raw_outbound_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|v| v.get("server").and_then(Value::as_str).map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            warp_dead_blocks.push(crate::unlimited::endpoint_block_key(&server));
+        }
+        for block in warp_dead_blocks {
+            tracing::debug!(
+                block = %block,
+                "WARP node failed its first delay sweep; peer block written off in endpoint memory"
+            );
+            crate::unlimited::forget_endpoint_block(&block);
+        }
+
         // Resolve real egress IP once for newly added healthy proxies that do not have an IP yet
         let mut resolved_count = 0usize;
         if !need_egress_resolution.is_empty() {

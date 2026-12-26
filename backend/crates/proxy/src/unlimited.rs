@@ -303,8 +303,9 @@ pub fn remember_endpoint_good(node: &str, host: &str) {
 
 /// Marks `block` dead for `WARP_ENDPOINT_DEAD_TTL_MS` (FIFO-capped) and drops
 /// any last-good pointing at it. Only a block whose every candidate failed is
-/// written off — one bad address says nothing about its block-mates.
-fn forget_endpoint_block(block: &str) {
+/// written off — one bad address says nothing about its block-mates. Public
+/// so the delay sweep can write off a never-passed WARP node's peer block.
+pub fn forget_endpoint_block(block: &str) {
     if let Ok(mut g) = endpoint_memory().lock() {
         let now = now_ms_wall();
         let expired: Vec<String> = g
@@ -1018,57 +1019,276 @@ pub async fn register_warp_endpoint(
     if pause_ms > 0 {
         return Err(WarpRegisterError::RateLimited { retry_after_ms: pause_ms });
     }
-    let (_, private_key, public_key) = random_x25519_keypair();
+    let mut private_key = String::new();
+    let mut public_key = String::new();
     let tos = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let payload = json!({
-        "fcm_token": "",
-        "install_id": "",
-        "key": public_key,
-        "locale": "en_US",
-        "model": "PC",
-        "tos": tos,
-        "serial_number": "",
-        "os_version": "16.0.0",
-        "key_type": "curve25519",
-        "tunnel_type": "wireguard",
-    });
-    let resp = tokio::time::timeout(
-        std::time::Duration::from_millis(timeout_ms),
-        client
+    // Per-request retry (Go doJSON): up to 4 attempts on transport error or
+    // 5xx with 2s/4s/8s backoff, fail-fast on other <500. The caller's
+    // `timeout_ms` is an overall budget shared by the POST and the PATCH/GET
+    // enable flow — an attempt (or backoff sleep) that would exceed it stops
+    // with the error in hand instead of starting a doomed request. 429 notes
+    // the global pause and fails fast: sleeping here would hold the batch
+    // slot for the whole window. A fresh keypair per attempt mirrors Go and
+    // keeps a retry off a half-broken credential.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut last_err: Option<WarpRegisterError> = None;
+    let mut created: Option<Value> = None;
+    for attempt in 0..WARP_REG_MAX_ATTEMPTS {
+        if attempt > 0 {
+            let backoff = warp_reg_backoff_ms(attempt);
+            if tokio::time::Instant::now() + std::time::Duration::from_millis(backoff)
+                >= deadline
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+        }
+        let remaining_ms = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis() as u64;
+        if remaining_ms == 0 {
+            break;
+        }
+        let (_, attempt_private, attempt_public) = random_x25519_keypair();
+        let attempt_payload = json!({
+            "fcm_token": "",
+            "install_id": "",
+            "key": attempt_public,
+            "locale": "en_US",
+            "model": "PC",
+            "tos": tos.clone(),
+            "serial_number": "",
+            "os_version": "16.0.0",
+            "key_type": "curve25519",
+            "tunnel_type": "wireguard",
+        });
+        let send = client
             .post(WARP_REG_URL)
             .header("Content-Type", "application/json; charset=UTF-8")
             .header("User-Agent", WARP_USER_AGENT)
             .header("CF-Client-Version", WARP_CLIENT_VERSION)
             .header("Connection", "Keep-Alive")
-            .json(&payload)
-            .send(),
-    )
-    .await
-    .map_err(|_| WarpRegisterError::Timeout)?
-    .map_err(|e| WarpRegisterError::Transport(describe_warp_transport_error(&e)))?;
-    if !resp.status().is_success() {
+            .json(&attempt_payload)
+            .send();
+        let resp = match tokio::time::timeout(std::time::Duration::from_millis(remaining_ms), send)
+            .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                last_err = Some(WarpRegisterError::Transport(describe_warp_transport_error(&e)));
+                continue;
+            }
+            Err(_) => {
+                last_err = Some(WarpRegisterError::Timeout);
+                break;
+            }
+        };
         let status = resp.status().as_u16();
         if status == 429 || status == 402 || status == 529 {
-            let retry_after_ms = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_retry_after_header);
-            note_registration_rate_limited(retry_after_ms);
+            note_registration_rate_limited_from_headers(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+            let snippet: String = body.chars().take(240).collect();
+            return Err(WarpRegisterError::Http { status, body: snippet });
         }
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(240).collect();
-        return Err(WarpRegisterError::Http {
-            status,
-            body: snippet,
-        });
+        if !(200..300).contains(&status) {
+            let body = resp.text().await.unwrap_or_default();
+            let snippet: String = body.chars().take(240).collect();
+            last_err = Some(WarpRegisterError::Http { status, body: snippet });
+            if status < 500 {
+                break;
+            }
+            continue;
+        }
+        match resp.json::<Value>().await {
+            Ok(parsed) => {
+                private_key = attempt_private;
+                public_key = attempt_public;
+                created = Some(parsed);
+                break;
+            }
+            Err(e) => {
+                return Err(WarpRegisterError::Parse(e.to_string()));
+            }
+        }
     }
-    let body: Value = resp
-        .json()
+    let Some(created) = created else {
+        return Err(last_err.unwrap_or(WarpRegisterError::Transport(
+            "WARP registration request failed".to_string(),
+        )));
+    };
+    // Enable flow (Go registrar.register): a fresh registration sometimes
+    // comes back warp_enabled with the full device config — use it directly.
+    // Otherwise PATCH {base}/reg/{id} {warp_enabled:true} with the Bearer
+    // token, reuse the PATCH reply when it is complete, and only then GET.
+    // Any PATCH/GET failure falls back to the POST body when it parses.
+    let final_body = if needs_enable_flow(&created) {
+        let id = created
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let token = created
+            .get("token")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        match (id, token) {
+            (Some(id), Some(token)) if !id.is_empty() && !token.is_empty() => {
+                warp_enable_flow(&created, client, &id, &token, deadline).await
+            }
+            _ => created.clone(),
+        }
+    } else {
+        created.clone()
+    };
+    // `warp_enable_flow` already falls back to the POST body on any PATCH/GET
+    // failure; this second-chance parse covers a PATCH/GET reply that looks
+    // complete but does not parse while the POST body still does.
+    match parse_warp_registration(
+        &final_body,
+        name.clone(),
+        private_key.clone(),
+        public_key.clone(),
+    ) {
+        Ok(endpoint) => Ok(endpoint),
+        Err(err) => {
+            if final_body != created {
+                parse_warp_registration(&created, name, private_key, public_key)
+                    .map_err(WarpRegisterError::Parse)
+            } else {
+                Err(WarpRegisterError::Parse(err))
+            }
+        }
+    }
+}
+
+/// Attempts per registration request (Go `doJSON`): 1 initial + 3 retries.
+const WARP_REG_MAX_ATTEMPTS: usize = 4;
+
+/// Backoff before retry attempt `n` (1-based retry index): 2s, 4s, 8s —
+/// `attempt - 1` doublings of 2s capped at the 8s schedule step (Go's
+/// 4-attempt loop never goes further).
+fn warp_reg_backoff_ms(retry_index: usize) -> u64 {
+    const BASE_MS: u64 = 2_000;
+    const MAX_MS: u64 = 8_000;
+    let shift = retry_index.saturating_sub(1).min(2) as u32;
+    (BASE_MS << shift).min(MAX_MS)
+}
+
+/// Records the global registration pause from a throttled (429/402/529)
+/// response's `Retry-After` header. Shared by all three registration calls
+/// (POST, PATCH, GET) so any of them can pace the pool.
+fn note_registration_rate_limited_from_headers(headers: &reqwest::header::HeaderMap) {
+    let retry_after_ms = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after_header);
+    note_registration_rate_limited(retry_after_ms);
+}
+
+/// True when a registration reply already carries everything needed to build
+/// a tunnel — Go's fast-path condition: `warp_enabled` is true AND the
+/// interface addresses are present. Replies that omit `warp_enabled`
+/// entirely (older API revisions) therefore still take the enable flow;
+/// the POST-body fallback keeps them usable when PATCH/GET fail.
+fn registration_body_complete(body: &Value) -> bool {
+    let warp_enabled = body.get("warp_enabled").and_then(Value::as_bool).unwrap_or(false);
+    if !warp_enabled {
+        return false;
+    }
+    let v4 = body
+        .pointer("/config/interface/addresses/v4")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let v6 = body
+        .pointer("/config/interface/addresses/v6")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    !v4.trim().is_empty() || !v6.trim().is_empty()
+}
+
+/// PATCH+GET enable flow decision (pure): needed unless the POST reply is
+/// already enabled with a full device config (Go fast path).
+fn needs_enable_flow(body: &Value) -> bool {
+    !registration_body_complete(body)
+}
+
+/// Device URL for the enable flow: `WARP_REG_URL` (`…/v0a5641/reg`) plus the
+/// registration id (→ `…/v0a5641/reg/{id}`).
+fn warp_registration_url(id: &str) -> String {
+    format!("{}/{id}", WARP_REG_URL.trim_end_matches('/'))
+}
+
+fn warp_reg_headers(token: Option<&str>) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("Content-Type", "application/json; charset=UTF-8".parse().unwrap());
+    headers.insert("User-Agent", WARP_USER_AGENT.parse().unwrap());
+    headers.insert("CF-Client-Version", WARP_CLIENT_VERSION.parse().unwrap());
+    headers.insert("Connection", "Keep-Alive".parse().unwrap());
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    }
+    headers
+}
+
+/// One bounded registration API call. Returns the parsed JSON on 2xx; every
+/// failure (throttled, other HTTP status, transport, timeout, decode) is
+/// `None` — the caller falls back to the POST body. Throttled replies still
+/// note the global pause so later registrations pace correctly.
+async fn warp_reg_json_call(
+    builder: reqwest::RequestBuilder,
+    deadline: tokio::time::Instant,
+) -> Option<Value> {
+    let remaining_ms = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .as_millis() as u64;
+    if remaining_ms == 0 {
+        return None;
+    }
+    let resp = tokio::time::timeout(std::time::Duration::from_millis(remaining_ms), builder.send())
         .await
-        .map_err(|e| WarpRegisterError::Parse(e.to_string()))?;
-    parse_warp_registration(&body, name, private_key, public_key)
-        .map_err(WarpRegisterError::Parse)
+        .ok()?
+        .ok()?;
+    let status = resp.status().as_u16();
+    if status == 429 || status == 402 || status == 529 {
+        note_registration_rate_limited_from_headers(resp.headers());
+        return None;
+    }
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+/// PATCH `{base}/reg/{id}` with `{warp_enabled:true}` (Bearer token), then
+/// parse that body — reusing it when complete, else GET `{base}/reg/{id}`.
+/// Any failure returns the POST body, which the caller parses as fallback.
+async fn warp_enable_flow(
+    post_body: &Value,
+    client: &reqwest::Client,
+    id: &str,
+    token: &str,
+    deadline: tokio::time::Instant,
+) -> Value {
+    let url = warp_registration_url(id);
+    let patched = warp_reg_json_call(
+        client
+            .patch(&url)
+            .headers(warp_reg_headers(Some(token)))
+            .json(&json!({ "warp_enabled": true })),
+        deadline,
+    )
+    .await;
+    let Some(patched) = patched else {
+        return post_body.clone();
+    };
+    if registration_body_complete(&patched) {
+        return patched;
+    }
+    match warp_reg_json_call(client.get(&url).headers(warp_reg_headers(Some(token))), deadline)
+        .await
+    {
+        Some(fetched) => fetched,
+        None => patched,
+    }
 }
 
 /// Splits an endpoint string (`host`, `host:port`, `[v6]`, `[v6]:port`) into
@@ -1721,9 +1941,6 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
         }
         idx += 1;
     }
-    if pending_names.is_empty() {
-        return;
-    }
 
     // One client per egress path (reused across the whole batch). Building a
     // fresh reqwest client per attempt rebuilt its TLS/connection pool each time.
@@ -1745,35 +1962,45 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
     // registration per source IP (429/1015), so a single pass over a large pool
     // silently under-fills it; extra passes let the pool actually reach the
     // configured size as individual proxies free up.
-    let mut remaining: Vec<String> = pending_names;
-    let mut results: Vec<(String, bool, String, Option<WarpRegisterError>)> = Vec::new();
-    for pass in 0..REGISTER_PASSES {
-        if remaining.is_empty() {
-            break;
-        }
-        if pass > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(
-                REGISTER_RETRY_BACKOFF_MS * pass as u64,
-            ))
+    let (registered_anywhere, mut results) = run_registration_rounds(
+        pending_names,
+        &clients,
+        proxy_count,
+        &relay_name,
+        store,
+    )
+    .await;
+
+    // First-exit wait-out (Go pool newPool): when the pool has NO warp nodes
+    // at all, a registration pause that is about to end should be waited out
+    // inside this sync rather than failing the whole pool until the next one.
+    // Bounded to one extra round and capped at WARP_REG_MAX_PAUSE_MS; only
+    // when a pause is actually in force (non-paused failures stay failed).
+    if enabled && pool_size > 0 && enabled_count == 0 && !registered_anywhere && !results.is_empty()
+    {
+        let pause_ms = registration_pause_remaining_ms().clamp(0, WARP_REG_MAX_PAUSE_MS);
+        if pause_ms > 0 {
+            tracing::info!(
+                pause_ms,
+                "WARP first registration paused; waiting out the window then retrying once"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(pause_ms as u64)).await;
+            // The deficit is unchanged (nothing registered): re-run one more
+            // round for the same pending names. Names that exist but are
+            // disabled/cooling keep this a no-op (pending_names was empty).
+            let (_registered2, results2) = run_registration_rounds(
+                results
+                    .iter()
+                    .filter(|(_, ok, _, _)| !ok)
+                    .map(|(name, ..)| name.clone())
+                    .collect(),
+                &clients,
+                proxy_count,
+                &relay_name,
+                store,
+            )
             .await;
-        }
-        let batch = register_warp_batch(
-            remaining,
-            &clients,
-            proxy_count,
-            &relay_name,
-            store,
-            pass,
-        )
-        .await;
-        remaining = batch
-            .iter()
-            .filter(|(_, ok, _, _)| !ok)
-            .map(|(name, ..)| name.clone())
-            .collect();
-        results.extend(batch);
-        if remaining.is_empty() {
-            break;
+            results.extend(results2);
         }
     }
 
@@ -1808,6 +2035,55 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
         top_failures = %top_failures,
         "WARP endpoint registration batch finished"
     );
+}
+
+/// Runs the multi-pass registration loop for `pending_names`: REGISTER_PASSES
+/// passes over the leftovers, sleeping briefly between passes. Returns
+/// whether anything registered plus every pass's outcomes. Registration is
+/// per-node idempotent (upserts), so re-running for a leftover set is safe.
+async fn run_registration_rounds(
+    pending_names: Vec<String>,
+    clients: &Arc<Vec<(String, Option<String>, reqwest::Client)>>,
+    proxy_count: usize,
+    relay_name: &Option<String>,
+    store: &tesie_store::Store,
+) -> (bool, Vec<RegistrationOutcome>) {
+    let mut remaining: Vec<String> = pending_names;
+    let mut results: Vec<RegistrationOutcome> = Vec::new();
+    let mut registered_anywhere = false;
+    for pass in 0..REGISTER_PASSES {
+        if remaining.is_empty() {
+            break;
+        }
+        if pass > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                REGISTER_RETRY_BACKOFF_MS * pass as u64,
+            ))
+            .await;
+        }
+        let batch = register_warp_batch(
+            remaining,
+            clients,
+            proxy_count,
+            relay_name,
+            store,
+            pass,
+        )
+        .await;
+        if batch.iter().any(|(_, ok, _, _)| *ok) {
+            registered_anywhere = true;
+        }
+        remaining = batch
+            .iter()
+            .filter(|(_, ok, _, _)| !ok)
+            .map(|(name, ..)| name.clone())
+            .collect();
+        results.extend(batch);
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    (registered_anywhere, results)
 }
 
 /// Registration passes per sync. Each pass retries only the nodes that are
@@ -2298,6 +2574,53 @@ mod tests {
         assert_eq!(warp_node_index("WARP_IPV6_0"), None);
         assert_eq!(warp_node_index("WARP_IPV6_x"), None);
         assert_eq!(warp_node_index("WARP_UDP_RELAY"), None);
+    }
+
+    #[test]
+    fn warp_reg_backoff_schedule_is_2_4_8_seconds() {
+        assert_eq!(warp_reg_backoff_ms(1), 2_000);
+        assert_eq!(warp_reg_backoff_ms(2), 4_000);
+        assert_eq!(warp_reg_backoff_ms(3), 8_000);
+        // Beyond the schedule the cap stops growth (Go attempts are capped at 4).
+        assert_eq!(warp_reg_backoff_ms(4), 8_000);
+        assert_eq!(warp_reg_backoff_ms(99), 8_000);
+        assert_eq!(WARP_REG_MAX_ATTEMPTS, 4);
+    }
+
+    #[test]
+    fn needs_enable_flow_follows_go_fast_path() {
+        let full = |warp_enabled: Option<bool>, v6: &str| {
+            let mut body = json!({
+                "id": "dev-1",
+                "token": "tok",
+                "config": {
+                    "interface": { "addresses": { "v6": v6 } },
+                    "peers": [{ "public_key": "p" }]
+                }
+            });
+            if let Some(enabled) = warp_enabled {
+                body["warp_enabled"] = json!(enabled);
+            }
+            body
+        };
+        // Fast path: enabled + full config -> no PATCH/GET.
+        assert!(!needs_enable_flow(&full(Some(true), "2606:4700:1::1")));
+        // Enabled but config missing -> enable flow.
+        assert!(needs_enable_flow(&full(Some(true), "")));
+        // Not enabled (explicit false) -> enable flow even with config.
+        assert!(needs_enable_flow(&full(Some(false), "2606:4700:1::1")));
+        // Legacy reply omitting warp_enabled -> not the fast path; the POST
+        // fallback in register_warp_endpoint keeps it usable when PATCH/GET fail.
+        assert!(needs_enable_flow(&full(None, "2606:4700:1::1")));
+        // v4-only addresses also count as a full config.
+        let mut v4_only = full(Some(true), "");
+        v4_only["config"]["interface"]["addresses"]["v4"] = json!("172.16.0.2");
+        assert!(!needs_enable_flow(&v4_only));
+        // Device URL: derived from the registration URL prefix.
+        assert_eq!(
+            warp_registration_url("dev-1"),
+            "https://api.cloudflareclient.com/v0a5641/reg/dev-1"
+        );
     }
 
     #[test]
