@@ -22,6 +22,7 @@ import type {
   CliToolsStatusMap,
   CodexAccountView,
   FreebuffAccountView,
+  FreecodeAccountView,
   ComboRecord,
   CreateApiKeyPayload,
   CreateComboPayload,
@@ -239,6 +240,7 @@ export function App() {
   const [antigravityAccounts, setAntigravityAccounts] = useState<AntigravityAccountView[]>([]);
   const [codexAccounts, setCodexAccounts] = useState<CodexAccountView[]>([]);
   const [freebuffAccounts, setFreebuffAccounts] = useState<FreebuffAccountView[]>([]);
+  const [freecodeAccounts, setFreecodeAccounts] = useState<FreecodeAccountView[]>([]);
   const [combos, setCombos] = useState<ComboRecord[]>([]);
   const [cliStatus, setCliStatus] = useState<CliToolsStatusMap | null>(null);
   const [proxies, setProxies] = useState<ProxyBrief[]>([]);
@@ -458,6 +460,7 @@ export function App() {
       setIfChanged(setAntigravityAccounts, pqRes.antigravity_accounts);
       setIfChanged(setCodexAccounts, pqRes.codex_accounts);
       setIfChanged(setFreebuffAccounts, pqRes.freebuff_accounts);
+      setIfChanged(setFreecodeAccounts, pqRes.freecode_accounts);
       setIfChanged(setProvidersCatalog, provCat);
       if (ipRes.probe_status) {
         setIfChanged(setQuotaProbeStatus, ipRes.probe_status);
@@ -510,6 +513,7 @@ export function App() {
         setIfChanged(setAntigravityAccounts, pqWithAccounts.antigravity_accounts);
         setIfChanged(setCodexAccounts, pqWithAccounts.codex_accounts);
         setIfChanged(setFreebuffAccounts, pqWithAccounts.freebuff_accounts);
+        setIfChanged(setFreecodeAccounts, pqWithAccounts.freecode_accounts);
         setIfChanged(setUsage, usg);
         setIfChanged(setKeys, ks);
         setIfChanged(setModels, mdls);
@@ -588,6 +592,7 @@ export function App() {
           setIfChanged(setAntigravityAccounts, pqRes.antigravity_accounts);
           setIfChanged(setCodexAccounts, pqRes.codex_accounts);
           setIfChanged(setFreebuffAccounts, pqRes.freebuff_accounts);
+      setIfChanged(setFreecodeAccounts, pqRes.freecode_accounts);
           setIfChanged(setProvidersCatalog, provCat);
           if (ipRes.probe_status) {
             setIfChanged(setQuotaProbeStatus, ipRes.probe_status);
@@ -614,6 +619,8 @@ export function App() {
           setIfChanged(setProviderQuotas, pqRes.providers);
           setIfChanged(setAntigravityAccounts, pqRes.antigravity_accounts);
           setIfChanged(setCodexAccounts, pqRes.codex_accounts);
+          setIfChanged(setFreebuffAccounts, pqRes.freebuff_accounts);
+          setIfChanged(setFreecodeAccounts, pqRes.freecode_accounts);
           if (ipRes.probe_status) {
             setIfChanged(setQuotaProbeStatus, ipRes.probe_status);
           }
@@ -1298,6 +1305,41 @@ export function App() {
     [notify, refreshActiveRoute],
   );
 
+  const handleImportFreecodeAccount = useCallback(
+    async (payload: { label?: string; email_hint?: string; auth_token: string }) => {
+      const res = await api.importFreecodeAccount(payload);
+      setFreecodeAccounts(res.accounts);
+      notify("Imported FreeCode account");
+      await refreshActiveRoute();
+    },
+    [notify, refreshActiveRoute],
+  );
+
+  const handleRefreshFreecodeQuotas = useCallback(async () => {
+    try {
+      const res = await api.refreshFreecodeQuotas();
+      setFreecodeAccounts(res.accounts);
+      notify(`Refreshed quota snapshots for ${res.refreshed} FreeCode account(s)`);
+      await refreshActiveRoute();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to refresh FreeCode quotas", true);
+    }
+  }, [notify, refreshActiveRoute]);
+
+  const handleRefreshSingleFreecodeQuota = useCallback(
+    async (id: string) => {
+      try {
+        const res = await api.refreshSingleFreecodeQuota(id);
+        setFreecodeAccounts(res.accounts);
+        notify("Refreshed FreeCode account quota");
+        await refreshActiveRoute();
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed to refresh FreeCode quota", true);
+      }
+    },
+    [notify, refreshActiveRoute],
+  );
+
   const handleRedeemCodexCredit = useCallback(
     async (id: string) => {
       try {
@@ -1678,6 +1720,7 @@ export function App() {
                 antigravityAccounts={antigravityAccounts}
                 codexAccounts={codexAccounts}
                 freebuffAccounts={freebuffAccounts}
+                freecodeAccounts={freecodeAccounts}
                 initialProviderId={selectedProviderId}
                 onSelectProvider={handleSelectProvider}
                 lastQuotaSyncAt={lastQuotaSyncAt}
@@ -1709,6 +1752,11 @@ export function App() {
                 onImportFreebuffAccount={handleImportFreebuffAccount}
                 onRefreshFreebuffQuotas={handleRefreshFreebuffQuotas}
                 onRefreshSingleFreebuffQuota={handleRefreshSingleFreebuffQuota}
+                onStartFreecodeOAuth={api.startFreecodeOAuth}
+                onPollFreecodeOAuth={api.pollFreecodeOAuth}
+                onImportFreecodeAccount={handleImportFreecodeAccount}
+                onRefreshFreecodeQuotas={handleRefreshFreecodeQuotas}
+                onRefreshSingleFreecodeQuota={handleRefreshSingleFreecodeQuota}
                 onUpdateAccountConnection={handleUpdateAccountConnection}
                 onDeleteAccountConnection={handleDeleteAccountConnection}
                 onCreateCustomProvider={handleCreateCustomProvider}
@@ -1750,6 +1798,7 @@ export function App() {
                 antigravityAccounts={antigravityAccounts}
                 codexAccounts={codexAccounts}
                 freebuffAccounts={freebuffAccounts}
+                freecodeAccounts={freecodeAccounts}
                 initialProviderId={selectedQuotaProviderId}
                 lastQuotaSyncAt={lastQuotaSyncAt}
                 quotaProbeStatus={quotaProbeStatus}
@@ -1770,6 +1819,8 @@ export function App() {
                 onRedeemCodexCredit={handleRedeemCodexCredit}
                 onRefreshFreebuffQuotas={handleRefreshFreebuffQuotas}
                 onRefreshSingleFreebuffQuota={handleRefreshSingleFreebuffQuota}
+                onRefreshFreecodeQuotas={handleRefreshFreecodeQuotas}
+                onRefreshSingleFreecodeQuota={handleRefreshSingleFreecodeQuota}
                 onUpdateAccountConnection={handleUpdateAccountConnection}
               />
             )}

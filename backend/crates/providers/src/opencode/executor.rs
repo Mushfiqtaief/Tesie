@@ -218,6 +218,7 @@ pub struct OpenCodeEngine {
     openai: Arc<OpenAiEngine>,
     codex: Arc<CodexEngine>,
     freebuff: Arc<crate::freebuff::FreebuffEngine>,
+    freecode: Arc<crate::freecode::FreecodeEngine>,
     config: OpenCodeConfig,
     conv_sessions: Mutex<HashMap<String, (String, i64)>>,
     active_requests: Arc<Mutex<HashMap<String, ActiveRequestInfo>>>,
@@ -342,6 +343,7 @@ impl OpenCodeEngine {
         let openai = Arc::new(OpenAiEngine::new(store.clone(), mihomo.clone()));
         let codex = Arc::new(CodexEngine::new(store.clone(), mihomo.clone()));
         let freebuff = Arc::new(crate::freebuff::FreebuffEngine::new(store.clone(), mihomo.clone()));
+        let freecode = Arc::new(crate::freecode::FreecodeEngine::new(store.clone(), mihomo.clone()));
         Self {
             store,
             mihomo,
@@ -353,6 +355,7 @@ impl OpenCodeEngine {
             openai,
             codex,
             freebuff,
+            freecode,
             config,
             conv_sessions: Mutex::new(HashMap::new()),
             active_requests: Arc::new(Mutex::new(HashMap::new())),
@@ -437,6 +440,15 @@ impl OpenCodeEngine {
 
     pub fn with_freebuff(mut self, freebuff: Arc<crate::freebuff::FreebuffEngine>) -> Self {
         self.freebuff = freebuff;
+        self
+    }
+
+    pub fn freecode(&self) -> &Arc<crate::freecode::FreecodeEngine> {
+        &self.freecode
+    }
+
+    pub fn with_freecode(mut self, freecode: Arc<crate::freecode::FreecodeEngine>) -> Self {
+        self.freecode = freecode;
         self
     }
 
@@ -1125,6 +1137,7 @@ impl OpenCodeEngine {
         out.extend(self.openai.active_requests_snapshot());
         out.extend(self.codex.active_requests_snapshot());
         out.extend(self.freebuff.active_requests_snapshot());
+        out.extend(self.freecode.active_requests_snapshot());
         out
     }
 
@@ -1144,6 +1157,7 @@ impl OpenCodeEngine {
         let (oa_last, oa_err) = self.openai.recent_signals();
         let (cx_last, cx_err) = self.codex.recent_signals();
         let (fb_last, fb_err) = self.freebuff.recent_signals();
+        let (fc_last, fc_err) = self.freecode.recent_signals();
 
         let pick_latest = |items: Vec<(String, i64)>| -> Option<String> {
             items.into_iter().max_by_key(|(_, ts)| *ts).map(|(p, _)| p)
@@ -1174,6 +1188,9 @@ impl OpenCodeEngine {
         if let Some(x) = fb_last {
             last_candidates.push(x);
         }
+        if let Some(x) = fc_last {
+            last_candidates.push(x);
+        }
 
         let mut err_candidates = Vec::new();
         if let Some(x) = oc_err {
@@ -1198,6 +1215,9 @@ impl OpenCodeEngine {
             err_candidates.push(x);
         }
         if let Some(x) = fb_err {
+            err_candidates.push(x);
+        }
+        if let Some(x) = fc_err {
             err_candidates.push(x);
         }
 
@@ -1234,6 +1254,9 @@ impl OpenCodeEngine {
         }
         if provider == ProviderKind::Freebuff {
             return self.freebuff.execute_chat(req, parsed).await;
+        }
+        if provider == ProviderKind::Freecode {
+            return self.freecode.execute_chat(req, parsed).await;
         }
         let provider_cfg = self
             .store

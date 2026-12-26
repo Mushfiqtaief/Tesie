@@ -650,6 +650,14 @@ async fn handle_antigravity_fetch_available_models(
             format!("Freebuff: {}", m.name),
         );
     }
+    for m in tesie_core::curated_models_for_provider(tesie_core::ProviderKind::Freecode) {
+        add(
+            &mut models_map,
+            &mut model_ids,
+            format!("fc/{}", m.id),
+            format!("FreeCode: {}", m.name),
+        );
+    }
 
     // Populate any configured MITM model aliases
     if let Ok(mitm_cfg) = state.store.mitm().get_config().await {

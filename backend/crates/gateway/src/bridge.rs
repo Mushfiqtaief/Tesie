@@ -199,6 +199,10 @@ fn provider_label(model: &str) -> String {
         "ovh".to_string()
     } else if model.starts_with("kilocode/") {
         "kilocode".to_string()
+    } else if model.starts_with("freecode/") || model.starts_with("fc/") {
+        "freecode".to_string()
+    } else if model.starts_with("freebuff/") || model.starts_with("fb/") {
+        "freebuff".to_string()
     } else if model.starts_with("lf/") || model.starts_with("cp-") {
         "cp-lf".to_string()
     } else {

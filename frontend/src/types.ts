@@ -349,6 +349,33 @@ export interface FreebuffAccountView {
   quota?: FreebuffQuotaSnapshot | null;
 }
 
+export interface FreecodeQuotaSnapshot {
+  plan?: string | null;
+  used_ratio?: number | null;
+  resets_at?: string | null;
+  messages_today?: number | null;
+  tokens_today?: number | null;
+  total_messages?: number | null;
+  total_tokens?: number | null;
+  exhausted: boolean;
+  models: string[];
+  fetched_at: number;
+}
+
+export interface FreecodeAccountView {
+  id: string;
+  name: string;
+  email: string | null;
+  enabled: boolean;
+  status: "ready" | "cooling" | "disabled" | string;
+  cooldown_until: number | null;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+  user_id?: string | null;
+  quota?: FreecodeQuotaSnapshot | null;
+}
+
 export interface StartedOAuthFlow {
   state: string;
   auth_url: string;

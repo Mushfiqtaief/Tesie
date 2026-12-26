@@ -130,9 +130,10 @@ impl ConnectionsRepo {
             && provider_id != "codex"
             && provider_id != "openai"
             && provider_id != "freebuff"
+            && provider_id != "freecode"
         {
             return Err(TesRouteError::BadRequest(format!(
-                "unsupported provider_id {provider_id}; expected 'opencode', 'antigravity', 'codex', 'openai', or 'freebuff'"
+                "unsupported provider_id {provider_id}; expected 'opencode', 'antigravity', 'codex', 'openai', 'freebuff', or 'freecode'"
             )));
         }
         let name = input.name.trim().to_string();

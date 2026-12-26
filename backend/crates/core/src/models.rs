@@ -38,6 +38,8 @@ pub enum ProviderKind {
     Codex,
     #[serde(rename = "freebuff")]
     Freebuff,
+    #[serde(rename = "freecode")]
+    Freecode,
 }
 
 impl ProviderKind {
@@ -50,6 +52,7 @@ impl ProviderKind {
             ProviderKind::OpenAi => "openai",
             ProviderKind::Codex => "codex",
             ProviderKind::Freebuff => "freebuff",
+            ProviderKind::Freecode => "freecode",
         }
     }
 
@@ -62,6 +65,7 @@ impl ProviderKind {
             "openai" | "oa" => Some(ProviderKind::OpenAi),
             "codex" | "cx" | "chatgpt" => Some(ProviderKind::Codex),
             "freebuff" | "fb" => Some(ProviderKind::Freebuff),
+            "freecode" | "fc" => Some(ProviderKind::Freecode),
             _ => None,
         }
     }
@@ -407,6 +411,30 @@ pub struct FreebuffActiveSession {
     pub access_tier: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FreecodeQuotaSnapshot {
+    #[serde(default)]
+    pub plan: Option<String>,
+    /// Today's usage ratio from `/api/workspace/usage` (`today.usedRatio`).
+    #[serde(default)]
+    pub used_ratio: Option<f64>,
+    #[serde(default)]
+    pub resets_at: Option<String>,
+    #[serde(default)]
+    pub messages_today: Option<i64>,
+    #[serde(default)]
+    pub tokens_today: Option<i64>,
+    #[serde(default)]
+    pub total_messages: Option<i64>,
+    #[serde(default)]
+    pub total_tokens: Option<i64>,
+    #[serde(default)]
+    pub exhausted: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
+    pub fetched_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeyRecord {
     pub id: String,
@@ -611,6 +639,7 @@ pub fn default_routing_strategy_for(provider_id: &str) -> &'static str {
         || provider_id.eq_ignore_ascii_case("openai")
         || provider_id.eq_ignore_ascii_case("codex")
         || provider_id.eq_ignore_ascii_case("freebuff")
+        || provider_id.eq_ignore_ascii_case("freecode")
     {
         "round-robin"
     } else {

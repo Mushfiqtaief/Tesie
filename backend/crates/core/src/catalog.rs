@@ -286,6 +286,12 @@ pub fn model_level_capabilities(
                 _ => (Vec::new(), None),
             }
         }
+        ProviderKind::Freecode => {
+            if live_reasoning == Some(false) {
+                return (Vec::new(), None);
+            }
+            (Vec::new(), None)
+        }
     }
 }
 
@@ -309,6 +315,10 @@ pub fn display_name_for_model(provider: ProviderKind, model_id: &str) -> String 
     }
     if provider == ProviderKind::Freebuff {
         let (_, name) = canonical_freebuff_model(base);
+        return name;
+    }
+    if provider == ProviderKind::Freecode {
+        let (_, name) = canonical_freecode_model(base);
         return name;
     }
     if provider == ProviderKind::Ovh {
@@ -793,6 +803,109 @@ pub fn freebuff_route(model_id: &str) -> Option<(&'static str, &'static str, &'s
         .copied()
 }
 
+/// FreeCode (`freecode.sh` desktop upstream) curated catalog. The upstream
+/// `/api/workspace/funded-models` endpoint currently publishes `free` and
+/// `gemini-neon`; `muse-ember`, `gpt-astra`, and `ergo` are known desktop
+/// model names that pass through when an account's catalog exposes them.
+pub static FREECODE_MODELS: &[CatalogModel] = &[
+    CatalogModel {
+        id: "free",
+        name: "Free",
+        provider: ProviderKind::Freecode,
+        target_format: WireFormat::AnthropicMessages,
+        supported_formats: &[
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "gemini-neon",
+        name: "Gemini Neon",
+        provider: ProviderKind::Freecode,
+        target_format: WireFormat::AnthropicMessages,
+        supported_formats: &[
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "muse-ember",
+        name: "Muse Ember",
+        provider: ProviderKind::Freecode,
+        target_format: WireFormat::AnthropicMessages,
+        supported_formats: &[
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "gpt-astra",
+        name: "GPT Astra",
+        provider: ProviderKind::Freecode,
+        target_format: WireFormat::AnthropicMessages,
+        supported_formats: &[
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+    CatalogModel {
+        id: "ergo",
+        name: "Ergo",
+        provider: ProviderKind::Freecode,
+        target_format: WireFormat::AnthropicMessages,
+        supported_formats: &[
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::AnthropicMessages,
+        ],
+    },
+];
+
+/// Returns `(context_length, supports_vision)` for a canonical FreeCode model ID.
+pub fn freecode_model_metadata(canonical_id: &str) -> Option<(u64, bool)> {
+    let (canon, _) = canonical_freecode_model(canonical_id);
+    match canon.as_str() {
+        "free" => Some((262_144, false)),
+        "gemini-neon" => Some((1_000_000, true)),
+        "muse-ember" => Some((200_000, false)),
+        "gpt-astra" => Some((400_000, true)),
+        "ergo" => Some((200_000, false)),
+        _ => None,
+    }
+}
+
+/// Normalizes a FreeCode model id (strips `freecode/` / `fc/` prefixes and
+/// maps known aliases) into `(canonical_id, display_name)`.
+pub fn canonical_freecode_model(raw_id: &str) -> (String, String) {
+    let clean = base_model_id(raw_id).trim().to_ascii_lowercase();
+    let stripped = clean
+        .strip_prefix("freecode/")
+        .or_else(|| clean.strip_prefix("fc/"))
+        .unwrap_or(&clean);
+    if let Some(m) = FREECODE_MODELS
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(stripped))
+    {
+        return (m.id.to_string(), m.name.to_string());
+    }
+    (stripped.to_string(), stripped.to_string())
+}
+
+pub fn is_freecode_model(model_id: &str) -> bool {
+    let clean = base_model_id(model_id).trim().to_ascii_lowercase();
+    let stripped = clean
+        .strip_prefix("freecode/")
+        .or_else(|| clean.strip_prefix("fc/"))
+        .unwrap_or(&clean);
+    FREECODE_MODELS
+        .iter()
+        .any(|m| m.id.eq_ignore_ascii_case(stripped))
+}
+
 pub fn is_codex_model(model_id: &str) -> bool {
     let base = base_model_id(model_id).to_ascii_lowercase();
     let stripped = base.strip_prefix("codex/").unwrap_or(&base);
@@ -836,6 +949,9 @@ pub fn resolve_provider_for_model(parsed: &ParsedModel) -> ProviderKind {
             if is_codex_model(&parsed.model_id) {
                 return ProviderKind::Codex;
             }
+            if is_freecode_model(&parsed.model_id) {
+                return ProviderKind::Freecode;
+            }
             if is_antigravity_model(&parsed.model_id) {
                 return ProviderKind::Antigravity;
             }
@@ -853,6 +969,9 @@ pub fn resolve_provider_for_model(parsed: &ParsedModel) -> ProviderKind {
     }
     if is_codex_model(&parsed.model_id) {
         return ProviderKind::Codex;
+    }
+    if is_freecode_model(&parsed.model_id) {
+        return ProviderKind::Freecode;
     }
     if is_freebuff_model(&parsed.model_id) {
         return ProviderKind::Freebuff;
@@ -878,6 +997,9 @@ pub fn target_format(provider: ProviderKind, model_id: &str) -> WireFormat {
     }
     if provider == ProviderKind::Freebuff {
         return WireFormat::OpenAiChat;
+    }
+    if provider == ProviderKind::Freecode {
+        return WireFormat::AnthropicMessages;
     }
     if provider == ProviderKind::Antigravity
         || provider == ProviderKind::Ovh
@@ -911,6 +1033,13 @@ pub fn supported_formats(provider: ProviderKind, model_id: &str) -> &'static [Wi
         return &[WireFormat::OpenAiChat, WireFormat::AnthropicMessages];
     }
     if provider == ProviderKind::Freebuff {
+        return &[
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::AnthropicMessages,
+        ];
+    }
+    if provider == ProviderKind::Freecode {
         return &[
             WireFormat::OpenAiChat,
             WireFormat::OpenAiResponses,
@@ -1773,6 +1902,7 @@ pub fn curated_models_for_provider(provider: ProviderKind) -> &'static [CatalogM
         ProviderKind::OpenAi => OPENAI_MODELS,
         ProviderKind::Codex => CODEX_MODELS,
         ProviderKind::Freebuff => FREEBUFF_MODELS,
+        ProviderKind::Freecode => FREECODE_MODELS,
     }
 }
 
@@ -2006,5 +2136,54 @@ mod tests {
             model_level_capabilities(ProviderKind::Freebuff, "fbc-deepseek-flash-slow", None, None);
         assert!(slow_levels.is_empty());
         assert_eq!(slow_def, None);
+    }
+
+    #[test]
+    fn resolves_freecode_catalog_and_prefixes() {
+        assert_eq!(FREECODE_MODELS.len(), 5);
+        assert_eq!(
+            canonical_freecode_model("fc/free"),
+            ("free".to_string(), "Free".to_string())
+        );
+        assert_eq!(
+            canonical_freecode_model("freecode/gemini-neon"),
+            ("gemini-neon".to_string(), "Gemini Neon".to_string())
+        );
+        assert_eq!(
+            canonical_freecode_model("fc/muse-ember"),
+            ("muse-ember".to_string(), "Muse Ember".to_string())
+        );
+
+        // Explicit prefixes route to Freecode even when a bare name collides with another provider.
+        let fc_free = parse_model_spec("fc/free");
+        assert_eq!(fc_free.provider_hint, Some(ProviderKind::Freecode));
+        assert_eq!(resolve_provider_for_model(&fc_free), ProviderKind::Freecode);
+
+        let fc_astra = parse_model_spec("freecode/gpt-astra");
+        assert_eq!(resolve_provider_for_model(&fc_astra), ProviderKind::Freecode);
+
+        // Bare known FreeCode ids resolve to FreeCode.
+        assert!(is_freecode_model("free"));
+        assert!(is_freecode_model("gemini-neon"));
+        assert!(is_freecode_model("muse-ember"));
+        assert!(is_freecode_model("gpt-astra"));
+        assert_eq!(
+            resolve_provider_for_model(&parse_model_spec("free")),
+            ProviderKind::Freecode
+        );
+        // oc/ hint on a FreeCode model re-routes to FreeCode.
+        assert_eq!(
+            resolve_provider_for_model(&parse_model_spec("oc/free")),
+            ProviderKind::Freecode
+        );
+
+        assert_eq!(target_format(ProviderKind::Freecode, "free"), WireFormat::AnthropicMessages);
+        assert!(supported_formats(ProviderKind::Freecode, "free").contains(&WireFormat::OpenAiChat));
+        let (levels, def) =
+            model_level_capabilities(ProviderKind::Freecode, "free", Some(true), None);
+        assert!(levels.is_empty());
+        assert_eq!(def, None);
+        assert_eq!(freecode_model_metadata("free"), Some((262_144, false)));
+        assert_eq!(curated_models_for_provider(ProviderKind::Freecode).len(), 5);
     }
 }

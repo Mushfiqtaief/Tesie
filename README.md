@@ -37,6 +37,7 @@ Token Saver compression, and a live React + Carbon telemetry dashboard.
 | **Multimodal Bridge** | Automatically attaches visual descriptions (Vision) and audio transcripts (Audio) to requests directed at text-only models with zero prompt alteration. |
 | **Per-Exit-IP Quota Multiplier** | Routes OpenCode Free traffic through your native proxy pool via **TesieCore**, keyed by resolved public egress IP in SQLite (`ip_quotas`) with silent automatic failover on quota exhaustion. |
 | **Antigravity OAuth &amp; Sticky Partitions** | Browser OAuth, callback paste, or refresh-token import with disjoint per-account proxy slices, quota sync, escalating per-(account, model) cooldowns (`5s -> 30s -> 30m`), and ToS-ban auto-isolation. |
+| **FreeCode OAuth &amp; Device Flow** | Native freecode.sh desktop upstream with browser OAuth device flow + ES256 DPoP, per-account machine-identity registration, and Anthropic Messages inference translated for OpenAI/Anthropic/Responses clients. |
 | **OVHcloud &amp; Custom Providers** | Native support for OVHcloud AI Endpoints with per-IP rate-limiting tracking and auto-favicons for any custom OpenAI/Anthropic upstream. |
 | **Intelligent Model Combos** | Configure **Fallback**, **Round-Robin**, or **Random** selection across accounts, keys, and healthy exit IPs with calculated conservative safe context/output token limits. |
 | **Native TesieCore Proxy Engine** | Embedded Go fork of `mihomo` supporting **SOCKS5**, **SOCKS4/4a**, **HTTP/HTTPS**, **Shadowsocks**, **VMess/VLESS/Trojan**, live egress-IP resolution, and JA4 TLS fingerprint impersonation. |
@@ -67,7 +68,7 @@ backend/
   crates/core         Shared domain types, model catalog, wire translators, bridge types
   crates/store        SQLite (sqlx) repos, per-exit-IP quota & cooldown state
   crates/proxy        TesieCore config generator, process controller, pool selector
-  crates/providers    OpenCode, Antigravity OAuth, OVHcloud, Custom Providers, SSE translators
+  crates/providers    OpenCode, Antigravity OAuth, FreeCode OAuth, OVHcloud, Custom Providers, SSE translators
   crates/gateway      /v1/* & /v1/v1/* API endpoints + combo failover router + multimodal bridge
   crates/admin        /api/admin/* REST API (providers, quotas, backup, logs, bridge stats)
   crates/tesie        `tesie` CLI, `tesie-daemon` supervisor, Windows tray, SPA server

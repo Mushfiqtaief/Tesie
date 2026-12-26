@@ -16,6 +16,7 @@ import type {
   CodexCliStatus,
   CodexQuotaSnapshot,
   FreebuffAccountView,
+  FreecodeAccountView,
   FreebuffQuotaSnapshot,
   ComboRecord,
   CreateApiKeyPayload,
@@ -388,18 +389,21 @@ export const api = {
     antigravity_accounts: AntigravityAccountView[];
     codex_accounts: CodexAccountView[];
     freebuff_accounts: FreebuffAccountView[];
+    freecode_accounts: FreecodeAccountView[];
   }> => {
     const res = await requestJson<{
       providers: ProviderQuotaSummary[];
       antigravity_accounts?: AntigravityAccountView[];
       codex_accounts?: CodexAccountView[];
       freebuff_accounts?: FreebuffAccountView[];
+      freecode_accounts?: FreecodeAccountView[];
     }>("/api/admin/quotas/providers");
     return {
       providers: res.providers || [],
       antigravity_accounts: res.antigravity_accounts || [],
       codex_accounts: res.codex_accounts || [],
       freebuff_accounts: res.freebuff_accounts || [],
+      freecode_accounts: res.freecode_accounts || [],
     };
   },
 
@@ -573,6 +577,50 @@ export const api = {
     id: string,
   ): Promise<{ quota: FreebuffQuotaSnapshot; accounts: FreebuffAccountView[] }> => {
     return requestJson(`/api/admin/freebuff/accounts/${encodeURIComponent(id)}/refresh-quota`, {
+      method: "POST",
+    });
+  },
+
+  getFreecodeAccounts: async (): Promise<FreecodeAccountView[]> => {
+    const res = await requestJson<{ accounts: FreecodeAccountView[] }>(
+      "/api/admin/freecode/accounts",
+    );
+    return res.accounts || [];
+  },
+
+  startFreecodeOAuth: async (): Promise<StartedOAuthFlow> => {
+    return requestJson<StartedOAuthFlow>("/api/admin/freecode/oauth/start", {
+      method: "POST",
+    });
+  },
+
+  pollFreecodeOAuth: async (state: string): Promise<OAuthSessionPollStatus> => {
+    return requestJson<OAuthSessionPollStatus>(
+      `/api/admin/freecode/oauth/poll/${encodeURIComponent(state)}`,
+    );
+  },
+
+  importFreecodeAccount: async (payload: {
+    label?: string;
+    email_hint?: string;
+    auth_token: string;
+  }): Promise<{ connection: import("./types").ProviderConnectionRecord; accounts: FreecodeAccountView[] }> => {
+    return requestJson("/api/admin/freecode/accounts/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  refreshFreecodeQuotas: async (): Promise<{ refreshed: number; accounts: FreecodeAccountView[] }> => {
+    return requestJson("/api/admin/freecode/quotas/refresh", {
+      method: "POST",
+    });
+  },
+
+  refreshSingleFreecodeQuota: async (
+    id: string,
+  ): Promise<{ quota: FreecodeAccountView["quota"]; accounts: FreecodeAccountView[] }> => {
+    return requestJson(`/api/admin/freecode/accounts/${encodeURIComponent(id)}/refresh-quota`, {
       method: "POST",
     });
   },

@@ -275,6 +275,7 @@ export const CliToolsView = memo(function CliToolsView({
             if (m.owned_by === "kilocode") return `kilocode/${m.id}`;
             if (m.owned_by === "codex") return `cx/${m.id}`;
             if (m.owned_by === "freebuff") return `fb/${m.id}`;
+            if (m.owned_by === "freecode") return `fc/${m.id}`;
             if (m.owned_by === "openai") return `oa/${m.id}`;
             return `oc/${m.id}`;
           }),
@@ -372,6 +373,13 @@ export const CliToolsView = memo(function CliToolsView({
         })),
     ];
 
+    const freecodeGroup = models
+      .filter((m) => m.owned_by === "freecode")
+      .map((m) => ({
+        value: `fc/${m.id}`,
+        label: `FreeCode: ${m.display_name || m.id}`,
+      }));
+
     const openAiGroup = models
       .filter((m) => m.owned_by === "openai")
       .map((m) => ({
@@ -379,7 +387,7 @@ export const CliToolsView = memo(function CliToolsView({
         label: `OpenAI: ${m.display_name || m.id}`,
       }));
 
-    return { combosGroup, codexGroup, openAiGroup, ovhGroup, kilocodeGroup, ocGroup, agGroup };
+    return { combosGroup, codexGroup, freecodeGroup, openAiGroup, ovhGroup, kilocodeGroup, ocGroup, agGroup };
   }, [comboNames, models]);
 
   // Hydrate OpenCode form from disk status
@@ -2460,6 +2468,13 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                           ))}
                         </optgroup>
                       )}
+                      {targetModelOptions.freecodeGroup.length > 0 && (
+                        <optgroup label="FreeCode (free / gemini-neon / muse-ember)">
+                          {targetModelOptions.freecodeGroup.map((c) => (
+                            <option key={c.value} value={c.value}>{c.label}</option>
+                          ))}
+                        </optgroup>
+                      )}
                       {targetModelOptions.openAiGroup.length > 0 && (
                         <optgroup label="OpenAI Standard">
                           {targetModelOptions.openAiGroup.map((c) => (
@@ -2596,6 +2611,13 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                                 ))}
                               </optgroup>
                             )}
+                            {targetModelOptions.freecodeGroup.length > 0 && (
+                              <optgroup label="FreeCode (free / gemini-neon / muse-ember)">
+                                {targetModelOptions.freecodeGroup.map((c) => (
+                                  <option key={c.value} value={c.value}>{c.label}</option>
+                                ))}
+                              </optgroup>
+                            )}
                             {targetModelOptions.openAiGroup.length > 0 && (
                               <optgroup label="OpenAI Standard">
                                 {targetModelOptions.openAiGroup.map((c) => (
@@ -2690,6 +2712,9 @@ curl -Is https://daily-cloudcode-pa.googleapis.com | head -n 1`}
                       <option key={c.value} value={c.value}>{c.label}</option>
                     ))}
                     {targetModelOptions.codexGroup.map((c) => (
+                      <option key={c.value} value={c.value}>{c.label}</option>
+                    ))}
+                    {targetModelOptions.freecodeGroup.map((c) => (
                       <option key={c.value} value={c.value}>{c.label}</option>
                     ))}
                     {targetModelOptions.openAiGroup.map((c) => (

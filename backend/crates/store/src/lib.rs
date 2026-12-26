@@ -721,6 +721,17 @@ impl Store {
         .await
         .map_err(map_sqlx_err)?;
 
+        sqlx::query(
+            "INSERT OR IGNORE INTO provider_configs (
+                provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
+                max_requests_per_window, max_tokens_per_window, session_ttl_ms, probe_interval_sec, routing_strategy, updated_at
+             ) VALUES ('freecode', 1, 'all', '[]', 60000, NULL, NULL, 14400000, 30, 'round-robin', ?)",
+        )
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
         // Delete any deprecated/removed codebuff provider rows and connections
         let _ = sqlx::query("DELETE FROM provider_configs WHERE provider_id = 'codebuff'")
             .execute(&self.pool)

@@ -8,6 +8,7 @@ use tesie_core::catalog::base_model_id;
 use tesie_core::{
     AntigravityQuotaSnapshot, ProviderKind, canonical_antigravity_model,
     curated_models_for_provider, display_name_for_model, freebuff_model_metadata,
+    freecode_model_metadata,
     is_excluded_antigravity_model_key, is_kilocode_anonymous_model_id, model_level_capabilities,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
@@ -780,6 +781,67 @@ impl ModelCatalogCache {
                         object: "model",
                         created: created_sec,
                         owned_by: "freebuff".to_string(),
+                        display_name: m.name.to_string(),
+                        supported_levels,
+                        default_level,
+                        attachment,
+                        reasoning,
+                        modalities,
+                        tool_call,
+                        limit,
+                        context_length,
+                        max_output_tokens,
+                        is_overridden: false,
+                    });
+                }
+            }
+        }
+
+        // Include Freecode models if the freecode provider is enabled
+        let freecode_enabled = store
+            .provider_configs()
+            .get_or_default("freecode")
+            .await
+            .map(|c| c.enabled)
+            .unwrap_or(true);
+
+        if freecode_enabled {
+            for m in curated_models_for_provider(ProviderKind::Freecode) {
+                if seen.insert(m.id.to_string()) {
+                    let (supported_levels, default_level) = model_level_capabilities(
+                        ProviderKind::Freecode,
+                        m.id,
+                        None,
+                        None,
+                    );
+                    let meta = freecode_model_metadata(m.id);
+                    let supports_vision = meta.map(|(_, v)| v).unwrap_or(false);
+                    let live_limit = meta.map(|(ctx, _)| ModelLimitInfo {
+                        context: Some(ctx as i64),
+                        input: None,
+                        output: None,
+                    });
+                    let live_modalities = if supports_vision {
+                        Some(vec!["text".to_string(), "image".to_string()])
+                    } else {
+                        Some(vec!["text".to_string()])
+                    };
+                    let reasoning_hint = Some(!supported_levels.is_empty());
+                    let (attachment, reasoning, modalities, tool_call) =
+                        infer_model_capabilities(
+                            m.id,
+                            Some(supports_vision),
+                            reasoning_hint,
+                            live_modalities,
+                            None,
+                        );
+                    let (limit, context_length, max_output_tokens) =
+                        infer_model_limits(m.id, live_limit);
+                    out.push(OpenAiModelEntry {
+                        id: m.id.to_string(),
+                        object: "model",
+                        created: created_sec,
+                        owned_by: "freecode".to_string(),
                         display_name: m.name.to_string(),
                         supported_levels,
                         default_level,
