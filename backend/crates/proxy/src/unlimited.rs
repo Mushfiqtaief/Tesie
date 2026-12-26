@@ -181,6 +181,7 @@ fn note_duplicate_egress_failure() {
         }
     }
 }
+
 /// Settings-table key holding the persisted egress-block cooling deadlines
 /// (JSON `{"<block>": <until_ms>}`), so a restart does not lose cooling for
 /// quota-spent blocks and `sync_warp_pool` cannot re-register into them.
@@ -240,6 +241,197 @@ pub async fn load_egress_cooling(store: &tesie_store::Store) {
     }
 }
 
+/// How many peer endpoint candidates one registration may carry.
+pub const WARP_ENDPOINT_CANDIDATES_MAX: usize = 10;
+/// How long a peer block whose candidates all failed stays deprioritized.
+pub const WARP_ENDPOINT_DEAD_TTL_MS: i64 = 10 * 60 * 1000;
+/// Cap on remembered dead endpoint blocks (FIFO eviction beyond this).
+pub const WARP_ENDPOINT_DEAD_MAX: usize = 64;
+
+/// Fallback peer endpoints used when a registration reply omits some shapes.
+const WARP_FALLBACK_ENDPOINTS: [(&str, u16); 4] = [
+    ("162.159.192.1", 2408),
+    ("2606:4700:d0::a29f:c001", 2408),
+    ("162.159.193.1", 2408),
+    ("engage.cloudflareclient.com", 2408),
+];
+
+/// In-memory peer-block memory: which Cloudflare peer block answered last per
+/// node, and which blocks' candidates all failed recently. Every WARP node
+/// talks to the same anycast peers, so remembering what worked keeps later
+/// registrations and repairs from re-walking dead candidates.
+#[derive(Debug, Default)]
+struct EndpointMemory {
+    /// node name -> block key that last answered for that node.
+    last_good: std::collections::HashMap<String, String>,
+    /// block key -> ms epoch until which the block is dead.
+    dead: std::collections::HashMap<String, i64>,
+    /// dead block keys in insertion order, for FIFO eviction at the cap.
+    dead_order: VecDeque<String>,
+}
+
+fn endpoint_memory() -> &'static Mutex<EndpointMemory> {
+    static MEM: std::sync::OnceLock<Mutex<EndpointMemory>> = std::sync::OnceLock::new();
+    MEM.get_or_init(|| Mutex::new(EndpointMemory::default()))
+}
+
+/// Groups peer endpoints the way Cloudflare publishes them: peers inside one
+/// IPv6 /64 or one IPv4 /24 are either all usable or all dead from a given
+/// source. Hostnames (and anything unparsable) key on themselves.
+pub fn endpoint_block_key(host: &str) -> String {
+    let trimmed = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if trimmed.contains(':') && is_valid_ipv6_literal(&trimmed) {
+        normalize_prefix64(&trimmed)
+    } else if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        format!("{}.{}.{}.0/24", o[0], o[1], o[2])
+    } else {
+        trimmed
+    }
+}
+
+/// Records `host`'s block as the last-good block for `node` and revives it.
+pub fn remember_endpoint_good(node: &str, host: &str) {
+    let block = endpoint_block_key(host);
+    if let Ok(mut g) = endpoint_memory().lock() {
+        g.last_good.insert(node.to_string(), block.clone());
+        if g.dead.remove(&block).is_some() {
+            g.dead_order.retain(|b| b != &block);
+        }
+    }
+}
+
+/// Marks `block` dead for `WARP_ENDPOINT_DEAD_TTL_MS` (FIFO-capped) and drops
+/// any last-good pointing at it. Only a block whose every candidate failed is
+/// written off — one bad address says nothing about its block-mates.
+fn forget_endpoint_block(block: &str) {
+    if let Ok(mut g) = endpoint_memory().lock() {
+        let now = now_ms_wall();
+        let expired: Vec<String> = g
+            .dead
+            .iter()
+            .filter(|(_, until)| **until <= now)
+            .map(|(b, _)| b.clone())
+            .collect();
+        for b in expired {
+            g.dead.remove(&b);
+        }
+        let live_blocks: std::collections::HashSet<String> = g.dead.keys().cloned().collect();
+        g.dead_order.retain(|b| live_blocks.contains(b));
+        if !g.dead.contains_key(block) {
+            g.dead_order.push_back(block.to_string());
+        }
+        g.dead
+            .insert(block.to_string(), now.saturating_add(WARP_ENDPOINT_DEAD_TTL_MS));
+        let stale: Vec<String> = g
+            .last_good
+            .iter()
+            .filter(|(_, b)| *b == block)
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in stale {
+            g.last_good.remove(&n);
+        }
+        while g.dead.len() > WARP_ENDPOINT_DEAD_MAX {
+            let Some(oldest) = g.dead_order.pop_front() else {
+                break;
+            };
+            g.dead.remove(&oldest);
+        }
+    }
+}
+
+/// True when a recent sweep gave up on this block.
+pub fn endpoint_block_dead(block: &str) -> bool {
+    endpoint_memory()
+        .lock()
+        .ok()
+        .and_then(|g| g.dead.get(block).copied())
+        .is_some_and(|until| until > now_ms_wall())
+}
+
+fn endpoint_last_good_block(node: &str) -> Option<String> {
+    endpoint_memory()
+        .lock()
+        .ok()
+        .and_then(|g| g.last_good.get(node).cloned())
+}
+
+/// Reorders `candidates` for `node`: the node's last-good block first, then
+/// one candidate per live block in rounds, dead blocks last (also interleaved).
+pub fn order_endpoint_candidates(node: &str, candidates: &[(String, u16)]) -> Vec<(String, u16)> {
+    if candidates.len() < 2 {
+        return candidates.to_vec();
+    }
+    let (last_good, dead) = match endpoint_memory().lock() {
+        Ok(g) => {
+            let now = now_ms_wall();
+            let dead: HashSet<String> = g
+                .dead
+                .iter()
+                .filter(|(_, until)| **until > now)
+                .map(|(b, _)| b.clone())
+                .collect();
+            (g.last_good.get(node).cloned(), dead)
+        }
+        Err(_) => (None, HashSet::new()),
+    };
+    let mut preferred: Vec<(String, u16)> = Vec::new();
+    let mut alive: Vec<(String, u16)> = Vec::new();
+    let mut unreachable: Vec<(String, u16)> = Vec::new();
+    for cand in candidates {
+        let block = endpoint_block_key(&cand.0);
+        if last_good.as_deref() == Some(block.as_str()) {
+            preferred.push(cand.clone());
+        } else if dead.contains(&block) {
+            unreachable.push(cand.clone());
+        } else {
+            alive.push(cand.clone());
+        }
+    }
+    let mut out = preferred;
+    out.extend(interleave_by_block(&alive));
+    out.extend(interleave_by_block(&unreachable));
+    out
+}
+
+/// Returns candidates in rounds — the first of every block, then the second
+/// of every block — so a live block is reached before a dead one is walked.
+fn interleave_by_block(candidates: &[(String, u16)]) -> Vec<(String, u16)> {
+    if candidates.len() < 2 {
+        return candidates.to_vec();
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<(String, u16)>> =
+        std::collections::HashMap::new();
+    for cand in candidates {
+        let block = endpoint_block_key(&cand.0);
+        if !groups.contains_key(&block) {
+            order.push(block.clone());
+        }
+        groups.entry(block).or_default().push(cand.clone());
+    }
+    if order.len() < 2 {
+        return candidates.to_vec();
+    }
+    let mut out: Vec<(String, u16)> = Vec::with_capacity(candidates.len());
+    let mut round = 0usize;
+    loop {
+        let mut added = false;
+        for block in &order {
+            if let Some(group) = groups.get(block)
+                && let Some(cand) = group.get(round)
+            {
+                out.push(cand.clone());
+                added = true;
+            }
+        }
+        if !added {
+            return out;
+        }
+        round += 1;
+    }
+}
 
 /// Parses a `Retry-After` header value (delta-seconds or HTTP-date) into ms.
 pub fn parse_retry_after_header(value: &str) -> Option<i64> {
@@ -281,6 +473,10 @@ pub struct WarpEndpoint {
     pub public_key: String,
     pub endpoint_host: String,
     pub endpoint_port: u16,
+    /// All peer candidates (registration reply plus fallbacks), memory-ordered;
+    /// `endpoint_host`/`endpoint_port` are the head. Mihomo accepts only one
+    /// server/port per outbound, so the rest ride along for repair/future use.
+    pub endpoint_candidates: Vec<(String, u16)>,
     pub endpoint_public_key: String,
     pub ipv6: String,
     pub client_id: String,
@@ -875,6 +1071,78 @@ pub async fn register_warp_endpoint(
         .map_err(WarpRegisterError::Parse)
 }
 
+/// Splits an endpoint string (`host`, `host:port`, `[v6]`, `[v6]:port`) into
+/// host and optional port; a bare IPv6 literal keeps its colons.
+fn split_endpoint_host_port(raw: &str) -> (String, Option<u16>) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((h, tail)) = rest.split_once(']')
+    {
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&port| port > 0);
+        return (h.to_string(), port);
+    }
+    if let Some((h, p)) = trimmed.rsplit_once(':')
+        && !h.contains(':')
+    {
+        let port = p.parse::<u16>().ok().filter(|&port| port > 0);
+        return (h.to_string(), port);
+    }
+    (trimmed.trim_matches(['[', ']']).to_string(), None)
+}
+
+/// Builds the deduped candidate list (cap `WARP_ENDPOINT_CANDIDATES_MAX`,
+/// 2408 first) from a registration reply: every advertised port × v4, v6 and
+/// host, then the well-known fallbacks. `ports[0]` > host-port > 2408 holds
+/// for the primary port; later advertised ports trail in reply order.
+fn collect_endpoint_candidates(
+    v4: Option<&str>,
+    v6: Option<&str>,
+    host: Option<&str>,
+    ports: &[u16],
+) -> Vec<(String, u16)> {
+    let primary_port = ports.first().copied().filter(|&p| p > 0);
+    let mut raws: Vec<(String, Option<u16>)> = Vec::new();
+    for raw in [v4, v6, host].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (h, hp) = split_endpoint_host_port(trimmed);
+        if !h.is_empty() {
+            raws.push((h, hp));
+        }
+    }
+    if raws.is_empty() {
+        return Vec::new();
+    }
+    let port_for = |hp: Option<u16>| primary_port.or(hp).unwrap_or(2408);
+    let mut ordered: Vec<(String, u16)> = raws.iter().map(|(h, hp)| (h.clone(), port_for(*hp))).collect();
+    for extra in ports.iter().skip(1).copied().filter(|&p| p > 0) {
+        for (h, _) in &raws {
+            ordered.push((h.clone(), extra));
+        }
+    }
+    for (h, p) in WARP_FALLBACK_ENDPOINTS {
+        ordered.push((h.to_string(), p));
+    }
+    // 2408 first (stable), then dedupe by host+port keeping first occurrence.
+    ordered.sort_by_key(|(_, p)| *p != 2408);
+    let mut seen: HashSet<(String, u16)> = HashSet::new();
+    let mut out: Vec<(String, u16)> = Vec::new();
+    for cand in ordered {
+        if seen.insert(cand.clone()) {
+            out.push(cand);
+        }
+        if out.len() >= WARP_ENDPOINT_CANDIDATES_MAX {
+            break;
+        }
+    }
+    out
+}
+
 fn parse_warp_registration(
     body: &Value,
     name: String,
@@ -884,46 +1152,43 @@ fn parse_warp_registration(
     let peer = body
         .pointer("/config/peers/0")
         .ok_or("WARP response missing peer")?;
-    // Prefer numeric edge addresses over the hostname: the outer WireGuard UDP
-    // transport then needs no DNS lookup inside the container.
-    let raw_endpoint = peer
-        .pointer("/endpoint/v4")
+    let endpoint = peer.get("endpoint");
+    let v4 = endpoint
+        .and_then(|e| e.get("v4"))
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            peer.pointer("/endpoint/v6")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim().is_empty());
+    let v6 = endpoint
+        .and_then(|e| e.get("v6"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let host = endpoint
+        .and_then(|e| e.get("host"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let ports: Vec<u16> = endpoint
+        .and_then(|e| e.get("ports"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_u64)
+                .filter_map(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+                .collect()
         })
-        .or_else(|| {
-            peer.pointer("/endpoint/host")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        })
+        .unwrap_or_default();
+    if v4.is_none() && v6.is_none() && host.is_none() {
+        return Err("WARP response missing endpoint host".into());
+    }
+    // No active probing here: mihomo's egress probe needs a loaded outbound,
+    // so ordering relies on memory + the delay-sweep alive state instead.
+    let endpoint_candidates = order_endpoint_candidates(
+        &name,
+        &collect_endpoint_candidates(v4, v6, host, &ports),
+    );
+    let (endpoint_host, endpoint_port) = endpoint_candidates
+        .first()
+        .cloned()
         .ok_or("WARP response missing endpoint host")?;
-    let (endpoint_host, host_port) = if let Some(rest) = raw_endpoint.strip_prefix('[')
-        && let Some((h, tail)) = rest.split_once(']')
-    {
-        let port = tail
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .filter(|&port| port > 0);
-        (h.to_string(), port)
-    } else if let Some((h, p)) = raw_endpoint.rsplit_once(':')
-        && !h.contains(':')
-    {
-        let port = p.parse::<u16>().ok().filter(|&port| port > 0);
-        (h.to_string(), port)
-    } else {
-        (raw_endpoint.trim_matches(['[', ']']).to_string(), None)
-    };
-    let endpoint_port = peer
-        .pointer("/endpoint/ports/0")
-        .and_then(Value::as_u64)
-        .and_then(|p| u16::try_from(p).ok())
-        .filter(|&port| port > 0)
-        .or(host_port)
-        .unwrap_or(2408);
     let endpoint_public_key = peer
         .pointer("/public_key")
         .or_else(|| peer.pointer("/endpoint/public_key"))
@@ -960,6 +1225,7 @@ fn parse_warp_registration(
         public_key,
         endpoint_host,
         endpoint_port,
+        endpoint_candidates,
         endpoint_public_key,
         ipv6,
         client_id,
@@ -1049,8 +1315,11 @@ pub fn set_cached_warp_outbounds(outbounds: Vec<Value>) {
 
 /// Repairs outbounds persisted by earlier builds (IPv4 DNS preference and a
 /// hostname edge endpoint) so already-registered WARP nodes keep working
-/// without a full re-registration.
-async fn repair_stored_warp_outbound(obj: &mut serde_json::Map<String, Value>) -> bool {
+/// without a full re-registration. `node_name` keys the endpoint-block memory.
+async fn repair_stored_warp_outbound(
+    obj: &mut serde_json::Map<String, Value>,
+    node_name: &str,
+) -> bool {
     let mut dirty = false;
     // Migrate the IPv6-only dialer written by earlier builds: it broke every
     // node on IPv4-only hosts (`ip version error` while resolving/dialling the
@@ -1067,24 +1336,38 @@ async fn repair_stored_warp_outbound(obj: &mut serde_json::Map<String, Value>) -
         .to_string();
     if !server.is_empty() && server.parse::<std::net::IpAddr>().is_err() {
         // A hostname edge forces a DNS lookup on the connect path; collapse it
-        // to a literal at sync time. Prefer IPv4 (works for both IPv4-only and
-        // dual-stack hosts), fall back to IPv6 when only AAAA exists.
-        let resolved = tokio::net::lookup_host((server.as_str(), 2408))
-            .await
-            .ok()
-            .and_then(|addrs| {
-                let mut v6 = None;
-                for addr in addrs {
-                    match addr.ip() {
-                        std::net::IpAddr::V4(ip) => return Some(ip.to_string()),
-                        std::net::IpAddr::V6(ip) if v6.is_none() => v6 = Some(ip.to_string()),
-                        std::net::IpAddr::V6(_) => {}
-                    }
-                }
-                v6
-            });
-        if let Some(ip) = resolved {
+        // to a literal at sync time. Walking the memory-ordered candidates
+        // (last-good block first, dead blocks last) and preferring an IPv4
+        // literal in a live block keeps the old works-everywhere preference
+        // without re-picking blocks a recent sweep already gave up on. Note
+        // this only orders the OUTER transport; the inner `ipv6-prefer` dialer
+        // preference is untouched.
+        let port = obj
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(2408);
+        let mut candidates = collect_endpoint_candidates(None, None, Some(&server), &[]);
+        if let Ok(addrs) = tokio::net::lookup_host((server.as_str(), port)).await {
+            for addr in addrs {
+                candidates.push((addr.ip().to_string(), port));
+            }
+        }
+        // Dedupe (lookup may repeat the fallback literals) before ordering.
+        let mut seen: HashSet<(String, u16)> = HashSet::new();
+        candidates.retain(|c| seen.insert(c.clone()));
+        candidates.truncate(WARP_ENDPOINT_CANDIDATES_MAX);
+        let ordered = order_endpoint_candidates(node_name, &candidates);
+        let chosen = ordered
+            .iter()
+            .find(|(h, _)| h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_ipv4()))
+            .or_else(|| ordered.first());
+        if let Some((ip, new_port)) = chosen {
             obj.insert("server".into(), json!(ip));
+            if *new_port != port {
+                obj.insert("port".into(), json!(new_port));
+            }
             dirty = true;
         }
     }
@@ -1255,11 +1538,18 @@ pub async fn sync_warp_pool(store: &tesie_store::Store) {
         let Some(obj) = parsed.as_object_mut() else {
             continue;
         };
+        // Seed endpoint memory from the stored literal so hostname repairs
+        // (and future registrations for this name) start from a proven block.
+        if let Some(server) = obj.get("server").and_then(Value::as_str)
+            && server.parse::<std::net::IpAddr>().is_ok()
+        {
+            remember_endpoint_good(&node.name, server);
+        }
         let before = obj
             .get("dialer-proxy")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let mut dirty = repair_stored_warp_outbound(obj).await;
+        let mut dirty = repair_stored_warp_outbound(obj, &node.name).await;
         match &relay_name {
             Some(name) => {
                 obj.insert("dialer-proxy".into(), json!(name));
@@ -1462,6 +1752,9 @@ async fn register_warp_batch(
                                 continue 'attempts;
                             }
                             note_registration_success();
+                            // Seed endpoint memory so later registrations and
+                            // hostname repairs for this node start here.
+                            remember_endpoint_good(&name, &endpoint.endpoint_host);
                             let outbound = endpoint.mihomo_outbound();
                             let input = tesie_store::proxies::CreateProxyInput {
                                 name: name.clone(),
@@ -1507,15 +1800,31 @@ async fn register_warp_batch(
 /// Retires one WARP node after a quota/transport failure: cools its egress
 /// block (so the replacement never reuses the spent bucket), disables the
 /// node in the store, and returns true when a background pool refill should
-/// be scheduled. No-op (false) for non-WARP nodes.
+/// be scheduled. No-op (false) for non-WARP nodes. `endpoint_host`, when the
+/// caller knows the node's stored endpoint, additionally writes off that
+/// peer block in endpoint memory so repairs stop re-picking it.
 pub async fn retire_warp_node(
     store: &tesie_store::Store,
     node_name: &str,
     egress_ip: Option<&str>,
     cooldown_ms: i64,
 ) -> bool {
+    retire_warp_node_with_endpoint(store, node_name, egress_ip, cooldown_ms, None).await
+}
+
+/// [`retire_warp_node`] plus endpoint-block write-off for `endpoint_host`.
+pub async fn retire_warp_node_with_endpoint(
+    store: &tesie_store::Store,
+    node_name: &str,
+    egress_ip: Option<&str>,
+    cooldown_ms: i64,
+    endpoint_host: Option<&str>,
+) -> bool {
     if warp_node_index(node_name).is_none() {
         return false;
+    }
+    if let Some(host) = endpoint_host.filter(|s| !s.trim().is_empty()) {
+        forget_endpoint_block(&endpoint_block_key(host));
     }
     let block = egress_ip
         .map(egress_block_key)
@@ -1641,6 +1950,7 @@ mod tests {
             public_key: "pub".into(),
             endpoint_host: "162.159.192.1".into(),
             endpoint_port: 2408,
+            endpoint_candidates: vec![("162.159.192.1".into(), 2408)],
             endpoint_public_key: "peer".into(),
             ipv6: "2606:4700:110:8abc::1".into(),
             client_id: "cid".into(),
@@ -1705,6 +2015,113 @@ mod tests {
             parse_warp_registration(&alt, "WARP_IPV6_2".into(), "p".into(), "q".into()).unwrap();
         assert_eq!(ep2.endpoint_host, "162.159.192.10");
         assert_eq!(ep2.endpoint_port, 2408);
+    }
+
+    #[test]
+    fn endpoint_block_key_masks_v6_64_and_v4_24() {
+        assert_eq!(
+            endpoint_block_key("2606:4700:d0::a29f:c001"),
+            "2606:4700:d0:0"
+        );
+        assert_eq!(endpoint_block_key("162.159.192.10"), "162.159.192.0/24");
+        assert_eq!(endpoint_block_key("162.159.193.1"), "162.159.193.0/24");
+        assert_eq!(
+            endpoint_block_key("engage.cloudflareclient.com"),
+            "engage.cloudflareclient.com"
+        );
+    }
+
+    #[test]
+    fn endpoint_candidates_carry_all_shapes_2408_first_and_capped() {
+        let body = json!({
+            "config": {
+                "peers": [{
+                    "public_key": "peer",
+                    "endpoint": {
+                        "v4": "162.159.192.10:0",
+                        "v6": "[2606:4700:d0::a29f:c00a]:0",
+                        "host": "engage.cloudflareclient.com:2408",
+                        "ports": [2408, 500, 1701, 4500]
+                    }
+                }],
+                "interface": {
+                    "addresses": { "v6": "2606:4700:110:83c7::1" }
+                }
+            }
+        });
+        let ep = parse_warp_registration(&body, "WARP_IPV6_CAND".into(), "p".into(), "q".into())
+            .expect("registration shape must parse");
+        // v4 literal stays primary on a fresh node (no memory yet).
+        assert_eq!(ep.endpoint_host, "162.159.192.10");
+        assert_eq!(ep.endpoint_port, 2408);
+        assert_eq!(
+            ep.endpoint_candidates[0],
+            ("162.159.192.10".to_string(), 2408)
+        );
+        assert!(ep.endpoint_candidates.len() <= WARP_ENDPOINT_CANDIDATES_MAX);
+        assert_eq!(ep.endpoint_candidates[0].1, 2408);
+        // Advertised ports are represented within the cap (fallbacks fill the
+        // remaining 2408 slots, so the last advertised port may be trimmed).
+        for port in [2408u16, 500, 1701] {
+            assert!(
+                ep.endpoint_candidates.iter().any(|(_, p)| *p == port),
+                "missing port {port} in {:?}",
+                ep.endpoint_candidates
+            );
+        }
+        assert!(ep
+            .endpoint_candidates
+            .iter()
+            .any(|(h, _)| h == "2606:4700:d0::a29f:c00a"));
+        assert!(ep
+            .endpoint_candidates
+            .iter()
+            .any(|(h, _)| h == "engage.cloudflareclient.com"));
+        // Deduped.
+        let unique: HashSet<&(String, u16)> = ep.endpoint_candidates.iter().collect();
+        assert_eq!(unique.len(), ep.endpoint_candidates.len());
+    }
+
+    #[test]
+    fn endpoint_memory_orders_last_good_first_dead_last_interleaved() {
+        // Unique node names per run to avoid parallel-test interference.
+        let node = format!("WARP_IPV6_MEM{}", rand::thread_rng().next_u32() & 0xfffff);
+        let cands: Vec<(String, u16)> = vec![
+            ("162.159.192.10".into(), 2408),
+            ("162.159.192.20".into(), 2408),
+            ("162.159.193.10".into(), 2408),
+            ("2606:4700:d0::a29f:c001".into(), 2408),
+        ];
+        // Last-good block (the /24 of .192.x) goes first, in original order.
+        remember_endpoint_good(&node, "162.159.192.99");
+        let ordered = order_endpoint_candidates(&node, &cands);
+        assert_eq!(ordered[0].0, "162.159.192.10");
+        assert_eq!(ordered[1].0, "162.159.192.20");
+        // A fresh node with no memory keeps live order, interleaved by block:
+        // one per block before the second candidate of any block.
+        let fresh = format!("WARP_IPV6_MEM{}F", rand::thread_rng().next_u32() & 0xfffff);
+        let ordered = order_endpoint_candidates(&fresh, &cands);
+        assert_eq!(ordered[0].0, "162.159.192.10");
+        assert_eq!(ordered[1].0, "162.159.193.10");
+        assert_eq!(ordered[2].0, "2606:4700:d0::a29f:c001");
+        assert_eq!(ordered[3].0, "162.159.192.20");
+        // A dead block sinks to the end.
+        let dead_block = "162.159.194.0/24";
+        forget_endpoint_block(dead_block);
+        assert!(endpoint_block_dead(dead_block));
+        let cands2: Vec<(String, u16)> = vec![
+            ("162.159.194.7".into(), 2408),
+            ("162.159.192.10".into(), 2408),
+        ];
+        let ordered = order_endpoint_candidates(&fresh, &cands2);
+        assert_eq!(ordered[0].0, "162.159.192.10");
+        assert_eq!(ordered[1].0, "162.159.194.7");
+        // Last-good follows the newest success.
+        remember_endpoint_good(&node, "162.159.193.5");
+        assert_eq!(
+            endpoint_last_good_block(&node).as_deref(),
+            Some("162.159.193.0/24")
+        );
     }
 
     #[test]
