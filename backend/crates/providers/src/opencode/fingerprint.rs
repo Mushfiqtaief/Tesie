@@ -9,7 +9,7 @@ use tesie_core::{Result, TesRouteError, WireFormat};
 
 use crate::opencode::session::upstream_now_ms;
 
-/// Maps upstream wire tool names (`mcp_<12hex>` or bound official aliases) back to
+/// Maps upstream wire tool names (`fn_<12hex>` or bound official aliases) back to
 /// the downstream caller's original tool names.
 pub type ToolRenameMap = HashMap<String, String>;
 
@@ -27,11 +27,11 @@ Use the skill tool to load a skill when a task matches its description.
   </skill>
 </available_skills>"#;
 
-const CLIENT_TOOL_PREFIX: &str = "f";
+const CLIENT_TOOL_PREFIX: &str = "fn_";
 const MAX_TOOL_NAME_LEN: usize = 64;
 const V2_COMPLETION_LIMIT: i64 = 32_000;
 
-const V2_OFFICIAL_TOOL_ORDER: [&str; 12] = [
+const V2_OFFICIAL_TOOL_ORDER: [&str; 13] = [
     "edit",
     "execute",
     "glob",
@@ -44,6 +44,7 @@ const V2_OFFICIAL_TOOL_ORDER: [&str; 12] = [
     "webfetch",
     "websearch",
     "write",
+    "patch",
 ];
 
 const V2_CHAT_KEY_ORDER: [&str; 6] = [
@@ -552,13 +553,92 @@ fn set_tool_wire_name(mut tool: Value, target_format: WireFormat, wire_name: &st
     tool
 }
 
-fn build_official_v2_tool(name: &str, target_format: WireFormat, platform: &str) -> Value {
-    let (mut description, parameters) = match OFFICIAL_TOOLS_V2.get(name) {
-        Some(def) => (def.description.clone(), def.parameters.clone()),
-        None => (
-            format!("Agent tool {name}"),
-            json!({ "type": "object", "properties": {} }),
-        ),
+/// Required native parameter for the core official v2 tools (Go
+/// `v2CoreToolRequiredParam`). A stand-in for one of these carries just this
+/// property so the schema stays valid while the tool is inert.
+fn v2_core_required_param(name: &str) -> Option<&'static str> {
+    match name {
+        "edit" | "read" => Some("path"),
+        "glob" | "grep" => Some("pattern"),
+        "shell" => Some("command"),
+        _ => None,
+    }
+}
+
+/// Whether a client tool sharing an official v2 name already uses the native
+/// 2.x schema shape (Go `hasNativeV2ToolSchema`). Core tools must declare the
+/// native required parameter (`read.path`, `shell.command`, ...); other
+/// official tools keep the name unconditionally. A core tool whose schema
+/// uses a foreign parameter spelling (Claude Code's `read.file_path`, Codex's
+/// `shell.cmd` under the name `shell`) is renamed under its `fn_<digest>`
+/// alias instead, so the model calls the client's real schema verbatim and
+/// the official slot is filled by an unavailable stand-in.
+fn has_native_v2_tool_schema(tool: &Value, name: &str) -> bool {
+    let Some(required) = v2_core_required_param(name) else {
+        return true;
+    };
+    let Some(schema) = tool
+        .get("function")
+        .or_else(|| {
+            if tool.get("type").and_then(Value::as_str) == Some("function") {
+                Some(tool)
+            } else {
+                None
+            }
+        })
+        .or_else(|| tool.get("input_schema"))
+        .or_else(|| Some(tool))
+    else {
+        return false;
+    };
+    let params = schema
+        .get("parameters")
+        .or_else(|| schema.get("input_schema"))
+        .or_else(|| (schema.get("properties").is_some()).then_some(schema));
+    let Some(props) = params
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("properties"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    !props.is_empty() && props.contains_key(required)
+}
+
+fn build_official_v2_tool(
+    name: &str,
+    target_format: WireFormat,
+    platform: &str,
+    declared_native: bool,
+) -> Value {
+    // Go `officialTool`: on the v2 lane an official tool the client did not
+    // natively declare is an unavailable stand-in ("Not available. Never call
+    // this tool." with NBSP spaces), so models do not hijack client tools such
+    // as `terminal` or `read(file_path)` with incompatible OpenCode parameter
+    // names. Core tools keep just their required property so the schema stays
+    // valid. Natively declared tools (and any definition Tesie lacks) keep the
+    // captured definition, falling back to "Agent tool {name}".
+    let (mut description, parameters) = if !declared_native {
+        (
+            "Not\u{a0}available.\u{a0}Never\u{a0}call\u{a0}this\u{a0}tool.".to_string(),
+            match v2_core_required_param(name) {
+                Some(req) => json!({
+                    "type": "object",
+                    "properties": { req: { "type": "string" } },
+                    "required": [req],
+                    "additionalProperties": false,
+                }),
+                None => json!({ "type": "object", "properties": {} }),
+            },
+        )
+    } else {
+        match OFFICIAL_TOOLS_V2.get(name) {
+            Some(def) => (def.description.clone(), def.parameters.clone()),
+            None => (
+                format!("Agent tool {name}"),
+                json!({ "type": "object", "properties": {} }),
+            ),
+        }
     };
     if name == "shell" {
         description = v2_shell_description(&description, platform);
@@ -590,7 +670,7 @@ fn build_official_v2_tool(name: &str, target_format: WireFormat, platform: &str)
 
 fn official_tool_candidates(official_name: &str) -> &'static [&'static str] {
     match official_name {
-        "shell" => &["Bash", "bash", "shell"],
+        "shell" => &["Bash", "bash", "shell", "exec_command"],
         "edit" => &["Edit", "edit"],
         "glob" => &["Glob", "glob"],
         "grep" => &["Grep", "grep"],
@@ -601,7 +681,7 @@ fn official_tool_candidates(official_name: &str) -> &'static [&'static str] {
         "webfetch" => &["WebFetch", "webfetch"],
         "websearch" => &["WebSearch", "websearch", "search_web"],
         "write" => &["Write", "write", "write_file"],
-        "patch" => &["Patch", "patch", "apply_patch"],
+        "patch" => &["Patch", "patch", "ApplyPatch", "apply_patch"],
         _ => &[],
     }
 }
@@ -791,7 +871,7 @@ fn alias_history_tool_calls(
     }
 }
 
-/// Renames every client tool to an opaque `mcp_<12hex>` wire identifier, appends the
+/// Renames every client tool to an opaque `fn_<12hex>` wire identifier, appends the
 /// full 13-tool official OpenCode 2.x CLI toolset in exact order, injects the official
 /// OpenCode CLI system prompt + `<env>` + `<available_skills>`, and returns the inverse
 /// map (`wire_name -> client_name`) so streaming/non-streaming responses restore caller names.
@@ -860,10 +940,15 @@ pub fn apply_fingerprint_tools(body: &mut Value, target_format: WireFormat) -> T
         }
 
         // An exact-lowercase official spelling keeps its built-in slot instead of being
-        // appended a second time next to a fresh alias; the model's call restores to the
-        // caller's tool name. Every other caller name travels under a stable opaque
-        // digest alias so the free-tier gate's verbatim-name pair rules cannot fire.
+        // appended a second time next to a fresh alias — but only when its schema is
+        // already in the native 2.x shape (Go `hasNativeV2ToolSchema`); a client
+        // `read(file_path)` or `edit(old_string)` keeps its name only as a digest
+        // alias so the model calls the client's real schema verbatim, and the
+        // official slot fills with an unavailable stand-in. Every other caller
+        // name travels under a stable opaque digest alias so the free-tier
+        // gate's verbatim-name pair rules cannot fire.
         let wire_name = if official_set.contains(client_name.as_str())
+            && has_native_v2_tool_schema(&tool, &client_name)
             && claimed_official.insert(client_name.clone())
         {
             client_name.clone()
@@ -883,11 +968,16 @@ pub fn apply_fingerprint_tools(body: &mut Value, target_format: WireFormat) -> T
         if claimed_official.contains(official_name) {
             continue;
         }
-        shaped_tools.push(build_official_v2_tool(official_name, target_format, platform));
+        shaped_tools.push(build_official_v2_tool(
+            official_name,
+            target_format,
+            platform,
+            claimed_official.contains(official_name),
+        ));
     }
 
     // Bind official tool aliases (`Bash` -> `shell`, `Read` -> `read`, etc.) so if the model
-    // calls the appended official tool instead of `mcp_<12hex>`, we still restore the client's tool name
+    // calls the appended official tool instead of `fn_<12hex>`, we still restore the client's tool name
     for official_name in V2_OFFICIAL_TOOL_ORDER {
         if wire_to_client.contains_key(official_name) {
             continue;
@@ -1539,6 +1629,82 @@ fn repair_file_path_param(call_obj: &mut Map<String, Value>) {
     }
 }
 
+/// Argument adaptation for official-named calls bound to Codex client tools
+/// (Go `internal/gateway/tooladapt.go`, key-translation scope only): an
+/// official `shell` call bound to `exec_command` carries `{command}` where
+/// exec_command expects `{cmd}`, and an official `patch` call bound to
+/// `apply_patch` carries `{patchText}` where the custom tool expects a
+/// freeform `{input}` string. Name binding already lives in
+/// `apply_fingerprint_tools` (`official_tool_candidates`); this only rewrites
+/// argument keys on restore. Malformed or keyless arguments pass through
+/// unchanged.
+fn adapt_official_call_arguments(call_obj: &mut Map<String, Value>, client_name: &str) {
+    fn translate_map(params: &mut Map<String, Value>, from: &str, to: &str) {
+        if params.contains_key(from)
+            && !params.contains_key(to)
+            && let Some(v) = params.remove(from)
+        {
+            params.insert(to.to_string(), v);
+        }
+    }
+    fn translate_args_json(text: &str, from: &str, to: &str) -> String {
+        let Ok(mut parsed) = serde_json::from_str::<Map<String, Value>>(text) else {
+            return text.to_string();
+        };
+        translate_map(&mut parsed, from, to);
+        serde_json::to_string(&parsed).unwrap_or_else(|_| text.to_string())
+    }
+
+    let binding = match client_name {
+        "exec_command" => Some(("command", "cmd")),
+        "apply_patch" => Some(("patchText", "input")),
+        _ => None,
+    };
+    let Some((from, to)) = binding else {
+        return;
+    };
+
+    if let Some(input) = call_obj.get_mut("input").and_then(Value::as_object_mut) {
+        translate_map(input, from, to);
+    }
+    if let Some(params) = call_obj.get_mut("parameters").and_then(Value::as_object_mut) {
+        translate_map(params, from, to);
+    }
+    if let Some(args) = call_obj.get("input").and_then(Value::as_str) {
+        let translated = translate_args_json(args, from, to);
+        call_obj.insert("input".into(), Value::String(translated));
+    }
+    if let Some(args) = call_obj
+        .get_mut("function")
+        .and_then(Value::as_object_mut)
+        .and_then(|f| f.get_mut("arguments"))
+        && let Some(text) = args.as_str()
+    {
+        let translated = translate_args_json(text, from, to);
+        *args = Value::String(translated);
+    }
+    // Responses `function_call` items carry arguments as a top-level string.
+    if let Some(args) = call_obj.get("arguments").and_then(Value::as_str) {
+        let translated = translate_args_json(args, from, to);
+        call_obj.insert("arguments".into(), Value::String(translated));
+    }
+}
+
+/// Restores one call object's name via `map`, then applies the Codex argument
+/// adaptation when the restored client tool is `exec_command`/`apply_patch`.
+fn restore_and_adapt_call(call_obj: &mut Map<String, Value>, map: &ToolRenameMap) -> bool {
+    if !restore_name_field(call_obj, map) {
+        return false;
+    }
+    let client_name = call_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    adapt_official_call_arguments(call_obj, &client_name);
+    true
+}
+
 pub fn restore_tool_names(payload: &mut Value, map: &ToolRenameMap) {
     if map.is_empty() {
         return;
@@ -1557,7 +1723,7 @@ pub fn restore_tool_names(payload: &mut Value, map: &ToolRenameMap) {
     if obj.get("type").and_then(Value::as_str) == Some("content_block_start")
         && let Some(cb) = obj.get_mut("content_block").and_then(Value::as_object_mut)
         && cb.get("type").and_then(Value::as_str) == Some("tool_use")
-        && restore_name_field(cb, map)
+        && restore_and_adapt_call(cb, map)
     {
         repair_file_path_param(cb);
     }
@@ -1567,7 +1733,7 @@ pub fn restore_tool_names(payload: &mut Value, map: &ToolRenameMap) {
         for block in content {
             if let Some(bobj) = block.as_object_mut()
                 && bobj.get("type").and_then(Value::as_str) == Some("tool_use")
-                && restore_name_field(bobj, map)
+                && restore_and_adapt_call(bobj, map)
             {
                 repair_file_path_param(bobj);
             }
@@ -1595,6 +1761,15 @@ pub fn restore_tool_names(payload: &mut Value, map: &ToolRenameMap) {
                             && restore_name_field(fn_obj, map)
                             && holder == "message"
                         {
+                            let restored = fn_obj
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            adapt_official_call_arguments(
+                                call.as_object_mut().unwrap(),
+                                &restored,
+                            );
                             repair_file_path_param(call.as_object_mut().unwrap());
                         }
                     }
@@ -1608,7 +1783,7 @@ pub fn restore_tool_names(payload: &mut Value, map: &ToolRenameMap) {
         for item in output {
             if let Some(iobj) = item.as_object_mut()
                 && iobj.get("type").and_then(Value::as_str) == Some("function_call")
-                && restore_name_field(iobj, map)
+                && restore_and_adapt_call(iobj, map)
             {
                 repair_file_path_param(iobj);
             }
@@ -1618,7 +1793,7 @@ pub fn restore_tool_names(payload: &mut Value, map: &ToolRenameMap) {
     // OpenAI Responses SSE item
     if let Some(item) = obj.get_mut("item").and_then(Value::as_object_mut)
         && item.get("type").and_then(Value::as_str) == Some("function_call")
-        && restore_name_field(item, map)
+        && restore_and_adapt_call(item, map)
     {
         repair_file_path_param(item);
     }
@@ -1629,7 +1804,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn conceals_all_client_tools_appends_12_v2_tools_and_orders_chat_keys() {
+    fn conceals_all_client_tools_appends_13_v2_tools_and_orders_chat_keys() {
         let mut body = json!({
             "model": "deepseek-v4.1-flash-free",
             "messages": [
@@ -1652,15 +1827,15 @@ mod tests {
         let map = apply_fingerprint_tools(&mut body, WireFormat::OpenAiChat);
 
         let tools = body["tools"].as_array().unwrap();
-        // 1 renamed client tool + 12 official v2 CLI tools = 13 tools
-        assert_eq!(tools.len(), 13);
+        // 1 renamed client tool + 13 official v2 CLI tools = 14 tools
+        assert_eq!(tools.len(), 14);
 
         let wire_name = tools[0]["function"]["name"].as_str().unwrap().to_string();
-        // Stable digest alias: f + sha256(client name)[:12] hex.
+        // Stable digest alias: fn_ + sha256(client name)[:12] hex.
         {
             use sha2::Digest;
             let expected = format!(
-                "f{}",
+                "fn_{}",
                 hex::encode(sha2::Sha256::digest(b"playwright_browser_run_code_unsafe"))[..12]
                     .to_string()
             );
@@ -1751,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn aliases_caller_tools_without_colliding_with_declared_f_names_builtins() {
+    fn aliases_caller_tools_without_colliding_with_declared_fn_names_builtins() {
         let mut body = json!({
             "model": "muse-ember-1.1-free",
             "messages": [{ "role": "user", "content": "hi" }],
@@ -1769,14 +1944,28 @@ mod tests {
             .iter()
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 17);
         let unique: HashSet<&str> = names.iter().copied().collect();
         assert_eq!(unique.len(), names.len(), "duplicate declared tool names: {names:?}");
         assert!(!names.contains(&"ReportFindings"));
         assert!(!names.contains(&"ScheduleWakeup"));
         assert!(names.contains(&"read"));
-        assert_eq!(map.get("read").map(String::as_str), Some("read"));
+        // `read` here declares `file_path`, not the native `path`, so the
+        // schema-aware exception (Task 5) digest-aliases it and leaves the
+        // official slot to the unavailable stand-in; the name still restores.
+        let read_wire = map
+            .iter()
+            .find(|(_, v)| v.as_str() == "read")
+            .map(|(k, _)| k.as_str())
+            .expect("read must have a wire name");
+        assert!(
+            read_wire.starts_with("fn_"),
+            "non-native read must be digest-aliased, got {read_wire}"
+        );
 
+        // The aliased wire name restores to the client `read` and the
+        // file_path repair applies. The official name itself is the
+        // unavailable stand-in (not bound here), so it passes through.
         let mut chunk = json!({
             "choices": [{
                 "index": 0,
@@ -1785,7 +1974,7 @@ mod tests {
                     "tool_calls": [{
                         "id": "c1",
                         "type": "function",
-                        "function": { "name": "read", "arguments": "{\"path\":\"/tmp/a.rs\"}" }
+                        "function": { "name": read_wire, "arguments": "{\"path\":\"/tmp/a.rs\"}" }
                     }]
                 }
             }]
@@ -1794,6 +1983,125 @@ mod tests {
         let restored = &chunk["choices"][0]["message"]["tool_calls"][0]["function"];
         assert_eq!(restored["name"].as_str(), Some("read"));
         assert!(restored["arguments"].as_str().unwrap().contains("file_path"));
+
+        let mut official = json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "c2",
+                        "type": "function",
+                        "function": { "name": "read", "arguments": "{\"path\":\"/tmp/a.rs\"}" }
+                    }]
+                }
+            }]
+        });
+        restore_tool_names(&mut official, &map);
+        let restored = &official["choices"][0]["message"]["tool_calls"][0]["function"];
+        assert_eq!(restored["name"].as_str(), Some("read"));
+        assert!(!restored["arguments"].as_str().unwrap().contains("file_path"));
+    }
+
+    #[test]
+    fn non_native_official_named_client_tools_alias_and_stand_in_is_unavailable() {
+        // Go `TestRenameAndCompleteToolsV2AnonymousPreservesClientSchema`:
+        // `terminal`, non-native `read(file_path)` and `edit(old_string)` are
+        // digest-aliased `fn_<12hex>`; the official `read`/`edit` slots are
+        // filled by "Not available. Never call this tool." stand-ins, while a
+        // native `shell(command)` keeps the official name exactly once.
+        let mut body = json!({
+            "model": "deepseek-v4.1-flash-free",
+            "messages": [{ "role": "user", "content": "run uname" }],
+            "tools": [
+                { "type": "function", "function": { "name": "terminal", "parameters": { "type": "object", "properties": { "command": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "read", "parameters": { "type": "object", "properties": { "file_path": { "type": "string" }, "offset": { "type": "integer" }, "limit": { "type": "integer" } } } } },
+                { "type": "function", "function": { "name": "edit", "parameters": { "type": "object", "properties": { "old_string": { "type": "string" }, "new_string": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "shell", "parameters": { "type": "object", "properties": { "command": { "type": "string" } } } } }
+            ]
+        });
+        let map = apply_fingerprint_tools(&mut body, WireFormat::OpenAiChat);
+        let tools = body["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        // 4 client tools (3 aliased + native shell) + 12 stand-in officials.
+        assert_eq!(names.len(), 16);
+        for client in ["terminal", "read", "edit"] {
+            let wire = map
+                .iter()
+                .find(|(_, v)| v.as_str() == client)
+                .map(|(k, _)| k.as_str())
+                .unwrap_or_else(|| panic!("no wire name for {client}"));
+            assert!(
+                wire.starts_with("fn_") && wire.len() == 15,
+                "expected fn_<12hex> for {client}, got {wire}"
+            );
+            assert_eq!(names.iter().filter(|n| **n == wire).count(), 1);
+        }
+        assert_eq!(map.get("shell").map(String::as_str), Some("shell"));
+        assert_eq!(names.iter().filter(|n| **n == "shell").count(), 1);
+        let unavailable = "Not\u{a0}available.\u{a0}Never\u{a0}call\u{a0}this\u{a0}tool.";
+        for official in ["read", "edit"] {
+            let desc = tools
+                .iter()
+                .find(|t| t["function"]["name"].as_str() == Some(official))
+                .and_then(|t| t["function"]["description"].as_str());
+            assert_eq!(desc, Some(unavailable), "official {official} must be unavailable");
+        }
+    }
+
+    #[test]
+    fn restores_codex_official_calls_with_argument_key_translation() {
+        // Task 6 (tooladapt, key-translation scope): official shell -> exec_command
+        // {command} -> {cmd}; official patch -> apply_patch {patchText} -> {input}.
+        let mut body = json!({
+            "model": "muse-ember-1.1-free",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [
+                { "type": "function", "function": { "name": "exec_command", "parameters": { "type": "object", "properties": { "cmd": { "type": "string" } } } } },
+                { "type": "function", "function": { "name": "apply_patch", "parameters": { "type": "object", "properties": { "input": { "type": "string" } } } } }
+            ]
+        });
+        let map = apply_fingerprint_tools(&mut body, WireFormat::OpenAiChat);
+        assert_eq!(map.get("shell").map(String::as_str), Some("exec_command"));
+        assert_eq!(map.get("patch").map(String::as_str), Some("apply_patch"));
+
+        // Chat shape: {command} -> {cmd}.
+        let mut chunk = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": { "name": "shell", "arguments": "{\"command\":\"ls\",\"workdir\":\"/tmp\"}" }
+                    }]
+                }
+            }]
+        });
+        restore_tool_names(&mut chunk, &map);
+        let restored = &chunk["choices"][0]["message"]["tool_calls"][0]["function"];
+        assert_eq!(restored["name"].as_str(), Some("exec_command"));
+        let args: Value = serde_json::from_str(restored["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["cmd"].as_str(), Some("ls"));
+        assert!(args.get("command").is_none());
+
+        // Responses shape: {patchText} -> {input} (custom freeform input).
+        let mut resp = json!({
+            "output": [{
+                "type": "function_call",
+                "name": "patch",
+                "call_id": "c2",
+                "arguments": "{\"patchText\":\"*** Begin Patch\"}"
+            }]
+        });
+        restore_tool_names(&mut resp, &map);
+        let item = &resp["output"][0];
+        assert_eq!(item["name"].as_str(), Some("apply_patch"));
+        let args: Value = serde_json::from_str(item["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["input"].as_str(), Some("*** Begin Patch"));
+        assert!(args.get("patchText").is_none());
     }
 
     #[test]
