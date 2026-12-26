@@ -866,6 +866,14 @@ impl MihomoController {
                         warn!(error = %err, "scheduled mihomo pool delay test failed");
                         let _ = ctl.ensure_child_running(&store).await;
                     }
+                    // Self-healing pool: retire WARP nodes that stayed dial-dead
+                    // for several consecutive sweeps and mint replacements. The
+                    // pass is rate-limited internally; nothing to do when it
+                    // finds nothing.
+                    let retired = crate::unlimited::auto_retire_dead_warp_nodes(&store).await;
+                    if retired > 0 {
+                        ctl.request_background_reload(&store);
+                    }
                     ctl.reconcile_core_with_store(&store).await;
                     continue;
                 }

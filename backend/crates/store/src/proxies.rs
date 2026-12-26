@@ -134,6 +134,34 @@ impl ProxiesRepo {
         Ok(nodes)
     }
 
+    /// WARP nodes stuck dead for `min_failures` consecutive sweeps — the
+    /// auto-retire candidates ("dial up failed" pools that never recover).
+    /// Enabled + alive=0 + failure count at/over the threshold.
+    pub async fn list_warp_dial_failure_candidates(
+        &self,
+        min_failures: i64,
+    ) -> Result<Vec<ProxyNode>> {
+        let rows = sqlx::query(
+            "SELECT id, name, proxy_type, proxy_url, raw_outbound_json, is_direct, enabled, alive,
+                    egress_ip, last_delay_ms, last_probed_at, consecutive_failures,
+                    created_at, updated_at
+             FROM proxy_nodes
+             WHERE name LIKE 'WARP\\_IPV6\\_%' ESCAPE '\\'
+               AND enabled = 1
+               AND alive = 0
+               AND consecutive_failures >= ?",
+        )
+        .bind(min_failures)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        Ok(rows
+            .iter()
+            .map(row_to_proxy)
+            .collect::<Result<_>>()?)
+    }
+
     /// Returns the `ip_key` of every proxy without loading full `ProxyNode`s.
     ///
     /// `ProxyNode::ip_key()` resolves to `egress_ip`, else the host when it

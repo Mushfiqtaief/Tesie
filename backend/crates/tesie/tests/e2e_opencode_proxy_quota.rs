@@ -145,7 +145,18 @@ fn verify_opencode_gates(headers: &HeaderMap, anthropic: bool) -> Result<(), Str
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if ua != "opencode/latest/2.5.1/cli" {
+    // Live UA baseline (opencode_v2_ua): 2.6.4 floor, upgraded by the 6h
+    // npm/latest/cli refresh. The mock only pins the shape, not a version.
+    if !ua.starts_with("opencode/latest/")
+        || !ua.ends_with("/cli")
+        || ua
+            .trim_start_matches("opencode/latest/")
+            .trim_end_matches("/cli")
+            .split('.')
+            .next()
+            .and_then(|maj| maj.parse::<u32>().ok())
+            .is_none_or(|maj| maj < 2)
+    {
         return Err(format!("unexpected User-Agent: {ua:?}"));
     }
     let sid = headers
@@ -196,11 +207,12 @@ async fn mock_chat(
             .unwrap();
     }
 
-    // Verify full OpenCode 2.5.1 v2 prompt + 12 official CLI tools + opaque f<N> client tool alias
+    // Verify the official OpenCode v2 harness prompt + id-keyed skills block
+    // (byte-identical to the Go reference assets).
     let sys_text = body["messages"][0]["content"].as_str().unwrap_or("");
     assert!(
-        sys_text.contains("You are opencode, an interactive CLI tool"),
-        "missing official OpenCode CLI prompt"
+        sys_text.contains("You are an AI agent running in OpenCode"),
+        "missing official OpenCode v2 harness prompt"
     );
     assert!(sys_text.contains("<env>"), "missing <env> prompt marker");
     assert!(
@@ -225,7 +237,11 @@ async fn mock_chat(
     if body["max_tokens"].as_i64() == Some(64)
         && body["messages"][1]["content"].as_str() == Some("Reply with OK.")
     {
-        assert_eq!(tool_names.len(), 12, "probe must carry exact 12 official v2 tools");
+        assert_eq!(
+        tool_names.len(),
+        13,
+        "probe must carry exact 13 official v2 tools"
+    );
         let probe_sse = concat!(
             "data: {\"id\":\"chatcmpl-probe\",\"object\":\"chat.completion.chunk\",\"created\":1760000000,\"model\":\"mimo-v2.6-flash-free\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":1,\"total_tokens\":121}}\n\n",
             "data: [DONE]\n\n"
@@ -245,11 +261,11 @@ async fn mock_chat(
         .iter()
         .copied()
         .find(|n| {
-            n.starts_with('f')
-                && n[1..].bytes().all(|b| b.is_ascii_digit())
-                && !n[1..].starts_with('0')
+            n.starts_with("fn_")
+                && n.len() == 15
+                && n[3..].bytes().all(|b| b.is_ascii_hexdigit())
         })
-        .expect("expected opaque f<N> wire alias for client tool");
+        .expect("expected opaque fn_<12hex> wire alias for client tool");
 
     let sse = format!(
         concat!(

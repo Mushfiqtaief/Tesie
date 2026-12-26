@@ -2209,7 +2209,7 @@ pub async fn retire_warp_node(
     retire_warp_node_with_endpoint(store, node_name, egress_ip, cooldown_ms, None).await
 }
 
-/// [`retire_warp_node`] plus endpoint-block write-off for `endpoint_host`.
+/// Retires [`retire_warp_node`] plus endpoint-block write-off for `endpoint_host`.
 pub async fn retire_warp_node_with_endpoint(
     store: &tesie_store::Store,
     node_name: &str,
@@ -2242,6 +2242,75 @@ pub async fn retire_warp_node_with_endpoint(
         "WARP node retired on quota/transport failure; replacement refill scheduled"
     );
     true
+}
+
+/// Auto-retire threshold for dial-dead WARP nodes: how many consecutive
+/// delay-sweep failures ("dial up failed" — WG handshake never completes)
+/// before the node is retired and a replacement is minted. Kept modest so
+/// a dead edge is swapped within a couple of sweep cycles.
+pub const WARP_DIAL_FAILURE_RETIRE_THRESHOLD: i64 = 3;
+/// Minimum spacing between auto-retire refills: with a large dead pool the
+/// sweep would otherwise fire a reload storm. One per this many ms.
+pub const WARP_DIAL_RETIRE_MIN_INTERVAL_MS: i64 = 90_000;
+
+/// Sweeps for WARP nodes stuck `alive=0` for `WARP_DIAL_FAILURE_RETIRE_THRESHOLD`
+/// consecutive delay sweeps, retires each (cool its egress + endpoint block,
+/// disable in store) and schedules ONE background refill. This is the
+/// self-healing half of the pool: a node that never handshakes is replaced
+/// in a fresh registration instead of squatting in the config forever.
+///
+/// Returns the number of nodes retired this pass.
+pub async fn auto_retire_dead_warp_nodes(store: &tesie_store::Store) -> usize {
+    static LAST_RETIRE_PASS: std::sync::OnceLock<Mutex<i64>> = std::sync::OnceLock::new();
+    let last = LAST_RETIRE_PASS.get_or_init(|| Mutex::new(0));
+    let now = tesie_store::now_ms();
+    // Rate-limit the pass itself (not just the reload): one read+retire
+    // batch per interval, shared process-wide.
+    {
+        let Ok(mut guard) = last.lock() else {
+            return 0;
+        };
+        if now.saturating_sub(*guard) < WARP_DIAL_RETIRE_MIN_INTERVAL_MS {
+            return 0;
+        }
+        *guard = now;
+    }
+
+    let Ok(candidates) = store
+        .proxies()
+        .list_warp_dial_failure_candidates(WARP_DIAL_FAILURE_RETIRE_THRESHOLD)
+        .await
+    else {
+        return 0;
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut retired = 0usize;
+    for node in candidates {
+        let endpoint_host = node
+            .raw_outbound_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.get("server").and_then(Value::as_str).map(str::to_string));
+        let retired_this = retire_warp_node_with_endpoint(
+            store,
+            &node.name,
+            node.egress_ip.as_deref(),
+            WARP_EGRESS_COOLDOWN_MS,
+            endpoint_host.as_deref(),
+        )
+        .await;
+        retired += usize::from(retired_this);
+    }
+    if retired > 0 {
+        tracing::warn!(
+            retired,
+            threshold = WARP_DIAL_FAILURE_RETIRE_THRESHOLD,
+            "retired dial-dead WARP nodes; replacement refill scheduled"
+        );
+    }
+    retired
 }
 
 pub fn shared_hop_guard() -> Arc<Mutex<HopGuard>> {
