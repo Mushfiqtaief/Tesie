@@ -137,6 +137,75 @@ pub fn request_has_multimodal(body: &Value, _source_format: WireFormat) -> (bool
     (has_images, has_audio)
 }
 
+fn build_audio_system_prompt(cfg: &MultimodalBridgeConfig) -> String {
+    if let Some(custom) = &cfg.audio_prompt {
+        if !custom.trim().is_empty() {
+            return custom.clone();
+        }
+    }
+
+    "You are an expert audio transcription engine for a text-only assistant. \
+Transcribe the attached audio exactly as spoken, preserving technical terms, code, file paths, numbers, and speaker changes. \
+If the audio contains no speech, briefly describe the notable sounds. \
+Return only the transcript, with no preamble."
+        .to_string()
+}
+
+/// Converts an OpenAI `input_audio` part or an Anthropic-style `audio` block into the
+/// OpenAI chat shape the transcriber call is built from.
+fn normalize_audio_part(part: &Value) -> Option<Value> {
+    let part_type = part.get("type").and_then(Value::as_str).unwrap_or("");
+    if part_type == "input_audio" {
+        let audio = part.get("input_audio")?;
+        let data = audio.get("data").and_then(Value::as_str)?;
+        let format = audio.get("format").and_then(Value::as_str).unwrap_or("wav");
+        if data.trim().is_empty() {
+            return None;
+        }
+        return Some(json!({
+            "type": "input_audio",
+            "input_audio": { "data": data, "format": format }
+        }));
+    }
+    if part_type == "audio" {
+        let data = part
+            .get("source")
+            .and_then(|s| s.get("data"))
+            .and_then(Value::as_str)
+            .or_else(|| part.get("data").and_then(Value::as_str))?;
+        let media_type = part
+            .get("source")
+            .and_then(|s| s.get("media_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("audio/wav");
+        if data.trim().is_empty() {
+            return None;
+        }
+        return Some(json!({
+            "type": "input_audio",
+            "input_audio": {
+                "data": data,
+                "format": media_type.rsplit('/').next().unwrap_or("wav")
+            }
+        }));
+    }
+    None
+}
+
+fn provider_label(model: &str) -> String {
+    if model.starts_with("ag/") {
+        "antigravity".to_string()
+    } else if model.starts_with("ovh/") {
+        "ovh".to_string()
+    } else if model.starts_with("kilocode/") {
+        "kilocode".to_string()
+    } else if model.starts_with("lf/") || model.starts_with("cp-") {
+        "cp-lf".to_string()
+    } else {
+        "opencode".to_string()
+    }
+}
+
 fn build_vision_system_prompt(cfg: &MultimodalBridgeConfig) -> String {
     if let Some(custom) = &cfg.vision_prompt {
         if !custom.trim().is_empty() {
@@ -183,8 +252,14 @@ pub async fn bridge_request_if_needed(
     }
 
     let mut transformed = false;
+    let mut transformed_audio = false;
     let vision_model = cfg
         .vision_model
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("ag/gemini-3.8-flash");
+    let audio_model = cfg
+        .audio_model
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("ag/gemini-3.8-flash");
@@ -270,42 +345,106 @@ pub async fn bridge_request_if_needed(
         }
     }
 
-    if transformed {
-        let transcriber_provider = if vision_model.starts_with("ag/") {
-            "antigravity".to_string()
-        } else if vision_model.starts_with("ovh/") {
-            "ovh".to_string()
-        } else if vision_model.starts_with("kilocode/") {
-            "kilocode".to_string()
-        } else if vision_model.starts_with("lf/") || vision_model.starts_with("cp-") {
-            "cp-lf".to_string()
-        } else {
-            "opencode".to_string()
-        };
+    if needs_audio_bridge {
+        let system_instruction = build_audio_system_prompt(cfg);
 
-        let target_provider = if target_model.starts_with("ag/") {
-            "antigravity".to_string()
-        } else if target_model.starts_with("ovh/") {
-            "ovh".to_string()
-        } else if target_model.starts_with("kilocode/") {
-            "kilocode".to_string()
-        } else if target_model.starts_with("lf/") || target_model.starts_with("cp-") {
-            "cp-lf".to_string()
-        } else {
-            "opencode".to_string()
-        };
+        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+            for msg in messages.iter_mut() {
+                let Some(content_parts) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+                    continue;
+                };
 
-        engine.record_bridge_event(tesie_core::BridgeEvent {
-            transcriber_provider,
-            target_provider,
-            transcriber_model: vision_model.to_string(),
-            target_model: target_model.to_string(),
-            kind: "image".to_string(),
-            timestamp_ms: tesie_store::now_ms(),
-        });
+                let mut new_parts = Vec::new();
+                for part in content_parts.drain(..) {
+                    let Some(audio_part) = normalize_audio_part(&part) else {
+                        new_parts.push(part);
+                        continue;
+                    };
+
+                    let bridge_body = json!({
+                        "model": audio_model,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    { "type": "text", "text": system_instruction },
+                                    audio_part
+                                ]
+                            }
+                        ],
+                        "max_tokens": 4000,
+                        "stream": false
+                    });
+
+                    let stream_resp = engine
+                        .execute_chat(ProviderRequest {
+                            request_id: format!("bridge-{}", Uuid::new_v4()),
+                            source_format: WireFormat::OpenAiChat,
+                            raw_model: audio_model.to_string(),
+                            body: bridge_body,
+                            headers: headers.to_vec(),
+                            api_key_id: api_key_id.clone(),
+                        })
+                        .await;
+
+                    match stream_resp {
+                        Ok(resp) => {
+                            if let Ok(agg) = drain_and_aggregate(
+                                WireFormat::OpenAiChat,
+                                audio_model,
+                                resp.stream,
+                            )
+                            .await
+                            {
+                                let transcript = extract_content_from_agg(&agg);
+                                let formatted_text = if !transcript.trim().is_empty() {
+                                    format!(
+                                        "\n[Attached Audio Transcript (Transcribed by Multimodal Bridge):\n{}\n]\n",
+                                        transcript.trim()
+                                    )
+                                } else {
+                                    "\n[Attached Audio (Empty or could not be transcribed)]\n"
+                                        .to_string()
+                                };
+                                new_parts.push(json!({ "type": "text", "text": formatted_text }));
+                                transformed_audio = true;
+                            } else {
+                                new_parts.push(part);
+                            }
+                        }
+                        Err(_) => new_parts.push(part),
+                    }
+                }
+                *content_parts = new_parts;
+            }
+        }
     }
 
-    Ok(transformed)
+    if transformed || transformed_audio {
+        let target_provider = provider_label(target_model);
+        if transformed {
+            engine.record_bridge_event(tesie_core::BridgeEvent {
+                transcriber_provider: provider_label(vision_model),
+                target_provider: target_provider.clone(),
+                transcriber_model: vision_model.to_string(),
+                target_model: target_model.to_string(),
+                kind: "image".to_string(),
+                timestamp_ms: tesie_store::now_ms(),
+            });
+        }
+        if transformed_audio {
+            engine.record_bridge_event(tesie_core::BridgeEvent {
+                transcriber_provider: provider_label(audio_model),
+                target_provider,
+                transcriber_model: audio_model.to_string(),
+                target_model: target_model.to_string(),
+                kind: "audio".to_string(),
+                timestamp_ms: tesie_store::now_ms(),
+            });
+        }
+    }
+
+    Ok(transformed || transformed_audio)
 }
 
 fn extract_content_from_agg(agg: &Value) -> String {
@@ -387,6 +526,66 @@ mod tests {
         assert!(!model_supports_vision("Qwen3.5-397B-A17B"));
         assert!(!model_supports_vision("Qwen3.5-9B"));
         assert!(!model_supports_vision("gpt-3.5-turbo"));
+    }
+
+    #[test]
+    fn test_normalize_audio_part_shapes() {
+        let openai = json!({
+            "type": "input_audio",
+            "input_audio": { "data": "UklGRg==", "format": "wav" }
+        });
+        assert_eq!(
+            normalize_audio_part(&openai),
+            Some(json!({
+                "type": "input_audio",
+                "input_audio": { "data": "UklGRg==", "format": "wav" }
+            }))
+        );
+
+        let anthropic = json!({
+            "type": "audio",
+            "source": { "type": "base64", "media_type": "audio/mp3", "data": "SUQz" }
+        });
+        assert_eq!(
+            normalize_audio_part(&anthropic),
+            Some(json!({
+                "type": "input_audio",
+                "input_audio": { "data": "SUQz", "format": "mp3" }
+            }))
+        );
+
+        assert_eq!(
+            normalize_audio_part(&json!({ "type": "text", "text": "hi" })),
+            None
+        );
+        assert_eq!(
+            normalize_audio_part(&json!({ "type": "input_audio", "input_audio": { "data": "" } })),
+            None
+        );
+    }
+
+    #[test]
+    fn test_request_has_multimodal_detects_audio() {
+        let chat = json!({
+            "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": "listen" },
+                { "type": "input_audio", "input_audio": { "data": "AAA", "format": "wav" } }
+            ] }]
+        });
+        assert_eq!(
+            request_has_multimodal(&chat, WireFormat::OpenAiChat),
+            (false, true)
+        );
+
+        let claude = json!({
+            "messages": [{ "role": "user", "content": [
+                { "type": "audio", "source": { "data": "AAA", "media_type": "audio/wav" } }
+            ] }]
+        });
+        assert_eq!(
+            request_has_multimodal(&claude, WireFormat::AnthropicMessages),
+            (false, true)
+        );
     }
 
     #[test]

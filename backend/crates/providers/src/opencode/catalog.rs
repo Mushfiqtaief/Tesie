@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tesie_core::catalog::base_model_id;
 use tesie_core::{
     AntigravityQuotaSnapshot, ProviderKind, canonical_antigravity_model,
-    curated_models_for_provider, display_name_for_model, is_excluded_antigravity_model_key,
-    is_kilocode_anonymous_model_id, model_level_capabilities,
+    curated_models_for_provider, display_name_for_model, freebuff_model_metadata,
+    is_excluded_antigravity_model_key, is_kilocode_anonymous_model_id, model_level_capabilities,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
 use tesie_store::{Store, now_ms};
@@ -163,6 +164,28 @@ fn infer_model_limits(
         output: out,
     };
     (Some(lim), ctx, out)
+}
+
+fn resolve_member_limits(
+    entries: &[OpenAiModelEntry],
+    spec: &str,
+) -> Option<(Option<i64>, Option<i64>)> {
+    let base = base_model_id(spec);
+    let entry = entries
+        .iter()
+        .find(|e| e.id.eq_ignore_ascii_case(spec) || e.id.eq_ignore_ascii_case(base))?;
+    Some((
+        entry
+            .limit
+            .as_ref()
+            .and_then(|l| l.context)
+            .or(entry.context_length),
+        entry
+            .limit
+            .as_ref()
+            .and_then(|l| l.output)
+            .or(entry.max_output_tokens),
+    ))
 }
 
 pub fn infer_model_capabilities(
@@ -342,90 +365,9 @@ impl ModelCatalogCache {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
 
-        if let Ok(combos) = store.combos().list_enabled().await {
-            for c in combos {
-                if seen.insert(c.name.clone()) {
-                    let mut combo_has_vision = false;
-                    let mut combo_has_reasoning = false;
-                    let mut combo_has_tools = false;
-                    let mut combo_modalities = HashSet::new();
-                    let mut min_ctx: Option<i64> = None;
-                    let mut min_out: Option<i64> = None;
-
-                    for m in &c.models {
-                        let (att, reas, mods, tc) =
-                            infer_model_capabilities(m, None, None, None, None);
-                        if att == Some(true) {
-                            combo_has_vision = true;
-                        }
-                        if reas == Some(true) {
-                            combo_has_reasoning = true;
-                        }
-                        if tc != Some(false) {
-                            combo_has_tools = true;
-                        }
-                        if let Some(list) = mods {
-                            for mod_item in list {
-                                combo_modalities.insert(mod_item);
-                            }
-                        }
-                        let (_, ctx, out) = infer_model_limits(m, None);
-                        if let Some(c_val) = ctx {
-                            min_ctx = Some(min_ctx.map_or(c_val, |cur| cur.min(c_val)));
-                        }
-                        if let Some(o_val) = out {
-                            min_out = Some(min_out.map_or(o_val, |cur| cur.min(o_val)));
-                        }
-                    }
-
-                    let (attachment, reasoning, modalities, tool_call) = if c.models.is_empty() {
-                        infer_model_capabilities(&c.name, None, None, None, None)
-                    } else {
-                        (
-                            if combo_has_vision { Some(true) } else { None },
-                            if combo_has_reasoning { Some(true) } else { None },
-                            if !combo_modalities.is_empty() {
-                                Some(combo_modalities.into_iter().collect())
-                            } else {
-                                None
-                            },
-                            if combo_has_tools { Some(true) } else { None },
-                        )
-                    };
-
-                    let (limit, context_length, max_output_tokens) = if min_ctx.is_some() || min_out.is_some() {
-                        (
-                            Some(ModelLimitInfo {
-                                context: min_ctx,
-                                input: min_ctx,
-                                output: min_out,
-                            }),
-                            min_ctx,
-                            min_out,
-                        )
-                    } else {
-                        infer_model_limits(&c.name, None)
-                    };
-
-                    out.push(OpenAiModelEntry {
-                        display_name: c.name.clone(),
-                        id: c.name,
-                        object: "model",
-                        created: created_sec,
-                        owned_by: "combo".to_string(),
-                        supported_levels: Vec::new(),
-                        default_level: None,
-                        attachment,
-                        reasoning,
-                        modalities,
-                        tool_call,
-                        limit,
-                        context_length,
-                        max_output_tokens,
-                        is_overridden: false,
-                    });
-                }
-            }
+        let combos = store.combos().list_enabled().await.unwrap_or_default();
+        for c in &combos {
+            seen.insert(c.name.clone());
         }
 
         let oc_enabled = store
@@ -810,10 +752,29 @@ impl ModelCatalogCache {
                         None,
                         None,
                     );
+                    let meta = freebuff_model_metadata(m.id);
+                    let supports_vision = meta.map(|(_, v)| v).unwrap_or(false);
+                    let live_limit = meta.map(|(ctx, _)| ModelLimitInfo {
+                        context: Some(ctx as i64),
+                        input: None,
+                        output: None,
+                    });
+                    let live_modalities = if supports_vision {
+                        Some(vec!["text".to_string(), "image".to_string()])
+                    } else {
+                        Some(vec!["text".to_string()])
+                    };
+                    let reasoning_hint = Some(!supported_levels.is_empty());
                     let (attachment, reasoning, modalities, tool_call) =
-                        infer_model_capabilities(m.id, None, None, None, None);
+                        infer_model_capabilities(
+                            m.id,
+                            Some(supports_vision),
+                            reasoning_hint,
+                            live_modalities,
+                            None,
+                        );
                     let (limit, context_length, max_output_tokens) =
-                        infer_model_limits(m.id, None);
+                        infer_model_limits(m.id, live_limit);
                     out.push(OpenAiModelEntry {
                         id: m.id.to_string(),
                         object: "model",
@@ -885,6 +846,97 @@ impl ModelCatalogCache {
                     }
                 }
             }
+        }
+
+        let mut combo_entries = Vec::new();
+        for c in &combos {
+            let mut combo_has_vision = false;
+            let mut combo_has_reasoning = false;
+            let mut combo_has_tools = false;
+            let mut combo_modalities = HashSet::new();
+            let mut min_ctx: Option<i64> = None;
+            let mut min_out: Option<i64> = None;
+
+            for m in &c.models {
+                let (att, reas, mods, tc) =
+                    infer_model_capabilities(m, None, None, None, None);
+                if att == Some(true) {
+                    combo_has_vision = true;
+                }
+                if reas == Some(true) {
+                    combo_has_reasoning = true;
+                }
+                if tc != Some(false) {
+                    combo_has_tools = true;
+                }
+                if let Some(list) = mods {
+                    for mod_item in list {
+                        combo_modalities.insert(mod_item);
+                    }
+                }
+                let (ctx, member_out) = resolve_member_limits(&out, m).unwrap_or_else(|| {
+                    let (_, ctx, member_out) = infer_model_limits(m, None);
+                    (ctx, member_out)
+                });
+                if let Some(c_val) = ctx {
+                    min_ctx = Some(min_ctx.map_or(c_val, |cur| cur.min(c_val)));
+                }
+                if let Some(o_val) = member_out {
+                    min_out = Some(min_out.map_or(o_val, |cur| cur.min(o_val)));
+                }
+            }
+
+            let (attachment, reasoning, modalities, tool_call) = if c.models.is_empty() {
+                infer_model_capabilities(&c.name, None, None, None, None)
+            } else {
+                (
+                    if combo_has_vision { Some(true) } else { None },
+                    if combo_has_reasoning { Some(true) } else { None },
+                    if !combo_modalities.is_empty() {
+                        Some(combo_modalities.into_iter().collect())
+                    } else {
+                        None
+                    },
+                    if combo_has_tools { Some(true) } else { None },
+                )
+            };
+
+            let (limit, context_length, max_output_tokens) = if min_ctx.is_some() || min_out.is_some()
+            {
+                (
+                    Some(ModelLimitInfo {
+                        context: min_ctx,
+                        input: min_ctx,
+                        output: min_out,
+                    }),
+                    min_ctx,
+                    min_out,
+                )
+            } else {
+                infer_model_limits(&c.name, None)
+            };
+
+            combo_entries.push(OpenAiModelEntry {
+                display_name: c.name.clone(),
+                id: c.name.clone(),
+                object: "model",
+                created: created_sec,
+                owned_by: "combo".to_string(),
+                supported_levels: Vec::new(),
+                default_level: None,
+                attachment,
+                reasoning,
+                modalities,
+                tool_call,
+                limit,
+                context_length,
+                max_output_tokens,
+                is_overridden: false,
+            });
+        }
+        if !combo_entries.is_empty() {
+            combo_entries.extend(out);
+            out = combo_entries;
         }
 
         if let Ok(overrides) = store.model_overrides().list_all().await
@@ -1401,5 +1453,61 @@ impl ModelCatalogCache {
         }
 
         entries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, ctx: i64, out: i64) -> OpenAiModelEntry {
+        OpenAiModelEntry {
+            id: id.to_string(),
+            object: "model",
+            created: 0,
+            owned_by: "opencode".to_string(),
+            display_name: id.to_string(),
+            supported_levels: Vec::new(),
+            default_level: None,
+            attachment: None,
+            reasoning: None,
+            tool_call: None,
+            modalities: None,
+            limit: Some(ModelLimitInfo {
+                context: Some(ctx),
+                input: Some(ctx),
+                output: Some(out),
+            }),
+            context_length: Some(ctx),
+            max_output_tokens: Some(out),
+            is_overridden: false,
+        }
+    }
+
+    #[test]
+    fn combo_member_limits_resolve_prefixed_and_thinking_suffixed_specs() {
+        let entries = vec![
+            entry("subq-savant-1.4-free", 4_194_304, 4_194_304),
+            entry("deepseek-v4.1-flash-free", 338_000, 32_000),
+        ];
+
+        assert_eq!(
+            resolve_member_limits(&entries, "oc/subq-savant-1.4-free(max)"),
+            Some((Some(4_194_304), Some(4_194_304)))
+        );
+        assert_eq!(
+            resolve_member_limits(&entries, "oc/deepseek-v4.1-flash-free(max)"),
+            Some((Some(338_000), Some(32_000)))
+        );
+        assert_eq!(resolve_member_limits(&entries, "oc/unknown-model(max)"), None);
+
+        let combo_ctx = [
+            "oc/deepseek-v4.1-flash-free(max)",
+            "oc/subq-savant-1.4-free(max)",
+        ]
+        .iter()
+        .filter_map(|spec| resolve_member_limits(&entries, spec).and_then(|(ctx, _)| ctx))
+        .min();
+        assert_eq!(combo_ctx, Some(338_000));
     }
 }

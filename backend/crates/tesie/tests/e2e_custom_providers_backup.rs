@@ -80,6 +80,29 @@ async fn mock_chat_completions(
         .unwrap()
 }
 
+async fn mock_anthropic_models(headers: HeaderMap) -> Response {
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth != "Bearer sk-an-key" {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                json!({ "error": { "message": "invalid api key" } }).to_string(),
+            ))
+            .unwrap();
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            json!({ "data": [{ "id": "claude-haiku", "object": "model" }] }).to_string(),
+        ))
+        .unwrap()
+}
+
 async fn spawn_mock_custom_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     let seen_auths = Arc::new(Mutex::new(Vec::new()));
     let state = MockOpenAiUpstream {
@@ -87,6 +110,7 @@ async fn spawn_mock_custom_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     };
     let app = Router::new()
         .route("/v1/models", get(mock_models))
+        .route("/anthropic/v1/models", get(mock_anthropic_models))
         .route("/v1/chat/completions", post(mock_chat_completions))
         .with_state(state);
 
@@ -382,6 +406,44 @@ async fn e2e_custom_provider_streaming_round_robin_backup_and_security() {
         .await
         .unwrap();
     assert_eq!(open_again.status(), 200);
+
+    // 7. Anthropic-protocol /models must send the stored key as Authorization, not only x-api-key
+    let an_create = client
+        .post(format!("{base}/api/admin/custom-providers"))
+        .json(&json!({
+            "name": "Anthropic Test",
+            "prefix": "an",
+            "protocol": "anthropic",
+            "api_type": "messages",
+            "base_url": format!("http://{upstream_addr}/anthropic/v1"),
+            "api_keys": ["sk-an-key"],
+            "models": [],
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(an_create.status(), 201);
+    let an_json: Value = an_create.json().await.unwrap();
+    let an_id = an_json["custom_provider"]["id"].as_str().unwrap().to_string();
+
+    let an_fetch_res = client
+        .post(format!("{base}/api/admin/custom-providers/{an_id}/fetch-models"))
+        .json(&json!({ "save": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        an_fetch_res.status(),
+        200,
+        "anthropic /models fetch rejected the stored key"
+    );
+    let an_fetch: Value = an_fetch_res.json().await.unwrap();
+    assert!(an_fetch["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m.as_str() == Some("claude-haiku")));
 
     mihomo.shutdown();
     let _ = std::fs::remove_dir_all(work_dir);

@@ -322,6 +322,16 @@ export interface FreebuffQuotaSnapshot {
   limited_sessions_total: number;
   active_session?: FreebuffActiveSession | null;
   limit_reached: boolean;
+  freebucks_balance?: number | null;
+  freebucks_daily_limit?: number | null;
+  freebucks_daily_spent?: number | null;
+  freebucks_daily_remaining?: number | null;
+  freebucks_wallet_balance?: number | null;
+  freebucks_reset_at?: number | null;
+  session_pool_label?: string | null;
+  session_reset_at?: number | null;
+  verification_required?: boolean;
+  verification_kind?: string | null;
   fetched_at: number;
 }
 

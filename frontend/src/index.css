@@ -495,3 +495,56 @@
     outline: 1px solid Highlight;
   }
 }
+
+/* Playground CLI workbench helpers (Modern Web Guidance) */
+.pg-auto-textarea {
+  field-sizing: content;
+  width: 100%;
+  height: auto;
+  min-block-size: 2.15rem;
+  max-block-size: 11rem;
+  resize: none;
+}
+
+.pg-copy-btn {
+  min-inline-size: 24px;
+  min-block-size: 24px;
+}
+
+.pg-copy-tip {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms ease;
+}
+
+.pg-copy-btn[data-copied] + .pg-copy-tip,
+.pg-copy-btn[data-failed] + .pg-copy-tip {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .pg-copyable .pg-copy-actions {
+    opacity: 0;
+    transition: opacity 140ms ease;
+  }
+
+  .pg-copyable:hover .pg-copy-actions,
+  .pg-copyable:focus-within .pg-copy-actions,
+  .pg-copyable .pg-copy-btn:focus-visible,
+  .pg-copyable .pg-copy-btn[data-copied],
+  .pg-copyable .pg-copy-btn[data-failed] {
+    opacity: 1;
+  }
+
+  .pg-copyable .pg-copy-actions:has(.pg-copy-btn[data-copied]),
+  .pg-copyable .pg-copy-actions:has(.pg-copy-btn[data-failed]) {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pg-copy-tip,
+  .pg-copyable .pg-copy-actions {
+    transition: none !important;
+  }
+}

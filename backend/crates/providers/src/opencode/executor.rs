@@ -328,6 +328,11 @@ impl OpenCodeEngine {
         &self.freebuff
     }
 
+    pub fn with_freebuff(mut self, freebuff: Arc<crate::freebuff::FreebuffEngine>) -> Self {
+        self.freebuff = freebuff;
+        self
+    }
+
     pub fn config(&self) -> &OpenCodeConfig {
         &self.config
     }

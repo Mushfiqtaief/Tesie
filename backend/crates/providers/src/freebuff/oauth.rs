@@ -18,10 +18,16 @@ pub const FREEBUFF_CODE_URL: &str = "https://freebuff.com/api/auth/cli/code";
 pub const FREEBUFF_STATUS_URL: &str = "https://freebuff.com/api/auth/cli/status";
 pub const FREEBUFF_API_BASE: &str = "https://www.codebuff.com/api/v1";
 pub const FREEBUFF_SESSION_URL: &str = "https://www.codebuff.com/api/v1/freebuff/session";
+pub const FREEBUFF_MODELS_URL: &str = "https://www.codebuff.com/api/v1/freebuff/models";
+pub const FREEBUFF_DEVICE_KEYS_URL: &str = "https://www.codebuff.com/api/v1/freebuff/device-keys";
+pub const FREEBUFF_ADMISSION_URL: &str =
+    "https://www.codebuff.com/api/v1/freebuff/session/admission";
+pub const FREEBUFF_SESSION_ATTEMPT_URL: &str =
+    "https://www.codebuff.com/api/v1/freebuff/session/attempt";
 pub const FREEBUFF_AGENT_RUNS_URL: &str = "https://www.codebuff.com/api/v1/agent-runs";
 pub const FREEBUFF_CHAT_URL: &str = "https://www.codebuff.com/api/v1/chat/completions";
-pub const FREEBUFF_UA_AUTH: &str = "codebuff/0.1.0 (darwin-arm64)";
-pub const FREEBUFF_UA_CHAT: &str = "ai-sdk/openai-compatible/1.0.25/codebuff";
+pub const FREEBUFF_ME_URL: &str = "https://www.codebuff.com/api/v1/me?fields=id%2Cemail";
+pub const FREEBUFF_UA_AUTH: &str = "Bun/1.3.14";
 
 pub fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();

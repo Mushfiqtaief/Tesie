@@ -992,7 +992,6 @@ pub async fn fetch_custom_provider_models(
         .map(|p| p.name)
         .unwrap_or_else(|| "DIRECT".to_string());
 
-    let key = cp.api_keys.first().map(String::as_str);
     let target_format = if cp.protocol.eq_ignore_ascii_case("anthropic") {
         WireFormat::AnthropicMessages
     } else if cp.api_type.eq_ignore_ascii_case("responses") {
@@ -1000,35 +999,53 @@ pub async fn fetch_custom_provider_models(
     } else {
         WireFormat::OpenAiChat
     };
-    let headers = build_custom_upstream_headers(cp, target_format, key, &[], false);
-    let auth = key
-        .filter(|_| !cp.protocol.eq_ignore_ascii_case("anthropic"))
-        .map(|k| format!("Bearer {k}"));
 
-    let resp = mihomo
-        .relay(RelayRequest {
-            target_url: url,
-            proxy_name,
-            method: "GET".to_string(),
-            fingerprint: "standard".to_string(),
-            timeout_ms: 12_000,
-            upstream_authorization: auth,
-            headers,
-            body: Bytes::new(),
-        })
-        .await?;
+    let key_candidates: Vec<Option<&str>> = if cp.api_keys.is_empty() {
+        vec![None]
+    } else {
+        cp.api_keys.iter().map(|k| Some(k.as_str())).collect()
+    };
 
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(TesRouteError::ProxyRelay(format!(
-            "upstream /models returned HTTP {status}: {}",
-            text.chars().take(280).collect::<String>()
-        )));
+    let mut last_failure: Option<(u16, String)> = None;
+    let mut success: Option<Value> = None;
+    for key in key_candidates {
+        let headers = build_custom_upstream_headers(cp, target_format, key, &[], false);
+        let auth = key.map(|k| format!("Bearer {k}"));
+
+        let resp = mihomo
+            .relay(RelayRequest {
+                target_url: url.clone(),
+                proxy_name: proxy_name.clone(),
+                method: "GET".to_string(),
+                fingerprint: "standard".to_string(),
+                timeout_ms: 12_000,
+                upstream_authorization: auth,
+                headers,
+                body: Bytes::new(),
+            })
+            .await?;
+
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            success = Some(serde_json::from_str(&text).map_err(|e| {
+                TesRouteError::ProxyRelay(format!("invalid /models JSON response: {e}"))
+            })?);
+            break;
+        }
+        last_failure = Some((status.as_u16(), text));
     }
 
-    let val: Value = serde_json::from_str(&text)
-        .map_err(|e| TesRouteError::ProxyRelay(format!("invalid /models JSON response: {e}")))?;
+    let val = match success {
+        Some(val) => val,
+        None => {
+            let (status, text) = last_failure.unwrap_or((0, String::new()));
+            return Err(TesRouteError::ProxyRelay(format!(
+                "upstream /models returned HTTP {status}: {}",
+                text.chars().take(280).collect::<String>()
+            )));
+        }
+    };
 
     let mut seen = HashSet::new();
     let mut models = Vec::new();

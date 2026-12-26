@@ -338,6 +338,26 @@ pub struct FreebuffQuotaSnapshot {
     pub active_session: Option<FreebuffActiveSession>,
     #[serde(default)]
     pub limit_reached: bool,
+    #[serde(default)]
+    pub freebucks_balance: Option<f64>,
+    #[serde(default)]
+    pub freebucks_daily_limit: Option<f64>,
+    #[serde(default)]
+    pub freebucks_daily_spent: Option<f64>,
+    #[serde(default)]
+    pub freebucks_daily_remaining: Option<f64>,
+    #[serde(default)]
+    pub freebucks_wallet_balance: Option<f64>,
+    #[serde(default)]
+    pub freebucks_reset_at: Option<i64>,
+    #[serde(default)]
+    pub session_pool_label: Option<String>,
+    #[serde(default)]
+    pub session_reset_at: Option<i64>,
+    #[serde(default)]
+    pub verification_required: bool,
+    #[serde(default)]
+    pub verification_kind: Option<String>,
     pub fetched_at: i64,
 }
 

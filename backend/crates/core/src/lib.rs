@@ -9,7 +9,7 @@ pub mod token_saver;
 pub use cache::MemoryCache;
 pub use catalog::{
     antigravity_quota_short_name, canonical_antigravity_model, canonical_freebuff_model,
-    curated_models_for_provider, display_name_for_model, freebuff_route,
+    curated_models_for_provider, display_name_for_model, freebuff_model_metadata, freebuff_route,
     is_excluded_antigravity_model_key, is_freebuff_model, is_kilocode_anonymous_model_id,
     is_kilocode_model, is_opencode_free_tier_model, model_level_capabilities, parse_model_spec,
     target_format, CatalogModel, ParsedModel, FREEBUFF_MODEL_ROUTES, FREEBUFF_MODELS,

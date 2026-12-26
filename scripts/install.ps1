@@ -37,45 +37,55 @@ function Build-FromSource([string]$SrcRoot) {
         throw "Either 'bun' or 'npm' is required to build the dashboard."
     }
 
-    Write-Step "Building TesieCore (Go network engine)..."
-    Push-Location (Join-Path $SrcRoot "mihomo")
+    # Native toolchains (bun/npm/go/cargo) write progress to stderr. Under
+    # ErrorActionPreference=Stop, PowerShell turns that into a terminating
+    # NativeCommandError even when the build succeeds, so relax it here and
+    # rely on the explicit $LASTEXITCODE checks below for real failures.
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
-        $env:CGO_ENABLED = "0"
-        go build -trimpath -ldflags="-s -w" -o (Join-Path $StageDir "bin\tesie-core.exe") .
-        if ($LASTEXITCODE -ne 0) { throw "go build failed" }
-    } finally {
-        Pop-Location
-        Remove-Item Env:\CGO_ENABLED -ErrorAction SilentlyContinue
-    }
-
-    Write-Step "Building Tesie dashboard SPA..."
-    Push-Location (Join-Path $SrcRoot "frontend")
-    try {
-        if ($hasBun) {
-            bun install
-            if ($LASTEXITCODE -ne 0) { throw "bun install failed" }
-            bun run build
-            if ($LASTEXITCODE -ne 0) { throw "bun run build failed" }
-        } else {
-            npm install
-            if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
-            npm run build
-            if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+        Write-Step "Building TesieCore (Go network engine)..."
+        Push-Location (Join-Path $SrcRoot "mihomo")
+        try {
+            $env:CGO_ENABLED = "0"
+            go build -trimpath -ldflags="-s -w" -o (Join-Path $StageDir "bin\tesie-core.exe") .
+            if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+        } finally {
+            Pop-Location
+            Remove-Item Env:\CGO_ENABLED -ErrorAction SilentlyContinue
         }
-        Copy-Item -Recurse -Force "dist\*" (Join-Path $StageDir "www")
-    } finally {
-        Pop-Location
-    }
 
-    Write-Step "Building Tesie gateway & daemon (Rust release)..."
-    Push-Location (Join-Path $SrcRoot "backend")
-    try {
-        cargo build --release --bins
-        if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-        Copy-Item -Force "target\release\tesie.exe" (Join-Path $StageDir "bin\tesie.exe")
-        Copy-Item -Force "target\release\tesie-daemon.exe" (Join-Path $StageDir "bin\tesie-daemon.exe")
+        Write-Step "Building Tesie dashboard SPA..."
+        Push-Location (Join-Path $SrcRoot "frontend")
+        try {
+            if ($hasBun) {
+                bun install
+                if ($LASTEXITCODE -ne 0) { throw "bun install failed" }
+                bun run build
+                if ($LASTEXITCODE -ne 0) { throw "bun run build failed" }
+            } else {
+                npm install
+                if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
+                npm run build
+                if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+            }
+            Copy-Item -Recurse -Force "dist\*" (Join-Path $StageDir "www")
+        } finally {
+            Pop-Location
+        }
+
+        Write-Step "Building Tesie gateway & daemon (Rust release)..."
+        Push-Location (Join-Path $SrcRoot "backend")
+        try {
+            cargo build --release --bins
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+            Copy-Item -Force "target\release\tesie.exe" (Join-Path $StageDir "bin\tesie.exe")
+            Copy-Item -Force "target\release\tesie-daemon.exe" (Join-Path $StageDir "bin\tesie-daemon.exe")
+        } finally {
+            Pop-Location
+        }
     } finally {
-        Pop-Location
+        $ErrorActionPreference = $previousEap
     }
 }
 

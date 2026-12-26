@@ -2818,6 +2818,8 @@ async fn get_provider_quotas(
             probe_enabled: false,
             probe_interval_sec: 60,
             routing_strategy: "round-robin".into(),
+            routing_sticky_requests: 1,
+            warp_pool_slice: None,
             updated_at: now,
         });
         let freebuff_strategy = normalize_routing_strategy(
@@ -2840,6 +2842,7 @@ async fn get_provider_quotas(
             "strategy": "account",
             "selection_strategy": freebuff_strategy,
             "routing_strategy": freebuff_strategy,
+            "routing_sticky_requests": freebuff_cfg.routing_sticky_requests,
             "unit_label": "Account",
             "active_count": freebuff_active,
             "cooling_count": freebuff_cooling,
@@ -5104,24 +5107,53 @@ async fn update_mitm_config(
     Ok(Json(json!({ "config": cfg })))
 }
 
+fn split_version_core(v: &str) -> (&str, Option<&str>) {
+    let clean = v.trim().trim_start_matches(|c: char| c == 'v' || c == 'V');
+    match clean.split_once('-') {
+        Some((core, pre)) if !pre.is_empty() && !core.is_empty() => (core, Some(pre)),
+        _ => (clean, None),
+    }
+}
+
 fn parse_version_numbers(v: &str) -> Vec<u64> {
-    v.trim_start_matches(|c: char| c == 'v' || c == 'V')
-        .split(|c: char| c == '.' || c == '-' || c == '+')
-        .filter_map(|s| s.parse::<u64>().ok())
+    split_version_core(v)
+        .0
+        .split('.')
+        .filter_map(|s| s.split('+').next()?.trim().parse::<u64>().ok())
         .collect()
+}
+
+fn is_prerelease_version(v: &str) -> bool {
+    split_version_core(v).1.is_some()
+}
+
+fn is_stable_release_tag(tag: &str) -> bool {
+    let clean = tag.trim().trim_start_matches(|c: char| c == 'v' || c == 'V');
+    if clean.is_empty() || clean.contains('-') || clean.contains('+') {
+        return false;
+    }
+    let parts: Vec<&str> = clean.split('.').collect();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn is_newer_version(latest: &str, current: &str) -> bool {
     let l_parts = parse_version_numbers(latest);
     let c_parts = parse_version_numbers(current);
-    for (l, c) in l_parts.iter().zip(c_parts.iter()) {
+    let max_len = l_parts.len().max(c_parts.len());
+    for i in 0..max_len {
+        let l = l_parts.get(i).copied().unwrap_or(0);
+        let c = c_parts.get(i).copied().unwrap_or(0);
         if l > c {
             return true;
         } else if l < c {
             return false;
         }
     }
-    l_parts.len() > c_parts.len()
+    // Same numeric core: stable > prerelease. Prerelease -> prerelease is not auto-offered.
+    !is_prerelease_version(latest) && is_prerelease_version(current)
 }
 
 fn platform_release_archive_name() -> Option<&'static str> {
@@ -5203,7 +5235,7 @@ fn extract_tag_from_release_redirect(location: &str) -> Option<String> {
     if tag.is_empty()
         || tag.contains('/')
         || tag.eq_ignore_ascii_case("nightly")
-        || !tag.chars().any(|c| c.is_ascii_digit())
+        || !is_stable_release_tag(tag)
     {
         return None;
     }
@@ -5295,7 +5327,16 @@ async fn fetch_latest_upstream_release(
             Ok(json) => {
                 if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
                     let tag_trimmed = tag.trim();
-                    if !tag_trimmed.is_empty() {
+                    let is_prerelease = json
+                        .get("prerelease")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let is_draft = json.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !tag_trimmed.is_empty()
+                        && !is_prerelease
+                        && !is_draft
+                        && is_stable_release_tag(tag_trimmed)
+                    {
                         let clean_version = tag_trimmed
                             .trim_start_matches(|c: char| c == 'v' || c == 'V')
                             .to_string();
@@ -5328,7 +5369,7 @@ async fn fetch_latest_upstream_release(
                         });
                     }
                 }
-                "GitHub API release response missing tag_name".to_string()
+                "GitHub API latest release is a prerelease, draft, or non-stable tag".to_string()
             }
             Err(e) => format!("Invalid GitHub API release metadata JSON: {e}"),
         },
@@ -5440,6 +5481,9 @@ async fn check_update(
                 if let Ok(tags) = resp.json::<Vec<Value>>().await {
                     for tag_obj in tags {
                         if let Some(name) = tag_obj.get("name").and_then(|v| v.as_str()) {
+                            if !is_stable_release_tag(name) {
+                                continue;
+                            }
                             let clean_tag = name.trim_start_matches(|c: char| c == 'v' || c == 'V');
                             if is_newer_version(clean_tag, current_version) {
                                 latest_version = clean_tag.to_string();
@@ -5979,6 +6023,30 @@ mod update_tests {
         assert!(is_newer_version("1.0.0", "0.9.9"));
         assert!(!is_newer_version("0.2.1", "0.2.1"));
         assert!(!is_newer_version("0.2.0", "0.2.1"));
+        assert!(!is_newer_version("0.3.0-rc.1", "0.3.0"));
+        assert!(is_newer_version("0.3.0", "0.3.0-rc.1"));
+        assert!(!is_newer_version("0.3.0-rc.1", "0.3.0-rc.1"));
+        assert!(!is_newer_version("nightly", "0.2.4"));
+    }
+
+    #[test]
+    fn only_stable_semver_tags_are_release_candidates() {
+        assert!(is_stable_release_tag("v0.2.4"));
+        assert!(is_stable_release_tag("v0.3.0"));
+        assert!(!is_stable_release_tag("v0.3.0-rc.1"));
+        assert!(!is_stable_release_tag("v0.3.0-rc.2"));
+        assert!(!is_stable_release_tag("nightly"));
+        assert!(!is_stable_release_tag("v0.3.0+build.1"));
+    }
+
+    #[test]
+    fn redirect_fallback_rejects_prerelease_tags() {
+        assert_eq!(
+            extract_tag_from_release_redirect(
+                "https://github.com/Mushfiqtaief/Tesie/releases/tag/v0.3.0-rc.1"
+            ),
+            None
+        );
     }
 
     #[test]

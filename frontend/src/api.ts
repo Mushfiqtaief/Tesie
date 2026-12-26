@@ -83,9 +83,18 @@ const REQUEST_TIMEOUT_MS = 20_000;
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  rawBody?: string;
+  responseHeaders?: Record<string, string>;
+  constructor(
+    status: number,
+    message: string,
+    rawBody?: string,
+    responseHeaders?: Record<string, string>,
+  ) {
     super(message);
     this.status = status;
+    this.rawBody = rawBody;
+    this.responseHeaders = responseHeaders;
   }
 }
 
@@ -1108,6 +1117,10 @@ export interface PlaygroundChatResult {
   cachedTokens: number;
   totalTokens: number;
   tokensPerSec: number | null;
+  statusCode: number;
+  responseHeaders: Record<string, string>;
+  requestHeaders: Record<string, string>;
+  requestBody: Record<string, unknown>;
 }
 
 export interface StreamProgress {
@@ -1123,11 +1136,48 @@ export interface StreamProgress {
   approxTokens: number;
 }
 
+function collectSafeHeaders(headers: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    const lk = key.toLowerCase();
+    if (
+      lk.startsWith("x-tesie-") ||
+      lk.startsWith("x-tesroute-") ||
+      lk === "content-type" ||
+      lk === "x-request-id" ||
+      lk === "retry-after" ||
+      lk === "date"
+    ) {
+      out[lk] = value;
+    }
+  });
+  return out;
+}
+
+function maskOutgoingHeaders(headers: Record<string, string>): Record<string, string> {
+  const masked: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase();
+    if (lk === "authorization" || lk === "x-api-key" || lk === "api-key") {
+      masked[k] = v.length > 14 ? `${v.slice(0, 12)}…` : "***";
+    } else {
+      masked[k] = v;
+    }
+  }
+  return masked;
+}
+
 export async function runPlaygroundChat(opts: {
   model: string;
   messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
   stream: boolean;
   apiKey?: string;
+  sessionId?: string;
+  temperature?: number | null;
+  maxTokens?: number | null;
+  reasoningEffort?: string | null;
+  extraHeaders?: Record<string, string>;
+  extraPayload?: Record<string, unknown>;
   signal?: AbortSignal;
   onProgress?: (p: StreamProgress) => void;
 }): Promise<PlaygroundChatResult> {
@@ -1135,21 +1185,48 @@ export async function runPlaygroundChat(opts: {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
+  if (opts.sessionId?.trim()) {
+    headers["x-session-id"] = opts.sessionId.trim();
+  }
+  if (opts.extraHeaders) {
+    for (const [k, v] of Object.entries(opts.extraHeaders)) {
+      if (k.trim() && v !== undefined && v !== null) {
+        headers[k.trim()] = String(v);
+      }
+    }
+  }
   if (opts.apiKey?.trim()) {
     headers.Authorization = `Bearer ${opts.apiKey.trim()}`;
   }
+
+  const requestBody: Record<string, unknown> = {
+    model: opts.model,
+    stream: opts.stream,
+    messages: opts.messages,
+  };
+  if (typeof opts.temperature === "number" && Number.isFinite(opts.temperature)) {
+    requestBody.temperature = opts.temperature;
+  }
+  if (typeof opts.maxTokens === "number" && Number.isFinite(opts.maxTokens) && opts.maxTokens > 0) {
+    requestBody.max_tokens = Math.round(opts.maxTokens);
+  }
+  if (opts.reasoningEffort && opts.reasoningEffort !== "auto") {
+    requestBody.reasoning_effort = opts.reasoningEffort;
+  }
+  if (opts.extraPayload) {
+    Object.assign(requestBody, opts.extraPayload);
+  }
+
+  const maskedRequestHeaders = maskOutgoingHeaders(headers);
 
   const resp = await fetch("/v1/chat/completions", {
     method: "POST",
     headers,
     signal: opts.signal,
-    body: JSON.stringify({
-      model: opts.model,
-      stream: opts.stream,
-      messages: opts.messages,
-    }),
+    body: JSON.stringify(requestBody),
   });
 
+  const responseHeaders = collectSafeHeaders(resp.headers);
   const proxyUsed =
     resp.headers.get("x-tesie-proxy") ?? resp.headers.get("x-tesroute-proxy");
   const egressIp =
@@ -1169,12 +1246,12 @@ export async function runPlaygroundChat(opts: {
     } catch {
       // keep raw
     }
-    throw new ApiError(resp.status, msg || `HTTP ${resp.status}`);
+    throw new ApiError(resp.status, msg || `HTTP ${resp.status}`, raw, responseHeaders);
   }
 
   if (!opts.stream || !resp.body) {
     const data = (await resp.json()) as {
-      choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
+      choices?: Array<{ message?: { content?: string; reasoning_content?: string; reasoning?: string } }>;
       usage?: {
         prompt_tokens?: number;
         completion_tokens?: number;
@@ -1184,7 +1261,10 @@ export async function runPlaygroundChat(opts: {
     };
     const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
     const content = data.choices?.[0]?.message?.content || "";
-    const reasoning = data.choices?.[0]?.message?.reasoning_content || "";
+    const reasoning =
+      data.choices?.[0]?.message?.reasoning_content ||
+      data.choices?.[0]?.message?.reasoning ||
+      "";
     const promptTokens = data.usage?.prompt_tokens ?? 0;
     const cachedTokens = data.usage?.prompt_tokens_details?.cached_tokens ?? 0;
     const rawComp = data.usage?.completion_tokens ?? 0;
@@ -1206,6 +1286,10 @@ export async function runPlaygroundChat(opts: {
       cachedTokens,
       totalTokens,
       tokensPerSec: tps,
+      statusCode: resp.status,
+      responseHeaders,
+      requestHeaders: maskedRequestHeaders,
+      requestBody,
     };
   }
 
@@ -1221,6 +1305,80 @@ export async function runPlaygroundChat(opts: {
   let totalTokens = 0;
   let totalDeltaChars = 0;
 
+  const consumeBlock = (rawBlock: string) => {
+    const dataLines = rawBlock
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith("data:"))
+      .map((l) => l.slice(5).trimStart());
+    if (dataLines.length === 0) return;
+    const payloadStr = dataLines.join("\n").trim();
+    if (!payloadStr || payloadStr === "[DONE]") return;
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(payloadStr) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    const usage = parsed.usage as
+      | {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+          prompt_tokens_details?: { cached_tokens?: number };
+        }
+      | undefined;
+    if (usage) {
+      if (typeof usage.prompt_tokens === "number") promptTokens = usage.prompt_tokens;
+      if (typeof usage.prompt_tokens_details?.cached_tokens === "number") {
+        cachedTokens = usage.prompt_tokens_details.cached_tokens;
+      }
+      if (typeof usage.completion_tokens === "number") completionTokens = usage.completion_tokens;
+      if (typeof usage.total_tokens === "number") totalTokens = usage.total_tokens;
+    }
+
+    const choices = parsed.choices as
+      | Array<{ delta?: { content?: string; reasoning_content?: string; reasoning?: string } }>
+      | undefined;
+    const delta = choices?.[0]?.delta;
+    if (delta) {
+      if (typeof delta.content === "string" && delta.content.length > 0) {
+        if (firstChunkAt === null) firstChunkAt = performance.now();
+        content += delta.content;
+        totalDeltaChars += delta.content.length;
+      }
+      const r = delta.reasoning_content || delta.reasoning;
+      if (typeof r === "string" && r.length > 0) {
+        if (firstChunkAt === null) firstChunkAt = performance.now();
+        reasoning += r;
+        totalDeltaChars += r.length;
+      }
+    }
+
+    const nowPerf = performance.now();
+    const approxTokens =
+      completionTokens > 0 ? completionTokens : Math.max(0, Math.ceil(totalDeltaChars / 4));
+    const ttftMs = firstChunkAt !== null ? Math.max(1, Math.round(firstChunkAt - startedAt)) : null;
+    const elapsedMs = Math.max(1, Math.round(nowPerf - startedAt));
+    const decodeMs = firstChunkAt !== null ? Math.max(50, nowPerf - firstChunkAt) : elapsedMs;
+    const liveTps =
+      approxTokens > 0 ? Number(((approxTokens / decodeMs) * 1000).toFixed(1)) : null;
+
+    opts.onProgress?.({
+      content,
+      reasoning,
+      proxyUsed,
+      egressIp,
+      resolvedModel,
+      comboUsed,
+      ttftMs,
+      elapsedMs,
+      liveTps,
+      approxTokens,
+    });
+  };
+
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -1230,78 +1388,11 @@ export async function runPlaygroundChat(opts: {
     while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
       const rawBlock = buffer.slice(0, sepIdx);
       buffer = buffer.slice(sepIdx + 2);
-      const dataLines = rawBlock
-        .split(/\r?\n/)
-        .filter((l) => l.startsWith("data:"))
-        .map((l) => l.slice(5).trimStart());
-      if (dataLines.length === 0) continue;
-      const payloadStr = dataLines.join("\n").trim();
-      if (!payloadStr || payloadStr === "[DONE]") continue;
-
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(payloadStr) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-
-      const usage = parsed.usage as
-        | {
-            prompt_tokens?: number;
-            completion_tokens?: number;
-            total_tokens?: number;
-            prompt_tokens_details?: { cached_tokens?: number };
-          }
-        | undefined;
-      if (usage) {
-        if (typeof usage.prompt_tokens === "number") promptTokens = usage.prompt_tokens;
-        if (typeof usage.prompt_tokens_details?.cached_tokens === "number") {
-          cachedTokens = usage.prompt_tokens_details.cached_tokens;
-        }
-        if (typeof usage.completion_tokens === "number") completionTokens = usage.completion_tokens;
-        if (typeof usage.total_tokens === "number") totalTokens = usage.total_tokens;
-      }
-
-      const choices = parsed.choices as
-        | Array<{ delta?: { content?: string; reasoning_content?: string; reasoning?: string } }>
-        | undefined;
-      const delta = choices?.[0]?.delta;
-      if (delta) {
-        if (typeof delta.content === "string" && delta.content.length > 0) {
-          if (firstChunkAt === null) firstChunkAt = performance.now();
-          content += delta.content;
-          totalDeltaChars += delta.content.length;
-        }
-        const r = delta.reasoning_content || delta.reasoning;
-        if (typeof r === "string" && r.length > 0) {
-          if (firstChunkAt === null) firstChunkAt = performance.now();
-          reasoning += r;
-          totalDeltaChars += r.length;
-        }
-      }
-
-      const nowPerf = performance.now();
-      const approxTokens =
-        completionTokens > 0 ? completionTokens : Math.max(0, Math.ceil(totalDeltaChars / 4));
-      const ttftMs = firstChunkAt !== null ? Math.max(1, Math.round(firstChunkAt - startedAt)) : null;
-      const elapsedMs = Math.max(1, Math.round(nowPerf - startedAt));
-      const decodeMs = firstChunkAt !== null ? Math.max(50, nowPerf - firstChunkAt) : elapsedMs;
-      const liveTps =
-        approxTokens > 0 ? Number(((approxTokens / decodeMs) * 1000).toFixed(1)) : null;
-
-      opts.onProgress?.({
-        content,
-        reasoning,
-        proxyUsed,
-        egressIp,
-        resolvedModel,
-        comboUsed,
-        ttftMs,
-        elapsedMs,
-        liveTps,
-        approxTokens,
-      });
+      consumeBlock(rawBlock);
     }
+  }
+  if (buffer.trim()) {
+    consumeBlock(buffer);
   }
 
   const endAt = performance.now();
@@ -1335,5 +1426,9 @@ export async function runPlaygroundChat(opts: {
     cachedTokens,
     totalTokens: finalTotal,
     tokensPerSec,
+    statusCode: resp.status,
+    responseHeaders,
+    requestHeaders: maskedRequestHeaders,
+    requestBody,
   };
 }

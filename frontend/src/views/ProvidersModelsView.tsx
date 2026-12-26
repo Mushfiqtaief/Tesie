@@ -1065,10 +1065,17 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
 
   const filteredModels = useMemo(() => {
     const qLower = deferredSearch.trim().toLowerCase();
-    return providerModels.filter(
-      (full) => !qLower || full.toLowerCase().includes(qLower),
-    );
-  }, [deferredSearch, providerModels]);
+    return providerModels.filter((full) => {
+      if (!qLower) return true;
+      if (full.toLowerCase().includes(qLower)) return true;
+      const slash = full.indexOf("/");
+      const slug = slash >= 0 ? full.slice(slash + 1) : full;
+      const entry =
+        modelsEntryMap.get(full.toLowerCase()) ||
+        modelsEntryMap.get(slug.toLowerCase());
+      return Boolean(entry?.display_name?.toLowerCase().includes(qLower));
+    });
+  }, [deferredSearch, modelsEntryMap, providerModels]);
 
   if (loading && providers.length === 0) {
     return <TableSkeleton rows={6} />;
@@ -2984,12 +2991,26 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
             </div>
           </div>
 
+          <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs leading-relaxed text-amber-200">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <div>
+                <span className="font-semibold text-amber-300">Official-client-only risk notice:</span>{" "}
+                Freebuff restricts <strong>free mode</strong> to its official clients (CLI, Desktop, and freebuff.com)
+                and issues account strikes for third-party clients, harnesses, or proxies — 5 strikes suspend the
+                account. To protect your account, Tesie automatically pauses an account and returns HTTP 403 if
+                upstream emits <code className="rounded bg-black/25 px-1 py-0.5 font-mono text-[11px]">third_party_client_warning</code>.
+                For external coding CLIs, use Freebuff&apos;s official clients or paid API instead.
+              </div>
+            </div>
+          </div>
+
           {freebuffAccts.length === 0 ? (
             <div className="tr-surface-card rounded-2xl p-6">
               <EmptyState
                 icon={<Bot className="h-6 w-6" />}
                 title="No Freebuff accounts connected yet"
-                description="Sign in with freebuff.com via device-code OAuth or import an auth token to unlock DeepSeek, GLM, Kimi, Claude Fable, and other Freebuff models."
+                description="Sign in with freebuff.com via device-code OAuth or import an auth token to use DeepSeek V4.1, Solar, GPT-6, Muse Spark, and Claude Haiku models."
                 action={
                   <Button variant="primary" size="md" onClick={openFreebuffConnectModal}>
                     <Plus className="h-4 w-4" />
@@ -3678,7 +3699,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-[var(--text-muted)]" />
               <input
                 type="text"
-                placeholder="Filter model IDs…"
+                placeholder="Filter models…"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 className={`${INPUT_CLASS} py-1.5 pl-9 text-[13px]`}
@@ -3737,6 +3758,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                   const modelEntry =
                     modelsEntryMap.get(fullSpec.toLowerCase()) ||
                     modelsEntryMap.get(modelSlug.toLowerCase());
+                  const displayName = modelEntry?.display_name?.trim() || modelSlug;
                   const caps = getModelCapabilities(fullSpec, modelEntry);
                   const limits = getModelLimits(fullSpec, modelEntry);
 
@@ -3749,16 +3771,20 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                     >
                       {/* Model Spec */}
                       <td className="py-2 px-3 whitespace-nowrap first:rounded-l-lg">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          {prefix && (
-                            <span className="text-[11px] text-[var(--text-muted)] shrink-0">{prefix}</span>
-                          )}
-                          <span className="font-semibold text-[var(--text-primary)] truncate">{modelSlug}</span>
-                          {(modelEntry?.is_overridden || overrideByModelMap.has(fullSpec.toLowerCase()) || overrideByModelMap.has(modelSlug.toLowerCase())) && (
-                            <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-sans text-[10px] font-medium text-[var(--accent)]">
-                              Custom
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-sans font-semibold text-[var(--text-primary)] truncate">
+                              {displayName}
                             </span>
-                          )}
+                            {(modelEntry?.is_overridden || overrideByModelMap.has(fullSpec.toLowerCase()) || overrideByModelMap.has(modelSlug.toLowerCase())) && (
+                              <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-sans text-[10px] font-medium text-[var(--accent)]">
+                                Custom
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono text-[11px] text-[var(--text-muted)] truncate">
+                            {prefix}{modelSlug}
+                          </div>
                         </div>
                       </td>
 
@@ -3847,6 +3873,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                 const modelEntry =
                   modelsEntryMap.get(fullSpec.toLowerCase()) ||
                   modelsEntryMap.get(modelSlug.toLowerCase());
+                const displayName = modelEntry?.display_name?.trim() || modelSlug;
                 const caps = getModelCapabilities(fullSpec, modelEntry);
                 const limits = getModelLimits(fullSpec, modelEntry);
                 const cardAccents = getModelCardClasses(caps);
@@ -3861,22 +3888,20 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                     }`}
                     title={
                       isLockedForUser
-                        ? `${fullSpec} is not unlocked on your connected Antigravity account(s)`
+                        ? `${displayName} (${fullSpec}) is not unlocked on your connected Antigravity account(s)`
                         : limits?.tooltip
-                        ? `${fullSpec} (${limits.tooltip})`
-                        : fullSpec
+                        ? `${displayName} (${fullSpec}) — ${limits.tooltip}`
+                        : `${displayName} (${fullSpec})`
                     }
                   >
-                    {/* Top Row: Model Slug + Capability Icons + Copy Button */}
+                    {/* Top Row: Display Name + Model ID + Capability Icons + Copy Button */}
                     <div className="flex items-start justify-between gap-1 min-w-0">
-                      <div className="min-w-0 flex-1 truncate font-mono text-xs sm:text-[13px]" title={fullSpec}>
-                        {prefix && (
-                          <span className="text-[10px] text-[var(--text-muted)] block truncate leading-none mb-0.5">
-                            {prefix}
-                          </span>
-                        )}
-                        <span className="font-semibold text-[var(--text-primary)] truncate block leading-tight">
-                          {modelSlug}
+                      <div className="min-w-0 flex-1" title={`${displayName} (${fullSpec})`}>
+                        <span className="font-sans font-semibold text-xs sm:text-[13px] text-[var(--text-primary)] truncate block leading-tight">
+                          {displayName}
+                        </span>
+                        <span className="font-mono text-[11px] text-[var(--text-muted)] truncate block leading-tight mt-0.5">
+                          {prefix}{modelSlug}
                         </span>
                       </div>
                       <div className="flex items-center gap-0.5 shrink-0">

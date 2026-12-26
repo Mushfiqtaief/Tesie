@@ -262,17 +262,29 @@ pub fn model_level_capabilities(
             if live_reasoning == Some(false) {
                 return (Vec::new(), None);
             }
-            let levels = if base.contains("deepseek")
-                || base.contains("glm")
-                || base.contains("kimi")
-                || base.contains("claude")
-                || base.contains("gpt")
-            {
-                vec!["auto".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()]
-            } else {
-                vec!["auto".into(), "low".into(), "medium".into(), "high".into()]
-            };
-            (levels, Some("auto".into()))
+            let (canon, _) = canonical_freebuff_model(&base);
+            match canon.as_str() {
+                "deepseek-v4-flash" => (
+                    vec!["auto".into(), "low".into(), "high".into(), "max".into()],
+                    Some("auto".into()),
+                ),
+                "fbc-deepseek-flash" => (
+                    vec!["auto".into(), "low".into(), "high".into()],
+                    Some("auto".into()),
+                ),
+                "openai-gpt-6-luna" => (
+                    vec!["auto".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                    Some("auto".into()),
+                ),
+                "openai-gpt-6.1-terra"
+                | "meta-muse-spark-1.3-contributor"
+                | "fbc-claude-haiku-5.5-100k"
+                | "fbc-muse-ember" => (
+                    vec!["auto".into(), "low".into(), "medium".into(), "high".into()],
+                    Some("auto".into()),
+                ),
+                _ => (Vec::new(), None),
+            }
         }
     }
 }
@@ -580,93 +592,147 @@ pub fn canonical_codex_model(raw_id: &str) -> (String, String) {
 }
 
 /// Freebuff model routes: `(canonical_id, upstream_model, upstream_agent_id)`.
-/// The upstream model id is what freebuff.com/codebuff.com expects in the
-/// `x-freebuff-model` header and the chat payload `model` field.
+/// Mirrors OmniRoute PR #20655's 13-model fallback catalog. At runtime the
+/// executor resolves human model IDs to opaque `fbm1.*` handles via
+/// `GET /api/v1/freebuff/models` (`legacyDigests`).
 pub static FREEBUFF_MODEL_ROUTES: &[(&str, &str, &str)] = &[
-    ("deepseek-v4-flash", "deepseek/deepseek-v4-flash", "base2-free-deepseek-flash"),
-    ("deepseek-v4-pro", "deepseek/deepseek-v4-pro", "base2-free-deepseek"),
-    ("openai-gpt-5.6-luna", "openai/gpt-5.6-luna", "base2-free-luna"),
-    ("minimax-m3", "minimax/minimax-m3", "base2-free-minimax-m3"),
-    ("mimo-v2.5", "mimo/mimo-v2.5", "base2-free-mimo"),
-    ("z-ai-glm-5.2", "z-ai/glm-5.2", "base2-free-glm"),
-    ("crof-kimi-k3-eco", "crof/kimi-k3-eco", "base2-free-kimi-k3-eco"),
-    ("anthropic-claude-fable-5", "anthropic/claude-fable-5", "base2-free-fable"),
-    ("meta-muse-spark-1.2-contributor", "meta/muse-spark-1.2-contributor", "base2-free-muse-spark"),
+    ("deepseek-v4-flash", "deepseek/deepseek-v4-flash", "base3-free-catalog"),
+    ("fbc-deepseek-flash", "fbc/deepseek-flash", "base3-free-catalog"),
+    ("fbc-deepseek-flash-slow", "fbc/deepseek-flash-slow", "base3-free-catalog"),
+    ("upstage-solar-mini4", "upstage/solar-mini4", "base3-free-catalog"),
+    ("upstage-solar-pro4", "upstage/solar-pro4", "base3-free-catalog"),
+    ("fbc-glyph-cluster", "fbc/glyph-cluster", "base3-free-catalog"),
+    ("fbc-nemotron-3.5-lightning", "fbc/nemotron-3.5-lightning", "base3-free-catalog"),
+    ("fbc-beam-free", "fbc/beam-free", "base3-free-catalog"),
+    ("openai-gpt-6-luna", "openai/gpt-6-luna", "base3-free-catalog"),
+    ("openai-gpt-6.1-terra", "openai/gpt-6.1-terra", "base3-free-catalog"),
+    ("meta-muse-spark-1.3-contributor", "meta/muse-spark-1.3-contributor", "base3-free-catalog"),
+    ("fbc-claude-haiku-5.5-100k", "fbc/claude-haiku-5.5-100k", "base3-free-catalog"),
+    ("fbc-muse-ember", "fbc/muse-ember", "base3-free-catalog"),
 ];
 
 pub static FREEBUFF_MODELS: &[CatalogModel] = &[
     CatalogModel {
         id: "deepseek-v4-flash",
-        name: "DeepSeek V4 Flash",
+        name: "DeepSeek V4.1 Flash Fast",
         provider: ProviderKind::Freebuff,
         target_format: WireFormat::OpenAiChat,
         supported_formats: &[WireFormat::OpenAiChat],
     },
     CatalogModel {
-        id: "deepseek-v4-pro",
-        name: "DeepSeek V4 Pro",
+        id: "fbc-deepseek-flash",
+        name: "DeepSeek V4.1 Flash",
         provider: ProviderKind::Freebuff,
         target_format: WireFormat::OpenAiChat,
         supported_formats: &[WireFormat::OpenAiChat],
     },
     CatalogModel {
-        id: "openai-gpt-5.6-luna",
-        name: "GPT 5.6 Luna",
+        id: "fbc-deepseek-flash-slow",
+        name: "DeepSeek V4.1 Flash Slow",
         provider: ProviderKind::Freebuff,
         target_format: WireFormat::OpenAiChat,
         supported_formats: &[WireFormat::OpenAiChat],
     },
     CatalogModel {
-        id: "minimax-m3",
-        name: "MiniMax M3",
+        id: "upstage-solar-mini4",
+        name: "Solar Mini 4",
         provider: ProviderKind::Freebuff,
         target_format: WireFormat::OpenAiChat,
         supported_formats: &[WireFormat::OpenAiChat],
     },
     CatalogModel {
-        id: "mimo-v2.5",
-        name: "MiMo V2.5",
+        id: "upstage-solar-pro4",
+        name: "Solar Pro 4",
         provider: ProviderKind::Freebuff,
         target_format: WireFormat::OpenAiChat,
         supported_formats: &[WireFormat::OpenAiChat],
     },
     CatalogModel {
-        id: "z-ai-glm-5.2",
-        name: "GLM 5.2",
+        id: "fbc-glyph-cluster",
+        name: "Glyph Cluster",
         provider: ProviderKind::Freebuff,
         target_format: WireFormat::OpenAiChat,
         supported_formats: &[WireFormat::OpenAiChat],
     },
     CatalogModel {
-        id: "crof-kimi-k3-eco",
-        name: "Kimi K3 Eco",
+        id: "fbc-nemotron-3.5-lightning",
+        name: "Nemotron 3.5 Lightning",
         provider: ProviderKind::Freebuff,
         target_format: WireFormat::OpenAiChat,
         supported_formats: &[WireFormat::OpenAiChat],
     },
     CatalogModel {
-        id: "anthropic-claude-fable-5",
-        name: "Claude Fable 5",
+        id: "fbc-beam-free",
+        name: "Beam 1.0",
         provider: ProviderKind::Freebuff,
         target_format: WireFormat::OpenAiChat,
         supported_formats: &[WireFormat::OpenAiChat],
     },
     CatalogModel {
-        id: "meta-muse-spark-1.2-contributor",
-        name: "Muse Spark 1.2 Contributor",
+        id: "openai-gpt-6-luna",
+        name: "GPT-6 Luna",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "openai-gpt-6.1-terra",
+        name: "GPT-6.1 Terra",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "meta-muse-spark-1.3-contributor",
+        name: "Muse Spark 1.3",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "fbc-claude-haiku-5.5-100k",
+        name: "Claude Haiku 5.5",
+        provider: ProviderKind::Freebuff,
+        target_format: WireFormat::OpenAiChat,
+        supported_formats: &[WireFormat::OpenAiChat],
+    },
+    CatalogModel {
+        id: "fbc-muse-ember",
+        name: "Muse Ember",
         provider: ProviderKind::Freebuff,
         target_format: WireFormat::OpenAiChat,
         supported_formats: &[WireFormat::OpenAiChat],
     },
 ];
+
+/// Returns `(context_length, supports_vision)` for a canonical Freebuff model ID,
+/// mirroring OmniRoute PR #20655's registry metadata.
+pub fn freebuff_model_metadata(canonical_id: &str) -> Option<(u64, bool)> {
+    let (canon, _) = canonical_freebuff_model(canonical_id);
+    match canon.as_str() {
+        "deepseek-v4-flash" => Some((1_048_576, false)),
+        "fbc-deepseek-flash" => Some((1_048_576, false)),
+        "fbc-deepseek-flash-slow" => Some((131_072, false)),
+        "upstage-solar-mini4" => Some((500_000, false)),
+        "upstage-solar-pro4" => Some((500_000, false)),
+        "fbc-glyph-cluster" => Some((256_000, false)),
+        "fbc-nemotron-3.5-lightning" => Some((256_000, false)),
+        "fbc-beam-free" => Some((256_000, false)),
+        "openai-gpt-6-luna" => Some((1_000_000, true)),
+        "openai-gpt-6.1-terra" => Some((1_000_000, true)),
+        "meta-muse-spark-1.3-contributor" => Some((1_000_000, false)),
+        "fbc-claude-haiku-5.5-100k" => Some((100_000, true)),
+        "fbc-muse-ember" => Some((100_000, false)),
+        _ => None,
+    }
+}
 
 /// Merges Freebuff model aliases into a canonical `(model_id, display_name)`.
 pub fn canonical_freebuff_model(raw_id: &str) -> (String, String) {
     let clean = base_model_id(raw_id).trim().to_ascii_lowercase();
     let stripped = clean
         .strip_prefix("freebuff/")
-        .unwrap_or(&clean)
-        .strip_prefix("fb/")
+        .or_else(|| clean.strip_prefix("fb/"))
         .unwrap_or(&clean);
     for m in FREEBUFF_MODELS {
         if m.id.eq_ignore_ascii_case(stripped) {
@@ -680,11 +746,37 @@ pub fn canonical_freebuff_model(raw_id: &str) -> (String, String) {
             }
         }
     }
+    let short_alias = match stripped {
+        "deepseek-flash" => Some("fbc-deepseek-flash"),
+        "deepseek-flash-slow" => Some("fbc-deepseek-flash-slow"),
+        "solar-mini4" => Some("upstage-solar-mini4"),
+        "solar-pro4" => Some("upstage-solar-pro4"),
+        "glyph-cluster" => Some("fbc-glyph-cluster"),
+        "nemotron-3.5-lightning" => Some("fbc-nemotron-3.5-lightning"),
+        "beam-free" => Some("fbc-beam-free"),
+        "gpt-6-luna" => Some("openai-gpt-6-luna"),
+        "gpt-6.1-terra" => Some("openai-gpt-6.1-terra"),
+        "muse-spark-1.3-contributor" => Some("meta-muse-spark-1.3-contributor"),
+        "claude-haiku-5.5-100k" => Some("fbc-claude-haiku-5.5-100k"),
+        "muse-ember" => Some("fbc-muse-ember"),
+        _ => None,
+    };
+    if let Some(canonical) = short_alias {
+        if let Some(m) = FREEBUFF_MODELS.iter().find(|m| m.id == canonical) {
+            return (m.id.to_string(), m.name.to_string());
+        }
+    }
     (stripped.to_string(), stripped.to_string())
 }
 
 pub fn is_freebuff_model(model_id: &str) -> bool {
     let clean = base_model_id(model_id).trim().to_ascii_lowercase();
+    if clean.starts_with("fbc/")
+        || clean.starts_with("upstage/")
+        || clean.starts_with("fbm1.")
+    {
+        return true;
+    }
     FREEBUFF_MODEL_ROUTES
         .iter()
         .any(|(canonical, upstream, _)| {
@@ -1866,5 +1958,53 @@ mod tests {
         let p_oc_ag = parse_model_spec("oc/claude-opus-4-6-thinking");
         assert_eq!(p_oc_ag.provider_hint, Some(ProviderKind::OpenCodeFree));
         assert_eq!(resolve_provider_for_model(&p_oc_ag), ProviderKind::Antigravity);
+    }
+
+    #[test]
+    fn resolves_freebuff_catalog_without_codex_collisions() {
+        assert_eq!(FREEBUFF_MODELS.len(), 13);
+        assert_eq!(FREEBUFF_MODEL_ROUTES.len(), 13);
+
+        // Prefix stripping bug fix
+        assert_eq!(canonical_freebuff_model("fb/deepseek-v4-flash").0, "deepseek-v4-flash");
+        assert_eq!(canonical_freebuff_model("freebuff/fbc/deepseek-flash").0, "fbc-deepseek-flash");
+        assert_eq!(canonical_freebuff_model("freebuff/openai/gpt-6-luna").0, "openai-gpt-6-luna");
+        assert_eq!(canonical_freebuff_model("fb/solar-mini4").0, "upstage-solar-mini4");
+
+        // Bare Codex names still route to Codex
+        let bare_luna = parse_model_spec("gpt-6-luna");
+        assert_eq!(resolve_provider_for_model(&bare_luna), ProviderKind::Codex);
+        assert!(!is_freebuff_model("gpt-6-luna"));
+        assert!(!is_freebuff_model("gpt-6.1-terra"));
+
+        // Explicit Freebuff prefix routes to Freebuff
+        let fb_luna = parse_model_spec("fb/gpt-6-luna");
+        assert_eq!(resolve_provider_for_model(&fb_luna), ProviderKind::Freebuff);
+
+        // Collision-free canonical IDs and slash forms route to Freebuff
+        assert!(is_freebuff_model("deepseek-v4-flash"));
+        assert!(is_freebuff_model("fbc-deepseek-flash-slow"));
+        assert!(is_freebuff_model("fbc/deepseek-flash-slow"));
+        assert!(is_freebuff_model("openai-gpt-6-luna"));
+        assert!(is_freebuff_model("fbm1.opaque"));
+        assert_eq!(
+            freebuff_route("fbc/deepseek-flash-slow"),
+            Some(("fbc-deepseek-flash-slow", "fbc/deepseek-flash-slow", "base3-free-catalog"))
+        );
+
+        // Metadata & reasoning capabilities
+        assert_eq!(freebuff_model_metadata("deepseek-v4-flash"), Some((1_048_576, false)));
+        assert_eq!(freebuff_model_metadata("openai-gpt-6-luna"), Some((1_000_000, true)));
+        assert_eq!(freebuff_model_metadata("fbc-claude-haiku-5.5-100k"), Some((100_000, true)));
+
+        let (flash_levels, flash_def) =
+            model_level_capabilities(ProviderKind::Freebuff, "deepseek-v4-flash", None, None);
+        assert_eq!(flash_levels, vec!["auto", "low", "high", "max"]);
+        assert_eq!(flash_def.as_deref(), Some("auto"));
+
+        let (slow_levels, slow_def) =
+            model_level_capabilities(ProviderKind::Freebuff, "fbc-deepseek-flash-slow", None, None);
+        assert!(slow_levels.is_empty());
+        assert_eq!(slow_def, None);
     }
 }

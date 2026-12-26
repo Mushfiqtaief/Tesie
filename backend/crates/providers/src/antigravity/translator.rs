@@ -570,6 +570,37 @@ fn extract_text_parts(content: Option<&Value>) -> Vec<Value> {
                         }));
                     }
                 }
+                "input_audio" => {
+                    if let Some(audio) = item.get("input_audio") {
+                        let data = audio.get("data").and_then(Value::as_str).unwrap_or("");
+                        let format = audio.get("format").and_then(Value::as_str).unwrap_or("wav");
+                        if !data.is_empty() {
+                            parts.push(json!({
+                                "inlineData": {
+                                    "mimeType": format!("audio/{format}"),
+                                    "data": data
+                                }
+                            }));
+                        }
+                    }
+                }
+                "audio" => {
+                    if let Some(source) = item.get("source") {
+                        let data = source.get("data").and_then(Value::as_str).unwrap_or("");
+                        let media_type = source
+                            .get("media_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("audio/wav");
+                        if !data.is_empty() {
+                            parts.push(json!({
+                                "inlineData": {
+                                    "mimeType": media_type,
+                                    "data": data
+                                }
+                            }));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1186,6 +1217,29 @@ impl AntigravitySseDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carries_audio_parts_as_inline_data() {
+        let openai = json!([
+            { "type": "input_audio", "input_audio": { "data": "UklGRg==", "format": "wav" } }
+        ]);
+        assert_eq!(
+            extract_text_parts(Some(&openai)),
+            vec![json!({
+                "inlineData": { "mimeType": "audio/wav", "data": "UklGRg==" }
+            })]
+        );
+
+        let anthropic = json!([
+            { "type": "audio", "source": { "type": "base64", "media_type": "audio/mp3", "data": "SUQz" } }
+        ]);
+        assert_eq!(
+            extract_text_parts(Some(&anthropic)),
+            vec![json!({
+                "inlineData": { "mimeType": "audio/mp3", "data": "SUQz" }
+            })]
+        );
+    }
 
     #[test]
     fn resolves_claude_5_5_and_gemini_4_wire_models() {
