@@ -561,56 +561,6 @@ impl FreecodeEngine {
         }
     }
 
-    pub async fn custom_models(&self) -> Vec<String> {
-        let raw = self
-            .store
-            .settings()
-            .get_raw(catalog::CUSTOM_MODELS_SETTING_KEY)
-            .await
-            .ok()
-            .flatten();
-        catalog::parse_custom_models(raw)
-    }
-
-    pub async fn add_custom_model(&self, model_id: &str) -> Result<Vec<String>> {
-        let mut raw = model_id.trim();
-        if let Some(rest) = raw.strip_prefix("freecode/") {
-            raw = rest;
-        } else if let Some(rest) = raw.strip_prefix("fc/") {
-            raw = rest;
-        }
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.len() > 200 || trimmed.chars().any(char::is_whitespace) {
-            return Err(TesRouteError::BadRequest(
-                "Custom model ID must be a non-empty model slug without spaces".into(),
-            ));
-        }
-        let mut models = self.custom_models().await;
-        if !models.iter().any(|m| m.eq_ignore_ascii_case(trimmed)) {
-            models.push(trimmed.to_string());
-        }
-        let json = serde_json::to_string(&models)
-            .map_err(|e| TesRouteError::Internal(e.to_string()))?;
-        self.store
-            .settings()
-            .set_raw_entry(catalog::CUSTOM_MODELS_SETTING_KEY, &json)
-            .await?;
-        Ok(models)
-    }
-
-    pub async fn remove_custom_model(&self, model_id: &str) -> Result<Vec<String>> {
-        let trimmed = model_id.trim();
-        let mut models = self.custom_models().await;
-        models.retain(|m| !m.eq_ignore_ascii_case(trimmed));
-        let json = serde_json::to_string(&models)
-            .map_err(|e| TesRouteError::Internal(e.to_string()))?;
-        self.store
-            .settings()
-            .set_raw_entry(catalog::CUSTOM_MODELS_SETTING_KEY, &json)
-            .await?;
-        Ok(models)
-    }
-
     fn resolve_proxy_for_conn(
         &self,
         conn: &ProviderConnection,

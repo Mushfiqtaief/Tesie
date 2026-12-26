@@ -76,6 +76,12 @@ pub fn admin_router(state: AdminState) -> Router {
                 .delete(delete_provider_model_override),
         )
         .route(
+            "/providers/{id}/custom-models",
+            get(list_provider_custom_models)
+                .post(add_provider_custom_model)
+                .delete(remove_provider_custom_model),
+        )
+        .route(
             "/custom-providers",
             get(list_custom_providers).post(create_custom_provider),
         )
@@ -180,10 +186,6 @@ pub fn admin_router(state: AdminState) -> Router {
         .route(
             "/freecode/accounts/{id}/refresh-quota",
             post(refresh_single_freecode_quota),
-        )
-        .route(
-            "/freecode/models",
-            post(add_freecode_model).delete(remove_freecode_model),
         )
         .route("/connections", get(list_connections).post(create_connection))
         .route(
@@ -2026,42 +2028,67 @@ async fn refresh_freecode_quotas(
 }
 
 #[derive(Deserialize)]
-struct FreecodeModelInput {
+struct CustomModelInput {
     #[serde(alias = "model", alias = "id")]
     model_id: String,
 }
 
-async fn add_freecode_model(
-    State(state): State<AdminState>,
-    Json(input): Json<FreecodeModelInput>,
-) -> std::result::Result<Json<Value>, Response> {
-    let custom = state
-        .engine
-        .freecode()
-        .add_custom_model(&input.model_id)
-        .await
-        .map_err(err_resp)?;
-    let live = state.engine.freecode().live_models(false).await;
-    let mut models: Vec<String> = live.into_iter().map(|(id, _)| format!("fc/{id}")).collect();
-    for m in &custom {
-        if !models.contains(m) && !models.iter().any(|x| x.eq_ignore_ascii_case(&format!("fc/{m}"))) {
-            models.push(format!("fc/{m}"));
-        }
+/// Custom providers declare their model list directly, so the custom-model registry only
+/// applies to the built-in providers.
+fn builtin_provider_id(id: &str) -> std::result::Result<String, Response> {
+    match tesie_core::ProviderKind::from_id(id) {
+        Some(provider) => Ok(provider.id().to_string()),
+        None => Err(err_resp(TesRouteError::BadRequest(format!(
+            "custom models are only supported for built-in providers, got '{id}'"
+        )))),
     }
-    Ok(Json(json!({
-        "custom_models": custom,
-        "models": models
-    })))
 }
 
-async fn remove_freecode_model(
+async fn list_provider_custom_models(
     State(state): State<AdminState>,
-    Json(input): Json<FreecodeModelInput>,
+    Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, Response> {
+    ensure_provider_exists(&state, &id).await?;
+    // Normalize provider aliases (`fc` -> `freecode`) so the read matches the stored rows.
+    let provider = tesie_core::ProviderKind::from_id(&id)
+        .map(|p| p.id().to_string())
+        .unwrap_or(id);
+    let models = state
+        .store
+        .custom_models()
+        .list_for_provider(&provider)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "custom_models": models })))
+}
+
+async fn add_provider_custom_model(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(input): Json<CustomModelInput>,
+) -> std::result::Result<Json<Value>, Response> {
+    ensure_provider_exists(&state, &id).await?;
+    let provider = builtin_provider_id(&id)?;
     let custom = state
-        .engine
-        .freecode()
-        .remove_custom_model(&input.model_id)
+        .store
+        .custom_models()
+        .add(&provider, &input.model_id)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "custom_models": custom })))
+}
+
+async fn remove_provider_custom_model(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(input): Json<CustomModelInput>,
+) -> std::result::Result<Json<Value>, Response> {
+    ensure_provider_exists(&state, &id).await?;
+    let provider = builtin_provider_id(&id)?;
+    let custom = state
+        .store
+        .custom_models()
+        .remove(&provider, &input.model_id)
         .await
         .map_err(err_resp)?;
     Ok(Json(json!({ "custom_models": custom })))
@@ -3147,7 +3174,6 @@ async fn list_providers(
     let now = now_ms();
     let fc_live = state.engine.freecode().live_models(false).await;
     state.catalog.set_live_freecode(fc_live);
-    let freecode_custom_models = state.engine.freecode().custom_models().await;
     let (
         settings_res,
         oc_cfg_res,
@@ -3659,7 +3685,6 @@ async fn list_providers(
         "cooling_units": freecode_cooling,
         "total_units": freecode_accounts.len(),
         "accounts": freecode_accounts,
-        "custom_models": freecode_custom_models,
         "refreshed_at": now,
         "models": freecode_models
     }));
@@ -3731,6 +3756,28 @@ async fn list_providers(
             "refreshed_at": now,
             "models": cp_models
         }));
+    }
+
+    // Every provider carries its user-declared custom model IDs so the dashboard can manage
+    // them generically without provider-specific endpoints.
+    let custom_models = state
+        .store
+        .custom_models()
+        .list_all()
+        .await
+        .unwrap_or_default();
+    for provider in &mut providers {
+        let Some(id) = provider.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let owned: Vec<String> = custom_models
+            .iter()
+            .filter(|(pid, _)| pid.eq_ignore_ascii_case(id))
+            .map(|(_, model)| model.clone())
+            .collect();
+        if let Some(obj) = provider.as_object_mut() {
+            obj.insert("custom_models".into(), json!(owned));
+        }
     }
 
     Ok(Json(json!({

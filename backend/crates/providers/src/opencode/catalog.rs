@@ -826,12 +826,8 @@ impl ModelCatalogCache {
                     .map(|m| (m.id.to_string(), m.name.to_string()))
                     .collect(),
             };
-            if let Ok(Some(raw_custom)) = store
-                .settings()
-                .get_raw(crate::freecode::catalog::CUSTOM_MODELS_SETTING_KEY)
-                .await
-            {
-                for id in crate::freecode::catalog::parse_custom_models(Some(raw_custom)) {
+            if let Ok(custom) = store.custom_models().list_for_provider("freecode").await {
+                for id in custom {
                     if !source.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&id)) {
                         source.push((id.clone(), id));
                     }
@@ -1031,6 +1027,55 @@ impl ModelCatalogCache {
         if !combo_entries.is_empty() {
             combo_entries.extend(out);
             out = combo_entries;
+        }
+
+        // Custom upstream model IDs are user-declared, so they are published for whichever
+        // built-in provider they belong to, whether or not that provider's live catalog lists
+        // them. Custom providers keep their own model list, so they are skipped here.
+        if let Ok(custom) = store.custom_models().list_all().await {
+            for (provider_id, model_id) in custom {
+                let Some(provider) = ProviderKind::from_id(&provider_id) else {
+                    continue;
+                };
+                let enabled = store
+                    .provider_configs()
+                    .get_or_default(provider.id())
+                    .await
+                    .map(|c| c.enabled)
+                    .unwrap_or(true);
+                if !enabled {
+                    continue;
+                }
+                if out.iter().any(|e| {
+                    e.owned_by.eq_ignore_ascii_case(&provider_id)
+                        && e.id.eq_ignore_ascii_case(&model_id)
+                }) {
+                    continue;
+                }
+                let (supported_levels, default_level) =
+                    model_level_capabilities(provider, &model_id, None, None);
+                let (attachment, reasoning, modalities, tool_call) =
+                    infer_model_capabilities(&model_id, None, None, None, None);
+                let (limit, context_length, max_output_tokens) =
+                    infer_model_limits(&model_id, None);
+                out.push(OpenAiModelEntry {
+                    id: model_id.clone(),
+                    object: "model",
+                    created: created_sec,
+                    owned_by: provider_id,
+                    display_name: model_id,
+                    supported_levels,
+                    default_level,
+                    attachment,
+                    reasoning,
+                    modalities,
+                    tool_call,
+                    limit,
+                    context_length,
+                    max_output_tokens,
+                    is_overridden: false,
+                });
+            }
         }
 
         if let Ok(overrides) = store.model_overrides().list_all().await

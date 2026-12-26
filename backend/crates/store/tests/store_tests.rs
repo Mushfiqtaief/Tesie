@@ -1115,3 +1115,81 @@ async fn warp_and_pool_excluding_warp_modes_resolve_dynamically() {
 
     let _ = (node, warp1, warp2, relay);
 }
+
+#[tokio::test]
+async fn custom_models_are_scoped_per_provider_and_adopt_the_legacy_freecode_list() {
+    let dir = std::env::temp_dir().join(format!("tesie-custom-models-{}", now_ms()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("store.db");
+
+    {
+        let store = Store::connect_file(&db_path).await.unwrap();
+        // Legacy single-provider storage from the FreeCode-only release.
+        store
+            .settings()
+            .set_raw_entry("freecode_custom_models", r#"["Legacy-A","Legacy-B"]"#)
+            .await
+            .unwrap();
+    }
+
+    let store = Store::connect_file(&db_path).await.unwrap();
+    let adopted = store
+        .custom_models()
+        .list_for_provider("freecode")
+        .await
+        .unwrap();
+    assert_eq!(adopted, vec!["Legacy-A", "Legacy-B"]);
+    assert!(
+        store
+            .settings()
+            .get_raw("freecode_custom_models")
+            .await
+            .unwrap()
+            .is_none(),
+        "legacy key should be consumed once"
+    );
+
+    let ovh = store
+        .custom_models()
+        .add("ovh", "llama-3.3-70b")
+        .await
+        .unwrap();
+    assert_eq!(ovh, vec!["llama-3.3-70b"]);
+    assert_eq!(
+        store
+            .custom_models()
+            .list_for_provider("freecode")
+            .await
+            .unwrap()
+            .len(),
+        2,
+        "other providers keep their own list"
+    );
+
+    // Duplicates collapse and ids are validated.
+    let again = store
+        .custom_models()
+        .add("ovh", "llama-3.3-70b")
+        .await
+        .unwrap();
+    assert_eq!(again, vec!["llama-3.3-70b"]);
+    assert!(store.custom_models().add("ovh", "has space").await.is_err());
+
+    let rest = store
+        .custom_models()
+        .remove("ovh", "llama-3.3-70b")
+        .await
+        .unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(
+        store
+            .custom_models()
+            .list_for_provider("freecode")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

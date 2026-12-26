@@ -56,6 +56,35 @@ impl ProviderKind {
         }
     }
 
+    /// Resolves a provider id, canonical id, or model prefix (`fc`, `oc`, ...) to a provider.
+    pub fn from_id(id: &str) -> Option<Self> {
+        let lower = id.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "opencode" | "oc" => Some(ProviderKind::OpenCodeFree),
+            "antigravity" | "ag" => Some(ProviderKind::Antigravity),
+            "ovh" => Some(ProviderKind::Ovh),
+            "kilocode" | "kilo" | "kc" => Some(ProviderKind::KiloCode),
+            "openai" | "oa" => Some(ProviderKind::OpenAi),
+            "codex" | "cx" | "chatgpt" => Some(ProviderKind::Codex),
+            "freebuff" | "fb" => Some(ProviderKind::Freebuff),
+            "freecode" | "fc" => Some(ProviderKind::Freecode),
+            _ => None,
+        }
+    }
+
+    pub fn prefix(&self) -> &'static str {
+        match self {
+            ProviderKind::OpenCodeFree => "oc",
+            ProviderKind::Antigravity => "ag",
+            ProviderKind::Ovh => "ovh",
+            ProviderKind::KiloCode => "kilocode",
+            ProviderKind::OpenAi => "openai",
+            ProviderKind::Codex => "codex",
+            ProviderKind::Freebuff => "fb",
+            ProviderKind::Freecode => "fc",
+        }
+    }
+
     pub fn from_prefix(prefix: &str) -> Option<Self> {
         match prefix.trim().to_ascii_lowercase().as_str() {
             "oc" | "opencode" => Some(ProviderKind::OpenCodeFree),

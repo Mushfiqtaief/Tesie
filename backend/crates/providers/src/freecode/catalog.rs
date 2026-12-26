@@ -40,20 +40,6 @@ pub fn parse_funded_models(payload: &Value) -> (Vec<FundedModel>, Option<String>
     (models, default_model)
 }
 
-pub const CUSTOM_MODELS_SETTING_KEY: &str = "freecode_custom_models";
-
-pub fn parse_custom_models(raw: Option<String>) -> Vec<String> {
-    let Some(raw) = raw else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<String>>(&raw)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,12 +59,5 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert_eq!(models[1].label, "Gemini Helium");
         assert_eq!(def.as_deref(), Some("free"));
-    }
-
-    #[test]
-    fn custom_models_setting_roundtrip() {
-        let parsed = parse_custom_models(Some(r#"["a"," b ",""]"#.to_string()));
-        assert_eq!(parsed, vec!["a", "b"]);
-        assert!(parse_custom_models(None).is_empty());
     }
 }

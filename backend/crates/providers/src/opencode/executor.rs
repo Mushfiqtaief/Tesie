@@ -1234,7 +1234,23 @@ impl OpenCodeEngine {
         if let Some((cp, model_id, effort)) = self.custom.resolve_target(&req.raw_model).await? {
             return self.custom.execute_chat(req, cp, model_id, effort).await;
         }
-        let parsed = parse_model_spec(&req.raw_model);
+        let mut parsed = parse_model_spec(&req.raw_model);
+        // A bare model ID that the user registered as a custom model belongs to that provider,
+        // even though no built-in catalog rule would route it there.
+        if parsed.provider_hint.is_none()
+            && let Ok(rows) = self.store.custom_models().list_all().await
+        {
+            let mut owners: Vec<ProviderKind> = rows
+                .iter()
+                .filter(|(_, mid)| mid.eq_ignore_ascii_case(&parsed.model_id))
+                .filter_map(|(pid, _)| ProviderKind::from_id(pid))
+                .collect();
+            owners.sort_by_key(|p| p.id());
+            owners.dedup_by_key(|p| *p);
+            if owners.len() == 1 {
+                parsed.provider_hint = Some(owners[0]);
+            }
+        }
         let provider = resolve_provider_for_model(&parsed);
 
         if provider == ProviderKind::Antigravity {

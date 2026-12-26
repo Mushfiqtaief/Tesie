@@ -3,6 +3,7 @@ pub mod bridge;
 pub mod cache;
 pub mod combos;
 pub mod connections;
+pub mod custom_models;
 pub mod custom_providers;
 pub mod keys;
 pub mod mitm;
@@ -39,6 +40,7 @@ use bridge::BridgeRepo;
 use cache::ResponseCacheRepo;
 use combos::CombosRepo;
 use connections::ConnectionsRepo;
+use custom_models::CustomModelsRepo;
 use custom_providers::CustomProvidersRepo;
 use keys::KeysRepo;
 use mitm::MitmRepo;
@@ -198,6 +200,7 @@ impl Store {
         self.relax_antigravity_probe_interval_once().await?;
         self.ensure_token_saver_table().await?;
         self.ensure_custom_providers_table().await?;
+        self.ensure_custom_models_table().await?;
         self.ensure_model_overrides_table().await?;
         self.ensure_response_cache_table().await?;
         self.ensure_usage_composite_indexes().await?;
@@ -324,6 +327,56 @@ impl Store {
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn ensure_custom_models_table(&self) -> Result<()> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS custom_models (
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (provider_id, model_id)
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        let _ = self.adopt_legacy_freecode_custom_models().await;
+        Ok(())
+    }
+
+    /// The FreeCode-only release stored custom IDs as a JSON array in `settings`. Move them
+    /// into the per-provider table once so no user has to re-add them.
+    async fn adopt_legacy_freecode_custom_models(&self) -> Result<()> {
+        let legacy_key = "freecode_custom_models";
+        let Some(raw) = self.settings().get_raw(legacy_key).await? else {
+            return Ok(());
+        };
+        let Ok(models) = serde_json::from_str::<Vec<String>>(&raw) else {
+            return Ok(());
+        };
+        for model in models {
+            let trimmed = model.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO custom_models (provider_id, model_id, created_at)
+                 VALUES ('freecode', ?, ?)
+                 ON CONFLICT(provider_id, model_id) DO NOTHING",
+            )
+            .bind(trimmed)
+            .bind(now_ms())
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(legacy_key)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -1020,6 +1073,10 @@ impl Store {
         ModelOverridesRepo::new(self.pool.clone())
     }
 
+    pub fn custom_models(&self) -> CustomModelsRepo {
+        CustomModelsRepo::new(self.pool.clone())
+    }
+
     /// Deletes every user-owned row and restores settings to their defaults. The dashboard
     /// admin password is the one setting that survives, so a reset cannot lock the user out.
     pub async fn factory_reset(&self) -> Result<FactoryResetSummary> {
@@ -1035,6 +1092,7 @@ impl Store {
             "api_keys",
             "combos",
             "custom_providers",
+            "custom_models",
             "model_overrides",
             "provider_configs",
         ] {
@@ -1080,6 +1138,7 @@ pub struct FactoryResetSummary {
     pub combos: u64,
     pub usage_logs: u64,
     pub custom_providers: u64,
+    pub custom_models: u64,
     pub model_overrides: u64,
     pub token_saver_logs: u64,
     pub response_cache: u64,
@@ -1096,6 +1155,7 @@ impl FactoryResetSummary {
             "combos" => self.combos = deleted,
             "usage_logs" => self.usage_logs = deleted,
             "custom_providers" => self.custom_providers = deleted,
+            "custom_models" => self.custom_models = deleted,
             "model_overrides" => self.model_overrides = deleted,
             "token_saver_logs" => self.token_saver_logs = deleted,
             "response_cache" => self.response_cache = deleted,

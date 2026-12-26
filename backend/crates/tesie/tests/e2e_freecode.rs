@@ -658,7 +658,7 @@ async fn e2e_freecode_live_catalog_and_custom_models() {
 
     // Add a custom model ID and verify it appears and passes through verbatim.
     let added: Value = client
-        .post(format!("{base}/api/admin/freecode/models"))
+        .post(format!("{base}/api/admin/providers/freecode/custom-models"))
         .json(&json!({ "model_id": "MyCustom-Slug" }))
         .send()
         .await
@@ -699,7 +699,7 @@ async fn e2e_freecode_live_catalog_and_custom_models() {
 
     // Remove custom model.
     let removed: Value = client
-        .delete(format!("{base}/api/admin/freecode/models"))
+        .delete(format!("{base}/api/admin/providers/freecode/custom-models"))
         .json(&json!({ "model_id": "MyCustom-Slug" }))
         .send()
         .await
@@ -708,4 +708,139 @@ async fn e2e_freecode_live_catalog_and_custom_models() {
         .await
         .unwrap();
     assert!(removed["custom_models"].as_array().unwrap().is_empty());
+}
+
+/// Custom model IDs work for every built-in provider, and the provider listing exposes them.
+#[tokio::test]
+async fn e2e_custom_models_work_for_any_provider() {
+    let mock = MockFreecodeState::default();
+    let (base, _mock_base, _store, _mihomo, _work_dir, _jwk) = setup_app(mock).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    for provider in ["opencode", "antigravity", "ovh", "openai", "freebuff"] {
+        let added: Value = client
+            .post(format!("{base}/api/admin/providers/{provider}/custom-models"))
+            .json(&json!({ "model_id": "My-Custom-Model" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            added["custom_models"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("My-Custom-Model")),
+            "{provider}: {added}"
+        );
+
+        let listed: Value = client
+            .get(format!("{base}/api/admin/providers/{provider}/custom-models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed["custom_models"], json!(["My-Custom-Model"]), "{provider}");
+
+        let models: Value = client
+            .get(format!("{base}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let published = models["data"].as_array().unwrap().iter().any(|m| {
+            m["owned_by"] == provider && m["id"] == "My-Custom-Model"
+        });
+        assert!(published, "{provider}: custom model missing from /v1/models");
+
+        let removed: Value = client
+            .delete(format!("{base}/api/admin/providers/{provider}/custom-models"))
+            .json(&json!({ "model_id": "My-Custom-Model" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(removed["custom_models"].as_array().unwrap().is_empty(), "{provider}");
+    }
+
+    // The provider listing carries each provider's own custom models.
+    let providers: Value = client
+        .get(format!("{base}/api/admin/providers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ovh = providers["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "ovh")
+        .unwrap();
+    assert!(ovh["custom_models"].is_array(), "{ovh}");
+
+    // Unknown providers are rejected.
+    let res = client
+        .post(format!("{base}/api/admin/providers/nope/custom-models"))
+        .json(&json!({ "model_id": "x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 404);
+
+    // Custom providers own their model list, so the registry rejects them.
+    let created: Value = client
+        .post(format!("{base}/api/admin/custom-providers"))
+        .json(&json!({
+            "name": "MyUpstream",
+            "prefix": "myup",
+            "protocol": "openai",
+            "api_type": "chat",
+            "base_url": "https://example.test/v1",
+            "models": ["m1"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cp_id = created["custom_provider"]["id"].as_str().unwrap().to_string();
+    let res = client
+        .post(format!("{base}/api/admin/providers/{cp_id}/custom-models"))
+        .json(&json!({ "model_id": "x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 400);
+    // A bare custom ID routes to the provider that registered it, not to the default lane.
+    client
+        .post(format!("{base}/api/admin/providers/openai/custom-models"))
+        .json(&json!({ "model_id": "my-bare-model" }))
+        .send()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "my-bare-model",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("No OpenAI API keys configured"),
+        "bare custom id should route to openai: {body}"
+    );
 }

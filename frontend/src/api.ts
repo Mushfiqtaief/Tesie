@@ -617,22 +617,30 @@ export const api = {
     });
   },
 
-  addFreecodeModel: async (
-    modelId: string,
-  ): Promise<{ custom_models: string[]; models: string[] }> => {
-    return requestJson("/api/admin/freecode/models", {
-      method: "POST",
-      body: JSON.stringify({ model_id: modelId }),
-    });
-  },
-
-  removeFreecodeModel: async (
+  addProviderCustomModel: async (
+    providerId: string,
     modelId: string,
   ): Promise<{ custom_models: string[] }> => {
-    return requestJson("/api/admin/freecode/models", {
-      method: "DELETE",
-      body: JSON.stringify({ model_id: modelId }),
-    });
+    return requestJson(
+      `/api/admin/providers/${encodeURIComponent(providerId)}/custom-models`,
+      {
+        method: "POST",
+        body: JSON.stringify({ model_id: modelId }),
+      },
+    );
+  },
+
+  removeProviderCustomModel: async (
+    providerId: string,
+    modelId: string,
+  ): Promise<{ custom_models: string[] }> => {
+    return requestJson(
+      `/api/admin/providers/${encodeURIComponent(providerId)}/custom-models`,
+      {
+        method: "DELETE",
+        body: JSON.stringify({ model_id: modelId }),
+      },
+    );
   },
 
   refreshSingleFreecodeQuota: async (
