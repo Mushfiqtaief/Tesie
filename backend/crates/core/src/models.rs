@@ -36,10 +36,6 @@ pub enum ProviderKind {
     OpenAi,
     #[serde(rename = "codex")]
     Codex,
-    #[serde(rename = "freebuff")]
-    Freebuff,
-    #[serde(rename = "freecode")]
-    Freecode,
 }
 
 impl ProviderKind {
@@ -51,12 +47,10 @@ impl ProviderKind {
             ProviderKind::KiloCode => "kilocode",
             ProviderKind::OpenAi => "openai",
             ProviderKind::Codex => "codex",
-            ProviderKind::Freebuff => "freebuff",
-            ProviderKind::Freecode => "freecode",
         }
     }
 
-    /// Resolves a provider id, canonical id, or model prefix (`fc`, `oc`, ...) to a provider.
+    /// Resolves a provider id, canonical id, or model prefix (`oc`, `ag`, ...) to a provider.
     pub fn from_id(id: &str) -> Option<Self> {
         let lower = id.trim().to_ascii_lowercase();
         match lower.as_str() {
@@ -66,8 +60,6 @@ impl ProviderKind {
             "kilocode" | "kilo" | "kc" => Some(ProviderKind::KiloCode),
             "openai" | "oa" => Some(ProviderKind::OpenAi),
             "codex" | "cx" | "chatgpt" => Some(ProviderKind::Codex),
-            "freebuff" | "fb" => Some(ProviderKind::Freebuff),
-            "freecode" | "fc" => Some(ProviderKind::Freecode),
             _ => None,
         }
     }
@@ -80,8 +72,6 @@ impl ProviderKind {
             ProviderKind::KiloCode => "kilocode",
             ProviderKind::OpenAi => "openai",
             ProviderKind::Codex => "codex",
-            ProviderKind::Freebuff => "fb",
-            ProviderKind::Freecode => "fc",
         }
     }
 
@@ -93,8 +83,6 @@ impl ProviderKind {
             "kilocode" | "kilo" | "kc" => Some(ProviderKind::KiloCode),
             "openai" | "oa" => Some(ProviderKind::OpenAi),
             "codex" | "cx" | "chatgpt" => Some(ProviderKind::Codex),
-            "freebuff" | "fb" => Some(ProviderKind::Freebuff),
-            "freecode" | "fc" => Some(ProviderKind::Freecode),
             _ => None,
         }
     }
@@ -392,78 +380,6 @@ pub struct CodexQuotaSnapshot {
     pub fetched_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct FreebuffQuotaSnapshot {
-    #[serde(default)]
-    pub access_tier: Option<String>,
-    #[serde(default)]
-    pub limited_sessions_used_today: u32,
-    #[serde(default = "default_freebuff_session_limit")]
-    pub limited_sessions_total: u32,
-    #[serde(default)]
-    pub active_session: Option<FreebuffActiveSession>,
-    #[serde(default)]
-    pub limit_reached: bool,
-    #[serde(default)]
-    pub freebucks_balance: Option<f64>,
-    #[serde(default)]
-    pub freebucks_daily_limit: Option<f64>,
-    #[serde(default)]
-    pub freebucks_daily_spent: Option<f64>,
-    #[serde(default)]
-    pub freebucks_daily_remaining: Option<f64>,
-    #[serde(default)]
-    pub freebucks_wallet_balance: Option<f64>,
-    #[serde(default)]
-    pub freebucks_reset_at: Option<i64>,
-    #[serde(default)]
-    pub session_pool_label: Option<String>,
-    #[serde(default)]
-    pub session_reset_at: Option<i64>,
-    #[serde(default)]
-    pub verification_required: bool,
-    #[serde(default)]
-    pub verification_kind: Option<String>,
-    pub fetched_at: i64,
-}
-
-fn default_freebuff_session_limit() -> u32 {
-    5
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct FreebuffActiveSession {
-    pub instance_id: String,
-    pub model: String,
-    pub expires_at: Option<i64>,
-    pub remaining_seconds: Option<i64>,
-    pub access_tier: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct FreecodeQuotaSnapshot {
-    #[serde(default)]
-    pub plan: Option<String>,
-    /// Today's usage ratio from `/api/workspace/usage` (`today.usedRatio`).
-    #[serde(default)]
-    pub used_ratio: Option<f64>,
-    #[serde(default)]
-    pub resets_at: Option<String>,
-    #[serde(default)]
-    pub messages_today: Option<i64>,
-    #[serde(default)]
-    pub tokens_today: Option<i64>,
-    #[serde(default)]
-    pub total_messages: Option<i64>,
-    #[serde(default)]
-    pub total_tokens: Option<i64>,
-    #[serde(default)]
-    pub exhausted: bool,
-    #[serde(default)]
-    pub models: Vec<String>,
-    pub fetched_at: i64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeyRecord {
     pub id: String,
@@ -667,8 +583,6 @@ pub fn default_routing_strategy_for(provider_id: &str) -> &'static str {
         || provider_id.eq_ignore_ascii_case("kilocode")
         || provider_id.eq_ignore_ascii_case("openai")
         || provider_id.eq_ignore_ascii_case("codex")
-        || provider_id.eq_ignore_ascii_case("freebuff")
-        || provider_id.eq_ignore_ascii_case("freecode")
     {
         "round-robin"
     } else {

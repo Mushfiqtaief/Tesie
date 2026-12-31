@@ -342,41 +342,6 @@ impl Store {
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        let _ = self.adopt_legacy_freecode_custom_models().await;
-        Ok(())
-    }
-
-    /// The FreeCode-only release stored custom IDs as a JSON array in `settings`. Move them
-    /// into the per-provider table once so no user has to re-add them.
-    async fn adopt_legacy_freecode_custom_models(&self) -> Result<()> {
-        let legacy_key = "freecode_custom_models";
-        let Some(raw) = self.settings().get_raw(legacy_key).await? else {
-            return Ok(());
-        };
-        let Ok(models) = serde_json::from_str::<Vec<String>>(&raw) else {
-            return Ok(());
-        };
-        for model in models {
-            let trimmed = model.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            sqlx::query(
-                "INSERT INTO custom_models (provider_id, model_id, created_at)
-                 VALUES ('freecode', ?, ?)
-                 ON CONFLICT(provider_id, model_id) DO NOTHING",
-            )
-            .bind(trimmed)
-            .bind(now_ms())
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?;
-        }
-        sqlx::query("DELETE FROM settings WHERE key = ?")
-            .bind(legacy_key)
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -757,28 +722,6 @@ impl Store {
                 provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
                 max_requests_per_window, max_tokens_per_window, session_ttl_ms, probe_interval_sec, routing_strategy, updated_at
              ) VALUES ('codex', 1, 'all', '[]', 60000, NULL, NULL, 14400000, 30, 'round-robin', ?)",
-        )
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        sqlx::query(
-            "INSERT OR IGNORE INTO provider_configs (
-                provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
-                max_requests_per_window, max_tokens_per_window, session_ttl_ms, probe_interval_sec, routing_strategy, updated_at
-             ) VALUES ('freebuff', 1, 'all', '[]', 60000, NULL, NULL, 14400000, 30, 'round-robin', ?)",
-        )
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        sqlx::query(
-            "INSERT OR IGNORE INTO provider_configs (
-                provider_id, enabled, proxy_mode, selected_proxy_ids_json, window_duration_ms,
-                max_requests_per_window, max_tokens_per_window, session_ttl_ms, probe_interval_sec, routing_strategy, updated_at
-             ) VALUES ('freecode', 1, 'all', '[]', 60000, NULL, NULL, 14400000, 30, 'round-robin', ?)",
         )
         .bind(now)
         .execute(&self.pool)

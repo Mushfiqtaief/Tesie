@@ -358,10 +358,6 @@ export const CombosView = memo(function CombosView({
               ? `kilocode/${m.id}`
               : m.owned_by === "codex"
               ? `cx/${m.id}`
-              : m.owned_by === "freebuff"
-                ? `fb/${m.id}`
-                : m.owned_by === "freecode"
-                  ? `fc/${m.id}`
                 : m.owned_by === "openai"
                 ? `oa/${m.id}`
                 : `oc/${m.id}`;

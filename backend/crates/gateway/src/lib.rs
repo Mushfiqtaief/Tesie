@@ -169,8 +169,6 @@ async fn list_models(
         .get_settings()
         .await
         .unwrap_or_default();
-    let fc_live = state.engine.freecode().live_models(false).await;
-    state.catalog.set_live_freecode(fc_live);
     let mut models = state
         .catalog
         .list_models(
@@ -642,22 +640,6 @@ async fn handle_antigravity_fetch_available_models(
             &mut model_ids,
             m.id.to_string(),
             format!("OpenAI: {}", m.name),
-        );
-    }
-    for m in tesie_core::curated_models_for_provider(tesie_core::ProviderKind::Freebuff) {
-        add(
-            &mut models_map,
-            &mut model_ids,
-            m.id.to_string(),
-            format!("Freebuff: {}", m.name),
-        );
-    }
-    for m in tesie_core::curated_models_for_provider(tesie_core::ProviderKind::Freecode) {
-        add(
-            &mut models_map,
-            &mut model_ids,
-            format!("fc/{}", m.id),
-            format!("FreeCode: {}", m.name),
         );
     }
 

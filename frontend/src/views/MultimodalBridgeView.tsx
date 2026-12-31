@@ -179,8 +179,6 @@ export const MultimodalBridgeView = memo(function MultimodalBridgeView({
       ? "kilocode"
       : transcriberModelClean.startsWith("lf/")
       ? "cp-lf"
-      : transcriberModelClean.startsWith("freecode/") || transcriberModelClean.startsWith("fc/")
-      ? "freecode"
       : "opencode";
 
     const targetProvider = targetModelClean.startsWith("ag/")
@@ -191,8 +189,6 @@ export const MultimodalBridgeView = memo(function MultimodalBridgeView({
       ? "kilocode"
       : targetModelClean.startsWith("lf/")
       ? "cp-lf"
-      : targetModelClean.startsWith("freecode/") || targetModelClean.startsWith("fc/")
-      ? "freecode"
       : "opencode";
 
     // Trigger live simulation event on backend so Live Routing Topology canvas immediately connects

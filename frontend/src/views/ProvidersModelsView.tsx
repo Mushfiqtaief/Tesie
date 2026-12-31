@@ -58,8 +58,6 @@ import {
 } from "../components/ProviderProxySelector";
 import { AntigravityPoolsGauges } from "../components/AntigravityPoolsGauges";
 import { CodexPoolsGauges } from "../components/CodexPoolsGauges";
-import { FreebuffPoolsGauges } from "../components/FreebuffPoolsGauges";
-import { FreecodePoolsGauges } from "../components/FreecodePoolsGauges";
 import { TableSkeleton } from "../components/Skeleton";
 import {
   Button,
@@ -76,8 +74,6 @@ import {
 import type {
   AntigravityAccountView,
   CodexAccountView,
-  FreebuffAccountView,
-  FreecodeAccountView,
   CreateCustomProviderPayload,
   IpQuotaWithProxies,
   ModelOverride,
@@ -227,18 +223,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   onRefreshCodexQuotas,
   onRefreshSingleCodexQuota,
   onRedeemCodexCredit,
-  freebuffAccounts,
-  onStartFreebuffOAuth,
-  onPollFreebuffOAuth,
-  onImportFreebuffAccount,
-  onRefreshFreebuffQuotas,
-  onRefreshSingleFreebuffQuota,
-  freecodeAccounts,
-  onStartFreecodeOAuth,
-  onPollFreecodeOAuth,
-  onImportFreecodeAccount,
-  onRefreshFreecodeQuotas,
-  onRefreshSingleFreecodeQuota,
 }: {
   providers: ProviderCatalogItem[];
   proxies: ProxyBrief[];
@@ -292,26 +276,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   onRefreshCodexQuotas?: () => Promise<void>;
   onRefreshSingleCodexQuota?: (id: string) => Promise<void>;
   onRedeemCodexCredit?: (id: string) => Promise<void>;
-  freebuffAccounts?: FreebuffAccountView[];
-  onStartFreebuffOAuth?: () => Promise<StartedOAuthFlow>;
-  onPollFreebuffOAuth?: (state: string) => Promise<OAuthSessionPollStatus>;
-  onImportFreebuffAccount?: (payload: {
-    label?: string;
-    email_hint?: string;
-    auth_token: string;
-  }) => Promise<void>;
-  onRefreshFreebuffQuotas?: () => Promise<void>;
-  onRefreshSingleFreebuffQuota?: (id: string) => Promise<void>;
-  freecodeAccounts?: FreecodeAccountView[];
-  onStartFreecodeOAuth?: () => Promise<StartedOAuthFlow>;
-  onPollFreecodeOAuth?: (state: string) => Promise<OAuthSessionPollStatus>;
-  onImportFreecodeAccount?: (payload: {
-    label?: string;
-    email_hint?: string;
-    auth_token: string;
-  }) => Promise<void>;
-  onRefreshFreecodeQuotas?: () => Promise<void>;
-  onRefreshSingleFreecodeQuota?: (id: string) => Promise<void>;
   onUpdateAccountConnection: (
     id: string,
     payload: { name?: string; enabled?: boolean; reset_cooldown?: boolean },
@@ -815,242 +779,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   const readyCodexAccounts = useMemo(() => {
     return codexAccounts.filter((a) => a.enabled && a.status === "ready").length;
   }, [codexAccounts]);
-
-  const [fbConnectOpen, setFbConnectOpen] = useState(false);
-  const [fbOauthSession, setFbOauthSession] = useState<StartedOAuthFlow | null>(null);
-  const [fbOauthPolling, setFbOauthPolling] = useState(false);
-  const [fbOauthError, setFbOauthError] = useState<string | null>(null);
-  const [fbTokenInput, setFbTokenInput] = useState("");
-  const [fbLabelInput, setFbLabelInput] = useState("");
-  const [fbImporting, setFbImporting] = useState(false);
-  const fbPollTimerRef = useRef<number | null>(null);
-  const fbPopupRef = useRef<Window | null>(null);
-
-  function openFreebuffConnectModal() {
-    setFbOauthError(null);
-    setFbOauthSession(null);
-    setFbOauthPolling(false);
-    setFbConnectOpen(true);
-  }
-
-  async function handleStartFreebuffBrowserOAuth() {
-    setFbOauthError(null);
-    const popup = window.open("", "_blank", "width=560,height=720,popup=yes");
-    fbPopupRef.current = popup;
-    try {
-      const flow = onStartFreebuffOAuth
-        ? await onStartFreebuffOAuth()
-        : await api.startFreebuffOAuth();
-      setFbOauthSession(flow);
-      setFbOauthPolling(true);
-      if (popup) {
-        popup.location.href = flow.auth_url;
-      } else {
-        fbPopupRef.current = window.open(flow.auth_url, "_blank");
-      }
-    } catch (err) {
-      try {
-        popup?.close();
-      } catch {}
-      fbPopupRef.current = null;
-      setFbOauthError(err instanceof Error ? err.message : "Failed to start Freebuff sign-in");
-    }
-  }
-
-  async function handleImportFreebuffToken(e: React.FormEvent) {
-    e.preventDefault();
-    if (!fbTokenInput.trim()) return;
-    setFbImporting(true);
-    setFbOauthError(null);
-    try {
-      const payload = {
-        label: fbLabelInput.trim() || undefined,
-        auth_token: fbTokenInput.trim(),
-      };
-      if (onImportFreebuffAccount) {
-        await onImportFreebuffAccount(payload);
-      } else {
-        await api.importFreebuffAccount(payload);
-      }
-      setFbTokenInput("");
-      setFbLabelInput("");
-      setFbConnectOpen(false);
-    } catch (err) {
-      setFbOauthError(err instanceof Error ? err.message : "Freebuff token import failed");
-    } finally {
-      setFbImporting(false);
-    }
-  }
-
-  useEffect(() => {
-    if (!fbConnectOpen || !fbOauthSession || !fbOauthPolling) {
-      if (fbPollTimerRef.current) {
-        window.clearInterval(fbPollTimerRef.current);
-        fbPollTimerRef.current = null;
-      }
-      return;
-    }
-    const stateId = fbOauthSession.state;
-    let cancelled = false;
-    const tick = async () => {
-      try {
-        const st = onPollFreebuffOAuth
-          ? await onPollFreebuffOAuth(stateId)
-          : await api.pollFreebuffOAuth(stateId);
-        if (cancelled) return;
-        if (st.status === "completed") {
-          try {
-            fbPopupRef.current?.close();
-          } catch {}
-          fbPopupRef.current = null;
-          setFbOauthPolling(false);
-          setFbOauthSession(null);
-          setFbConnectOpen(false);
-          await onRefreshQuotas();
-        } else if (st.status === "error") {
-          setFbOauthPolling(false);
-          setFbOauthError(st.error || "Freebuff sign-in failed");
-        }
-      } catch {}
-    };
-    void tick();
-    const id = window.setInterval(() => {
-      void tick();
-    }, 1500);
-    fbPollTimerRef.current = id;
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-      fbPollTimerRef.current = null;
-    };
-  }, [fbConnectOpen, fbOauthSession, fbOauthPolling, onPollFreebuffOAuth, onRefreshQuotas]);
-
-  const [fcConnectOpen, setFcConnectOpen] = useState(false);
-  const [fcOauthSession, setFcOauthSession] = useState<StartedOAuthFlow | null>(null);
-  const [fcOauthPolling, setFcOauthPolling] = useState(false);
-  const [fcOauthError, setFcOauthError] = useState<string | null>(null);
-  const [fcTokenInput, setFcTokenInput] = useState("");
-  const [fcLabelInput, setFcLabelInput] = useState("");
-  const [fcImporting, setFcImporting] = useState(false);
-  const fcPollTimerRef = useRef<number | null>(null);
-  const fcPopupRef = useRef<Window | null>(null);
-
-  function openFreecodeConnectModal() {
-    setFcOauthError(null);
-    setFcOauthSession(null);
-    setFcOauthPolling(false);
-    setFcConnectOpen(true);
-  }
-
-  async function handleStartFreecodeBrowserOAuth() {
-    setFcOauthError(null);
-    const popup = window.open("", "_blank", "width=560,height=720,popup=yes");
-    fcPopupRef.current = popup;
-    try {
-      const flow = onStartFreecodeOAuth
-        ? await onStartFreecodeOAuth()
-        : await api.startFreecodeOAuth();
-      setFcOauthSession(flow);
-      setFcOauthPolling(true);
-      if (popup) {
-        popup.location.href = flow.auth_url;
-      } else {
-        fcPopupRef.current = window.open(flow.auth_url, "_blank");
-      }
-    } catch (err) {
-      try {
-        popup?.close();
-      } catch {}
-      fcPopupRef.current = null;
-      setFcOauthError(err instanceof Error ? err.message : "Failed to start FreeCode sign-in");
-    }
-  }
-
-  async function handleImportFreecodeToken(e: React.FormEvent) {
-    e.preventDefault();
-    if (!fcTokenInput.trim()) return;
-    setFcImporting(true);
-    setFcOauthError(null);
-    try {
-      const payload = {
-        label: fcLabelInput.trim() || undefined,
-        auth_token: fcTokenInput.trim(),
-      };
-      if (onImportFreecodeAccount) {
-        await onImportFreecodeAccount(payload);
-      } else {
-        await api.importFreecodeAccount(payload);
-      }
-      setFcTokenInput("");
-      setFcLabelInput("");
-      setFcConnectOpen(false);
-    } catch (err) {
-      setFcOauthError(err instanceof Error ? err.message : "FreeCode credential import failed");
-    } finally {
-      setFcImporting(false);
-    }
-  }
-
-  useEffect(() => {
-    if (!fcConnectOpen || !fcOauthSession || !fcOauthPolling) {
-      if (fcPollTimerRef.current) {
-        window.clearInterval(fcPollTimerRef.current);
-        fcPollTimerRef.current = null;
-      }
-      return;
-    }
-    const stateId = fcOauthSession.state;
-    let cancelled = false;
-    const tick = async () => {
-      try {
-        const st = onPollFreecodeOAuth
-          ? await onPollFreecodeOAuth(stateId)
-          : await api.pollFreecodeOAuth(stateId);
-        if (cancelled) return;
-        if (st.status === "completed") {
-          try {
-            fcPopupRef.current?.close();
-          } catch {}
-          fcPopupRef.current = null;
-          setFcOauthPolling(false);
-          setFcOauthSession(null);
-          setFcConnectOpen(false);
-          await onRefreshQuotas();
-        } else if (st.status === "error") {
-          setFcOauthPolling(false);
-          setFcOauthError(st.error || "FreeCode sign-in failed");
-        }
-      } catch {}
-    };
-    void tick();
-    const id = window.setInterval(() => {
-      void tick();
-    }, 1500);
-    fcPollTimerRef.current = id;
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-      fcPollTimerRef.current = null;
-    };
-  }, [fcConnectOpen, fcOauthSession, fcOauthPolling, onPollFreecodeOAuth, onRefreshQuotas]);
-
-  const freecodeAccts: FreecodeAccountView[] = useMemo(() => {
-    if (activeProvider?.id === "freecode" && Array.isArray(activeProvider.accounts)) {
-      return activeProvider.accounts as FreecodeAccountView[];
-    }
-    if (Array.isArray(freecodeAccounts)) return freecodeAccounts;
-    const fcProv = providers.find((p) => p.id === "freecode");
-    return (fcProv?.accounts as FreecodeAccountView[]) ?? [];
-  }, [activeProvider, freecodeAccounts, providers]);
-
-  const freebuffAccts: FreebuffAccountView[] = useMemo(() => {
-    if (activeProvider?.id === "freebuff" && Array.isArray(activeProvider.accounts)) {
-      return activeProvider.accounts as FreebuffAccountView[];
-    }
-    if (Array.isArray(freebuffAccounts)) return freebuffAccounts;
-    const fbProv = providers.find((p) => p.id === "freebuff");
-    return (fbProv?.accounts as FreebuffAccountView[]) ?? [];
-  }, [activeProvider, freebuffAccounts, providers]);
 
   const [customModelInput, setCustomModelInput] = useState("");
   const [customLocal, setCustomLocal] = useState<string[] | null>(null);
@@ -1743,210 +1471,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
     </Modal>
   );
 
-  const freebuffConnectModal = (
-    <Modal
-      open={fbConnectOpen}
-      title="Connect Freebuff"
-      maxWidth="max-w-lg"
-      onClose={() => {
-        setFbConnectOpen(false);
-        setFbOauthPolling(false);
-      }}
-    >
-      <div className="space-y-4">
-        {fbOauthError && (
-          <div className="rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,transparent)] bg-[var(--danger-soft)] px-3.5 py-2.5 text-xs text-[var(--danger)]">
-            {fbOauthError}
-          </div>
-        )}
-
-        <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)] space-y-2">
-          <p>
-            Sign in at freebuff.com. Tesie starts a device-code login and saves the
-            resulting auth token for this account.
-          </p>
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <Button
-              variant="primary"
-              size="md"
-              onClick={() => void handleStartFreebuffBrowserOAuth()}
-            >
-              <ExternalLink className="h-4 w-4" />
-              Sign In with Freebuff
-            </Button>
-          </div>
-          {fbOauthSession && (
-            <div className="rounded-lg bg-[var(--bg-surface)] p-2.5 space-y-1">
-              <div className="font-medium text-[var(--text-secondary)]">
-                Finish sign-in in the opened window
-              </div>
-              <a
-                href={fbOauthSession.auth_url}
-                target="_blank"
-                rel="noreferrer"
-                className="break-all font-mono text-[11px] text-[var(--accent)] underline"
-              >
-                {fbOauthSession.auth_url}
-              </a>
-            </div>
-          )}
-        </div>
-
-        <form onSubmit={handleImportFreebuffToken} className="space-y-3">
-          <div className="text-xs font-medium text-[var(--text-secondary)]">
-            Or import an existing Freebuff auth token
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-muted)]">
-              Auth token
-            </label>
-            <input
-              type="password"
-              value={fbTokenInput}
-              onChange={(e) => setFbTokenInput(e.target.value)}
-              placeholder="Paste your freebuff.com auth token..."
-              className={INPUT_CLASS}
-              autoComplete="off"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-muted)]">
-              Label (optional)
-            </label>
-            <input
-              type="text"
-              value={fbLabelInput}
-              onChange={(e) => setFbLabelInput(e.target.value)}
-              placeholder="e.g. Freebuff main"
-              className={INPUT_CLASS}
-              autoComplete="off"
-            />
-          </div>
-          <div className="flex justify-end gap-2 pt-1">
-            <Button
-              type="button"
-              variant="secondary"
-              size="md"
-              onClick={() => setFbConnectOpen(false)}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              variant="primary"
-              size="md"
-              disabled={fbImporting || !fbTokenInput.trim()}
-            >
-              {fbImporting ? "Importing..." : "Import Account"}
-            </Button>
-          </div>
-        </form>
-      </div>
-    </Modal>
-  );
-
-  const freecodeConnectModal = (
-    <Modal
-      open={fcConnectOpen}
-      title="Connect FreeCode"
-      maxWidth="max-w-lg"
-      onClose={() => {
-        setFcConnectOpen(false);
-        setFcOauthPolling(false);
-      }}
-    >
-      <div className="space-y-4">
-        {fcOauthError && (
-          <div className="rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,transparent)] bg-[var(--danger-soft)] px-3.5 py-2.5 text-xs text-[var(--danger)]">
-            {fcOauthError}
-          </div>
-        )}
-
-        <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 text-xs text-[var(--text-secondary)] space-y-2">
-          <p>
-            FreeCode uses an OAuth device flow: Tesie requests a code, you confirm it at{" "}
-            <span className="font-mono">freecode.sh/activate</span>, and the account is added with a
-            DPoP-bound credential and registered machine identity.
-          </p>
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <Button
-              variant="primary"
-              size="md"
-              onClick={() => void handleStartFreecodeBrowserOAuth()}
-            >
-              <ExternalLink className="h-4 w-4" />
-              Sign In with FreeCode
-            </Button>
-          </div>
-          {fcOauthSession && (
-            <div className="rounded-lg bg-[var(--bg-surface)] p-2.5 space-y-1">
-              <div className="font-medium text-[var(--text-secondary)]">
-                Open this URL and confirm the device code
-              </div>
-              <a
-                href={fcOauthSession.auth_url}
-                target="_blank"
-                rel="noreferrer"
-                className="break-all font-mono text-[11px] text-[var(--accent)] underline"
-              >
-                {fcOauthSession.auth_url}
-              </a>
-            </div>
-          )}
-        </div>
-
-        <form onSubmit={handleImportFreecodeToken} className="space-y-3">
-          <div className="text-xs font-medium text-[var(--text-secondary)]">
-            Or import a desktop credential (<span className="font-mono">fcv3:</span> JSON with refresh token + DPoP key)
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-muted)]">
-              FreeCode credential
-            </label>
-            <textarea
-              value={fcTokenInput}
-              onChange={(e) => setFcTokenInput(e.target.value)}
-              placeholder='Paste fcv3:{"refreshToken":"fc_rt_...","dpopPrivateJwk":{...}}'
-              className={`${INPUT_CLASS} min-h-24 font-mono text-[11px]`}
-              autoComplete="off"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-[var(--text-muted)]">
-              Label (optional)
-            </label>
-            <input
-              type="text"
-              value={fcLabelInput}
-              onChange={(e) => setFcLabelInput(e.target.value)}
-              placeholder="e.g. FreeCode main"
-              className={INPUT_CLASS}
-              autoComplete="off"
-            />
-          </div>
-          <div className="flex justify-end gap-2 pt-1">
-            <Button
-              type="button"
-              variant="secondary"
-              size="md"
-              onClick={() => setFcConnectOpen(false)}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              variant="primary"
-              size="md"
-              disabled={fcImporting || !fcTokenInput.trim()}
-            >
-              {fcImporting ? "Importing..." : "Import Account"}
-            </Button>
-          </div>
-        </form>
-      </div>
-    </Modal>
-  );
-
   const codexConnectModal = (
     <Modal
       open={codexConnectOpen}
@@ -2177,8 +1701,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               const isAg = prov.id === "antigravity";
               const isOa = prov.id === "openai";
               const isCodex = prov.id === "codex";
-              const isFreebuffCard = prov.id === "freebuff";
-              const isFreecodeCard = prov.id === "freecode";
               const isCustomProv = Boolean(prov.is_custom);
               const readyUnits = prov.active_units;
               const totalUnits = prov.total_units;
@@ -2218,10 +1740,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                             ? `Cloud Code OAuth · ${stratLabel}`
                             : isCodex
                               ? `ChatGPT OAuth · ${stratLabel}`
-                              : isFreebuffCard
-                                ? `Freebuff Sign-In · ${stratLabel}`
-                              : isFreecodeCard
-                                ? `FreeCode OAuth · ${stratLabel}`
                               : isOa
                                 ? `API Key Pool · ${stratLabel}`
                                 : isCustomProv
@@ -2252,7 +1770,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                     <div>
                       {!prov.config.enabled ? (
                         <StatusPill tone="neutral">Disabled</StatusPill>
-                      ) : isAg || isCodex || isFreebuffCard || isFreecodeCard ? (
+                      ) : isAg || isCodex ? (
                         totalUnits === 0 ? (
                           <StatusPill tone="neutral">No accounts</StatusPill>
                         ) : readyUnits > 0 ? (
@@ -2313,8 +1831,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
         {customProviderModal}
         {openAiKeyModal}
         {codexConnectModal}
-        {freebuffConnectModal}
-        {freecodeConnectModal}
       </>
     );
   }
@@ -2322,8 +1838,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
   const isAntigravity = activeProvider.id === "antigravity";
   const isOpenAi = activeProvider.id === "openai";
   const isCodex = activeProvider.id === "codex";
-  const isFreebuff = activeProvider.id === "freebuff";
-  const isFreecode = activeProvider.id === "freecode";
   const isCustom = Boolean(activeProvider.is_custom);
   const currentRoutingStrategy = normalizeStrategyUi(
     activeProvider.config.routing_strategy ??
@@ -2613,18 +2127,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                 Connect Account
               </Button>
             )}
-            {isFreebuff && (
-              <Button variant="primary" size="sm" onClick={openFreebuffConnectModal}>
-                <Plus className="h-3.5 w-3.5" />
-                Connect Account
-              </Button>
-            )}
-            {isFreecode && (
-              <Button variant="primary" size="sm" onClick={openFreecodeConnectModal}>
-                <Plus className="h-3.5 w-3.5" />
-                Connect Account
-              </Button>
-            )}
             {isOpenAi && (
               <Button
                 variant="primary"
@@ -2688,8 +2190,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               (isCustom ||
                 activeProvider.id === "opencode" ||
                 activeProvider.id === "ovh" ||
-                activeProvider.id === "kilocode" ||
-                activeProvider.id === "freecode") && (
+                activeProvider.id === "kilocode") && (
                 <Button
                   variant="secondary"
                   size="sm"
@@ -2767,20 +2268,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
                 </span>{" "}
                 &middot; ChatGPT OAuth Pool ({codexAccounts.length} accounts) &middot; Responses Stream
               </span>
-            ) : isFreebuff ? (
-              <span>
-                <span className="font-medium text-[var(--text-secondary)]">
-                  {routingStrategyLabel(currentRoutingStrategy)}
-                </span>{" "}
-                &middot; Freebuff Pool ({freebuffAccts.length} accounts) &middot; OpenAI Chat Format
-              </span>
-            ) : isFreecode ? (
-              <span>
-                <span className="font-medium text-[var(--text-secondary)]">
-                  {routingStrategyLabel(currentRoutingStrategy)}
-                </span>{" "}
-                &middot; FreeCode Pool ({freecodeAccts.length} accounts) &middot; Anthropic Messages Format
-              </span>
             ) : isOpenAi ? (
               <span>
                 <span className="font-medium text-[var(--text-secondary)]">
@@ -2851,7 +2338,7 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               </div>
             )}
 
-            {!isCustom && !isOpenAi && !isCodex && !isFreebuff && !isFreecode && (
+            {!isCustom && !isOpenAi && !isCodex && (
               <ProbeSettingsBar
                 compact
                 providerId={activeProvider.id}
@@ -3255,325 +2742,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
               })}
             </div>
           )}
-        </section>
-      )}
-
-      {isFreebuff && (
-        <section className="space-y-3.5">
-          <div className="tr-surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3.5">
-            <div className="min-w-0">
-              <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
-                Connected Freebuff Accounts ({freebuffAccts.length})
-              </h3>
-              <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                Multi-account Freebuff pooling with 5 daily limited sessions per account and{" "}
-                {currentRoutingStrategy} load balancing.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => onOpenQuotaTracker("freebuff")}
-              >
-                <Gauge className="h-4 w-4" />
-                Quota Tracker
-              </Button>
-              {onRefreshFreebuffQuotas && freebuffAccts.length > 0 && (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => void onRefreshFreebuffQuotas()}
-                >
-                  <RefreshCw className="h-4 w-4" />
-                  Refresh Quotas
-                </Button>
-              )}
-              <Button variant="primary" size="sm" onClick={openFreebuffConnectModal}>
-                <Plus className="h-4 w-4" />
-                Connect Account
-              </Button>
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs leading-relaxed text-amber-200">
-            <div className="flex items-start gap-2.5">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-              <div>
-                <span className="font-semibold text-amber-300">Official-client-only risk notice:</span>{" "}
-                Freebuff restricts <strong>free mode</strong> to its official clients (CLI, Desktop, and freebuff.com)
-                and issues account strikes for third-party clients, harnesses, or proxies — 5 strikes suspend the
-                account. To protect your account, Tesie automatically pauses an account and returns HTTP 403 if
-                upstream emits <code className="rounded bg-black/25 px-1 py-0.5 font-mono text-[11px]">third_party_client_warning</code>.
-                For external coding CLIs, use Freebuff&apos;s official clients or paid API instead.
-              </div>
-            </div>
-          </div>
-
-          {freebuffAccts.length === 0 ? (
-            <div className="tr-surface-card rounded-2xl p-6">
-              <EmptyState
-                icon={<Bot className="h-6 w-6" />}
-                title="No Freebuff accounts connected yet"
-                description="Sign in with freebuff.com via device-code OAuth or import an auth token to use DeepSeek V4.1, Solar, GPT-6, Muse Spark, and Claude Haiku models."
-                action={
-                  <Button variant="primary" size="md" onClick={openFreebuffConnectModal}>
-                    <Plus className="h-4 w-4" />
-                    Connect First Freebuff Account
-                  </Button>
-                }
-              />
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-2">
-              {freebuffAccts.map((acct) => {
-                const cooling = acct.cooldown_until && acct.cooldown_until > nowMs;
-                return (
-                  <div
-                    key={acct.id}
-                    className="tr-surface-card relative flex flex-col justify-between gap-4 overflow-hidden rounded-2xl p-5 transition-colors"
-                  >
-                    {cooling && (
-                      <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-amber-400 shadow-sm">
-                        <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                        <span>
-                          Cooldown (<LiveCountdown targetMs={acct.cooldown_until} fallbackNowMs={nowMs} />)
-                        </span>
-                      </div>
-                    )}
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
-                          {acct.name}
-                        </div>
-                        {acct.email && (
-                          <div className="truncate text-xs text-[var(--text-muted)]">
-                            {acct.email}
-                          </div>
-                        )}
-                      </div>
-                      <span
-                        className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                          !acct.enabled
-                            ? "border-zinc-500/30 bg-zinc-500/10 text-zinc-400"
-                            : cooling
-                              ? "border-amber-500/35 bg-amber-500/15 text-amber-400"
-                              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-                        }`}
-                      >
-                        {!acct.enabled ? "Disabled" : cooling ? "Cooling" : "Ready"}
-                      </span>
-                    </div>
-                    <FreebuffPoolsGauges acct={acct} nowMs={nowMs} />
-                    {acct.last_error && (
-                      <div className="truncate text-[11px] text-rose-400" title={acct.last_error}>
-                        {acct.last_error}
-                      </div>
-                    )}
-                    <div className="flex flex-wrap items-center justify-end gap-2">
-                      {onRefreshSingleFreebuffQuota && (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => void onRefreshSingleFreebuffQuota(acct.id)}
-                        >
-                          <RefreshCw className="h-3.5 w-3.5" />
-                          Refresh
-                        </Button>
-                      )}
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() =>
-                          void onUpdateAccountConnection(acct.id, { enabled: !acct.enabled })
-                        }
-                      >
-                        {acct.enabled ? "Disable" : "Enable"}
-                      </Button>
-                      {cooling && (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() =>
-                            void onUpdateAccountConnection(acct.id, { reset_cooldown: true })
-                          }
-                        >
-                          Reset Cooldown
-                        </Button>
-                      )}
-                      <Button
-                        variant="danger"
-                        size="sm"
-                        onClick={() => void onDeleteAccountConnection(acct.id, acct.name)}
-                      >
-                        Remove
-                      </Button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
-
-      {isFreecode && (
-        <section className="space-y-3.5">
-          <div className="tr-surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3.5">
-            <div className="min-w-0">
-              <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
-                Connected FreeCode Accounts ({freecodeAccts.length})
-              </h3>
-              <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                Multi-account FreeCode pooling with OAuth device login, DPoP proofs, and{" "}
-                {currentRoutingStrategy} load balancing.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => onOpenQuotaTracker("freecode")}
-              >
-                <Gauge className="h-4 w-4" />
-                Quota Tracker
-              </Button>
-              {onRefreshFreecodeQuotas && freecodeAccts.length > 0 && (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => void onRefreshFreecodeQuotas()}
-                >
-                  <RefreshCw className="h-4 w-4" />
-                  Refresh Quotas
-                </Button>
-              )}
-              <Button variant="primary" size="sm" onClick={openFreecodeConnectModal}>
-                <Plus className="h-4 w-4" />
-                Connect Account
-              </Button>
-            </div>
-          </div>
-
-          {freecodeAccts.length === 0 ? (
-            <div className="tr-surface-card rounded-2xl p-6">
-              <EmptyState
-                icon={<Bot className="h-6 w-6" />}
-                title="No FreeCode accounts connected yet"
-                description="Sign in with FreeCode via device-code OAuth, or import a desktop fcv3 credential (refresh token + DPoP key) to use free, gemini-neon, muse-ember, gpt-astra, and ergo models."
-                action={
-                  <Button variant="primary" size="md" onClick={openFreecodeConnectModal}>
-                    <Plus className="h-4 w-4" />
-                    Connect First FreeCode Account
-                  </Button>
-                }
-              />
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-2">
-              {freecodeAccts.map((acct) => {
-                const cooling = acct.cooldown_until && acct.cooldown_until > nowMs;
-                return (
-                  <div
-                    key={acct.id}
-                    className="tr-surface-card relative flex flex-col justify-between gap-4 overflow-hidden rounded-2xl p-5 transition-colors"
-                  >
-                    {cooling && (
-                      <div className="absolute top-0 right-0 z-10 flex items-center gap-1.5 rounded-bl-xl border-b border-l border-amber-500/35 bg-amber-500/15 px-3 py-1 font-mono text-[11px] font-semibold text-amber-400 shadow-sm">
-                        <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                        <span>
-                          Cooldown (<LiveCountdown targetMs={acct.cooldown_until} fallbackNowMs={nowMs} />)
-                        </span>
-                      </div>
-                    )}
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
-                          {acct.name}
-                        </div>
-                        {acct.email && (
-                          <div className="truncate text-xs text-[var(--text-muted)]">
-                            {acct.email}
-                          </div>
-                        )}
-                      </div>
-                      <span
-                        className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                          !acct.enabled
-                            ? "border-zinc-500/30 bg-zinc-500/10 text-zinc-400"
-                            : cooling
-                              ? "border-amber-500/35 bg-amber-500/15 text-amber-400"
-                              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-                        }`}
-                      >
-                        {!acct.enabled ? "Disabled" : cooling ? "Cooling" : "Ready"}
-                      </span>
-                    </div>
-                    <FreecodePoolsGauges acct={acct} nowMs={nowMs} />
-                    {acct.last_error && (
-                      <div className="truncate text-[11px] text-rose-400" title={acct.last_error}>
-                        {acct.last_error}
-                      </div>
-                    )}
-                    <div className="flex flex-wrap items-center justify-end gap-2">
-                      {onRefreshSingleFreecodeQuota && (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => void onRefreshSingleFreecodeQuota(acct.id)}
-                        >
-                          <RefreshCw className="h-3.5 w-3.5" />
-                          Refresh
-                        </Button>
-                      )}
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() =>
-                          void onUpdateAccountConnection(acct.id, { enabled: !acct.enabled })
-                        }
-                      >
-                        {acct.enabled ? "Disable" : "Enable"}
-                      </Button>
-                      {cooling && (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() =>
-                            void onUpdateAccountConnection(acct.id, { reset_cooldown: true })
-                          }
-                        >
-                          Reset Cooldown
-                        </Button>
-                      )}
-                      <Button
-                        variant="danger"
-                        size="sm"
-                        onClick={() => void onDeleteAccountConnection(acct.id, acct.name)}
-                      >
-                        Remove
-                      </Button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
-
-      {isFreecode && (
-        <section className="space-y-3.5">
-          <div className="tr-surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3.5">
-            <div className="min-w-0">
-              <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
-                FreeCode Model Catalog
-              </h3>
-              <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                Models are synced live from your account&apos;s <code className="font-mono">/api/workspace/funded-models</code> catalog (use Fetch /models above to refresh).
-              </p>
-            </div>
-          </div>
         </section>
       )}
 
@@ -4743,8 +3911,6 @@ export const ProvidersModelsView = memo(function ProvidersModelsView({
       {customProviderModal}
       {openAiKeyModal}
       {codexConnectModal}
-        {freebuffConnectModal}
-        {freecodeConnectModal}
       {(() => {
         const spec = editingModelSpec;
         const slug = spec && spec.includes("/") ? spec.slice(spec.indexOf("/") + 1) : spec;

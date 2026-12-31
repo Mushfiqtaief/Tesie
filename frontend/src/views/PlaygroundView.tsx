@@ -1,6 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
   ArrowDown,
   Brain,
   Check,
@@ -233,8 +232,6 @@ function formatModelSpec(m: OpenAiModelEntry): string {
   if (m.owned_by === "antigravity") return `ag/${m.id}`;
   if (m.owned_by === "ovh") return `ovh/${m.id}`;
   if (m.owned_by === "codex") return `cx/${m.id}`;
-  if (m.owned_by === "freebuff") return `fb/${m.id}`;
-  if (m.owned_by === "freecode") return `fc/${m.id}`;
   if (m.owned_by === "openai") return `oa/${m.id}`;
   return `oc/${m.id}`;
 }
@@ -245,11 +242,6 @@ function formatClock(ts: number): string {
   const mm = String(d.getMinutes()).padStart(2, "0");
   const ss = String(d.getSeconds()).padStart(2, "0");
   return `${hh}:${mm}:${ss}`;
-}
-
-function isFreebuffSpec(spec: string): boolean {
-  const s = spec.trim().toLowerCase();
-  return s.startsWith("fb/") || s.startsWith("freebuff/") || s.includes("freebuff");
 }
 
 function safeParseJsonObject(raw: string): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
@@ -611,8 +603,6 @@ export const PlaygroundView = memo(function PlaygroundView({
   );
 
   const quickModels = useMemo(() => modelOptions.slice(0, 6), [modelOptions]);
-
-  const freebuffSelected = isFreebuffSpec(model);
 
   const sessionStats = useMemo(() => {
     let reqs = 0;
@@ -1721,16 +1711,6 @@ export const PlaygroundView = memo(function PlaygroundView({
             </span>
           )}
         </div>
-
-        {/* Freebuff Safety Notice (only when fb/* selected) */}
-        {freebuffSelected && (
-          <div className="flex items-start gap-2 border-b border-[color-mix(in_srgb,var(--warning)_35%,transparent)] bg-[var(--warning-soft)] px-3 py-1.5 text-[11px] text-[var(--text-primary)]">
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warning)]" aria-hidden="true" />
-            <span>
-              Freebuff chat here stays minimal (no CLI <code className="font-mono">tools[]</code>). Avoid injecting custom <code className="font-mono">tools[]</code> via <code className="font-mono">/payload</code> on free-mode accounts to prevent client-warning strikes.
-            </span>
-          </div>
-        )}
 
         {/* Collapsible Flags / Request Config Drawer */}
         {configOpen && (

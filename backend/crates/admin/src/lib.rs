@@ -169,24 +169,6 @@ pub fn admin_router(state: AdminState) -> Router {
             "/codex/accounts/{id}/redeem-credit",
             post(redeem_codex_credit),
         )
-        .route("/freebuff/accounts", get(list_freebuff_accounts))
-        .route("/freebuff/oauth/start", post(start_freebuff_oauth))
-        .route("/freebuff/oauth/poll/{state}", get(poll_freebuff_oauth))
-        .route("/freebuff/accounts/import", post(import_freebuff_account))
-        .route("/freebuff/quotas/refresh", post(refresh_freebuff_quotas))
-        .route(
-            "/freebuff/accounts/{id}/refresh-quota",
-            post(refresh_single_freebuff_quota),
-        )
-        .route("/freecode/accounts", get(list_freecode_accounts))
-        .route("/freecode/oauth/start", post(start_freecode_oauth))
-        .route("/freecode/oauth/poll/{state}", get(poll_freecode_oauth))
-        .route("/freecode/accounts/import", post(import_freecode_account))
-        .route("/freecode/quotas/refresh", post(refresh_freecode_quotas))
-        .route(
-            "/freecode/accounts/{id}/refresh-quota",
-            post(refresh_single_freecode_quota),
-        )
         .route("/connections", get(list_connections).post(create_connection))
         .route(
             "/connections/{id}",
@@ -252,8 +234,6 @@ fn classify_admin_mutation(method: &Method, path: &str) -> (&'static str, String
     } else if clean.starts_with("/providers")
         || clean.starts_with("/antigravity")
         || clean.starts_with("/codex")
-        || clean.starts_with("/freebuff")
-        || clean.starts_with("/freecode")
         || clean.starts_with("/custom-providers")
         || clean.starts_with("/quotas")
     {
@@ -685,8 +665,6 @@ struct ProxyWithQuota {
 async fn list_models_admin(
     State(state): State<AdminState>,
 ) -> std::result::Result<Json<Value>, Response> {
-    let fc_live = state.engine.freecode().live_models(false).await;
-    state.catalog.set_live_freecode(fc_live);
     let models = state
         .catalog
         .list_models(
@@ -1817,216 +1795,6 @@ async fn redeem_codex_credit(
     })))
 }
 
-async fn list_freebuff_accounts(
-    State(state): State<AdminState>,
-) -> std::result::Result<Json<Value>, Response> {
-    let accounts = state
-        .engine
-        .freebuff()
-        .list_accounts()
-        .await
-        .map_err(err_resp)?;
-    Ok(Json(json!({ "accounts": accounts })))
-}
-
-async fn start_freebuff_oauth(
-    State(state): State<AdminState>,
-) -> std::result::Result<Json<Value>, Response> {
-    let started = state
-        .engine
-        .freebuff()
-        .start_oauth()
-        .await
-        .map_err(err_resp)?;
-    Ok(Json(json!(started)))
-}
-
-async fn poll_freebuff_oauth(
-    State(state): State<AdminState>,
-    Path(oauth_state): Path<String>,
-) -> std::result::Result<Json<Value>, Response> {
-    let Some(status) = state.engine.freebuff().poll_oauth(&oauth_state) else {
-        return Err(err_resp(TesieError::NotFound(
-            "OAuth state not found or expired".into(),
-        )));
-    };
-    Ok(Json(json!(status)))
-}
-
-#[derive(Deserialize)]
-struct ImportFreebuffAccountRequest {
-    #[serde(default)]
-    label: Option<String>,
-    #[serde(default)]
-    email_hint: Option<String>,
-    #[serde(default, alias = "auth_token", alias = "token")]
-    auth_token: String,
-}
-
-async fn import_freebuff_account(
-    State(state): State<AdminState>,
-    Json(req): Json<ImportFreebuffAccountRequest>,
-) -> std::result::Result<Json<Value>, Response> {
-    let conn = state
-        .engine
-        .freebuff()
-        .import_token(req.label.as_deref(), req.email_hint.as_deref(), &req.auth_token)
-        .await
-        .map_err(err_resp)?;
-    let accounts = state
-        .engine
-        .freebuff()
-        .list_accounts()
-        .await
-        .map_err(err_resp)?;
-    Ok(Json(json!({
-        "connection": RedactedConnection::from(conn),
-        "accounts": accounts
-    })))
-}
-
-async fn refresh_freebuff_quotas(
-    State(state): State<AdminState>,
-) -> std::result::Result<Json<Value>, Response> {
-    let refreshed = state
-        .engine
-        .freebuff()
-        .refresh_all_account_quotas()
-        .await
-        .map_err(err_resp)?;
-    let accounts = state
-        .engine
-        .freebuff()
-        .list_accounts()
-        .await
-        .map_err(err_resp)?;
-    Ok(Json(json!({
-        "refreshed": refreshed,
-        "accounts": accounts
-    })))
-}
-
-async fn refresh_single_freebuff_quota(
-    State(state): State<AdminState>,
-    Path(id): Path<String>,
-) -> std::result::Result<Json<Value>, Response> {
-    let quota = state
-        .engine
-        .freebuff()
-        .refresh_single_account_quota(&id)
-        .await
-        .map_err(err_resp)?;
-    let accounts = state
-        .engine
-        .freebuff()
-        .list_accounts()
-        .await
-        .map_err(err_resp)?;
-    Ok(Json(json!({
-        "quota": quota,
-        "accounts": accounts
-    })))
-}
-
-async fn list_freecode_accounts(
-    State(state): State<AdminState>,
-) -> std::result::Result<Json<Value>, Response> {
-    let accounts = state
-        .engine
-        .freecode()
-        .list_accounts()
-        .await
-        .map_err(err_resp)?;
-    Ok(Json(json!({ "accounts": accounts })))
-}
-
-async fn start_freecode_oauth(
-    State(state): State<AdminState>,
-) -> std::result::Result<Json<Value>, Response> {
-    let started = state
-        .engine
-        .freecode()
-        .start_oauth()
-        .await
-        .map_err(err_resp)?;
-    Ok(Json(json!(started)))
-}
-
-async fn poll_freecode_oauth(
-    State(state): State<AdminState>,
-    Path(oauth_state): Path<String>,
-) -> std::result::Result<Json<Value>, Response> {
-    let Some(status) = state.engine.freecode().poll_oauth(&oauth_state) else {
-        return Err(err_resp(TesieError::NotFound(
-            "OAuth state not found or expired".into(),
-        )));
-    };
-    Ok(Json(json!(status)))
-}
-
-#[derive(Deserialize)]
-struct ImportFreecodeAccountRequest {
-    #[serde(default)]
-    label: Option<String>,
-    #[serde(default)]
-    email_hint: Option<String>,
-    #[serde(
-        default,
-        alias = "auth_token",
-        alias = "token",
-        alias = "refresh_token",
-        alias = "credential"
-    )]
-    auth_token: String,
-}
-
-async fn import_freecode_account(
-    State(state): State<AdminState>,
-    Json(req): Json<ImportFreecodeAccountRequest>,
-) -> std::result::Result<Json<Value>, Response> {
-    let conn = state
-        .engine
-        .freecode()
-        .import_token(
-            req.label.as_deref(),
-            req.email_hint.as_deref(),
-            &req.auth_token,
-        )
-        .await
-        .map_err(err_resp)?;
-    let accounts = state
-        .engine
-        .freecode()
-        .list_accounts()
-        .await
-        .map_err(err_resp)?;
-    Ok(Json(json!({
-        "connection": RedactedConnection::from(conn),
-        "accounts": accounts
-    })))
-}
-
-async fn refresh_freecode_quotas(
-    State(state): State<AdminState>,
-) -> std::result::Result<Json<Value>, Response> {
-    let refreshed = state
-        .engine
-        .freecode()
-        .refresh_all_account_quotas()
-        .await
-        .map_err(err_resp)?;
-    let accounts = state
-        .engine
-        .freecode()
-        .list_accounts()
-        .await
-        .map_err(err_resp)?;
-    Ok(Json(json!({
-        "refreshed": refreshed,
-        "accounts": accounts
-    })))
-}
-
 #[derive(Deserialize)]
 struct CustomModelInput {
     #[serde(alias = "model", alias = "id")]
@@ -2049,7 +1817,7 @@ async fn list_provider_custom_models(
     Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, Response> {
     ensure_provider_exists(&state, &id).await?;
-    // Normalize provider aliases (`fc` -> `freecode`) so the read matches the stored rows.
+    // Normalize provider aliases (e.g. `ag` -> `antigravity`) so the read matches the stored rows.
     let provider = tesie_core::ProviderKind::from_id(&id)
         .map(|p| p.id().to_string())
         .unwrap_or(id);
@@ -2092,28 +1860,6 @@ async fn remove_provider_custom_model(
         .await
         .map_err(err_resp)?;
     Ok(Json(json!({ "custom_models": custom })))
-}
-
-async fn refresh_single_freecode_quota(
-    State(state): State<AdminState>,
-    Path(id): Path<String>,
-) -> std::result::Result<Json<Value>, Response> {
-    let quota = state
-        .engine
-        .freecode()
-        .refresh_single_account_quota(&id)
-        .await
-        .map_err(err_resp)?;
-    let accounts = state
-        .engine
-        .freecode()
-        .list_accounts()
-        .await
-        .map_err(err_resp)?;
-    Ok(Json(json!({
-        "quota": quota,
-        "accounts": accounts
-    })))
 }
 
 async fn list_connections(
@@ -2335,14 +2081,10 @@ async fn get_topology(
         kilocode_cfg_res,
         openai_cfg_res,
         codex_cfg_res,
-        freebuff_cfg_res,
-        freecode_cfg_res,
         usage_res,
         ag_accounts_res,
         openai_conns_res,
         codex_accounts_res,
-        freebuff_accounts_res,
-        freecode_accounts_res,
         combos_res,
         custom_providers_res,
     ) = tokio::join!(
@@ -2355,14 +2097,10 @@ async fn get_topology(
         async { state.store.provider_configs().get_or_default("kilocode").await },
         async { state.store.provider_configs().get_or_default("openai").await },
         async { state.store.provider_configs().get_or_default("codex").await },
-        async { state.store.provider_configs().get_or_default("freebuff").await },
-        async { state.store.provider_configs().get_or_default("freecode").await },
         async { state.store.usage().summarize_usage_for_period("24h", 15).await },
         state.engine.antigravity().list_accounts_with_partitions(),
         async { state.store.connections().list_for_provider("openai").await },
         state.engine.codex().list_accounts(),
-        state.engine.freebuff().list_accounts(),
-        state.engine.freecode().list_accounts(),
         async { state.store.combos().list_combos().await },
         async { state.store.custom_providers().list().await },
     );
@@ -2393,14 +2131,10 @@ async fn get_topology(
     let kilocode_cfg = kilocode_cfg_res.map_err(err_resp)?;
     let openai_cfg = openai_cfg_res.map_err(err_resp)?;
     let codex_cfg = codex_cfg_res.map_err(err_resp)?;
-    let freebuff_cfg = freebuff_cfg_res.map_err(err_resp)?;
-    let freecode_cfg = freecode_cfg_res.map_err(err_resp)?;
     let usage = usage_res.map_err(err_resp)?;
     let ag_accounts = ag_accounts_res.unwrap_or_default();
     let openai_conns = openai_conns_res.unwrap_or_default();
     let codex_accounts = codex_accounts_res.unwrap_or_default();
-    let freebuff_accounts = freebuff_accounts_res.unwrap_or_default();
-    let freecode_accounts = freecode_accounts_res.unwrap_or_default();
     let combos = combos_res.unwrap_or_default();
     let custom_providers = custom_providers_res.unwrap_or_default();
 
@@ -2632,58 +2366,6 @@ async fn get_topology(
         "avg_tokens_per_sec": codex_usage.map(|x| x.avg_tokens_per_sec).unwrap_or(0.0)
     }));
 
-    let freebuff_usage = usage.by_provider.iter().find(|p| p.provider_id == "freebuff");
-    let freebuff_active = freebuff_accounts
-        .iter()
-        .filter(|a| a.enabled && a.status == "ready")
-        .count();
-    let freebuff_cooling = freebuff_accounts
-        .iter()
-        .filter(|a| a.enabled && a.status == "cooling")
-        .count();
-
-    providers.push(json!({
-        "id": "freebuff",
-        "name": "Freebuff",
-        "color": "#F97316",
-        "logo": "/providers/freebuff.png",
-        "enabled": freebuff_cfg.enabled,
-        "quota_strategy": "account",
-        "selection_strategy": normalize_routing_strategy(&freebuff_cfg.routing_strategy, default_routing_strategy_for("freebuff")),
-        "proxy_mode": freebuff_cfg.proxy_mode,
-        "active_units": freebuff_active,
-        "cooling_units": freebuff_cooling,
-        "total_requests": freebuff_usage.map(|x| x.total_requests).unwrap_or(0),
-        "total_tokens": freebuff_usage.map(|x| x.total_tokens).unwrap_or(0),
-        "avg_tokens_per_sec": freebuff_usage.map(|x| x.avg_tokens_per_sec).unwrap_or(0.0)
-    }));
-
-    let freecode_usage = usage.by_provider.iter().find(|p| p.provider_id == "freecode");
-    let freecode_active = freecode_accounts
-        .iter()
-        .filter(|a| a.enabled && a.status == "ready")
-        .count();
-    let freecode_cooling = freecode_accounts
-        .iter()
-        .filter(|a| a.enabled && a.status == "cooling")
-        .count();
-
-    providers.push(json!({
-        "id": "freecode",
-        "name": "FreeCode",
-        "color": "#7C3AED",
-        "logo": "/providers/freecode.png",
-        "enabled": freecode_cfg.enabled,
-        "quota_strategy": "account",
-        "selection_strategy": normalize_routing_strategy(&freecode_cfg.routing_strategy, default_routing_strategy_for("freecode")),
-        "proxy_mode": freecode_cfg.proxy_mode,
-        "active_units": freecode_active,
-        "cooling_units": freecode_cooling,
-        "total_requests": freecode_usage.map(|x| x.total_requests).unwrap_or(0),
-        "total_tokens": freecode_usage.map(|x| x.total_tokens).unwrap_or(0),
-        "avg_tokens_per_sec": freecode_usage.map(|x| x.avg_tokens_per_sec).unwrap_or(0.0)
-    }));
-
     // One IN(...) query for every custom provider instead of one read per provider.
     let cp_cfg_ids: Vec<String> = custom_providers.iter().map(|cp| cp.id.clone()).collect();
     let cp_cfgs = state
@@ -2771,13 +2453,9 @@ async fn get_provider_quotas(
         ovh_cfg_res,
         kilocode_cfg_res,
         codex_cfg_res,
-        freebuff_cfg_res,
-        freecode_cfg_res,
         full_pool_res,
         ag_accounts_res,
         codex_accounts_res,
-        freebuff_accounts_res,
-        freecode_accounts_res,
         oc_probe,
         ag_probe,
         _,
@@ -2787,13 +2465,9 @@ async fn get_provider_quotas(
         async { state.store.provider_configs().get_or_default("ovh").await },
         async { state.store.provider_configs().get_or_default("kilocode").await },
         async { state.store.provider_configs().get_or_default("codex").await },
-        async { state.store.provider_configs().get_or_default("freebuff").await },
-        async { state.store.provider_configs().get_or_default("freecode").await },
         async { state.store.proxies().list_proxies_lean().await },
         state.engine.antigravity().list_accounts_with_partitions(),
         state.engine.codex().list_accounts(),
-        state.engine.freebuff().list_accounts(),
-        state.engine.freecode().list_accounts(),
         state.engine.quota_probe_status(),
         state.engine.antigravity().probe_status(),
         async { state.store.quotas().refresh_windows_and_cooldowns(now).await },
@@ -2806,8 +2480,6 @@ async fn get_provider_quotas(
     let full_pool = full_pool_res.map_err(err_resp)?;
     let ag_accounts = ag_accounts_res.unwrap_or_default();
     let codex_accounts = codex_accounts_res.unwrap_or_default();
-    let freebuff_accounts = freebuff_accounts_res.unwrap_or_default();
-    let freecode_accounts = freecode_accounts_res.unwrap_or_default();
 
     let oc_proxies = proxies_for_cfg(&full_pool, &oc_cfg);
     let ovh_proxies = proxies_for_cfg(&full_pool, &ovh_cfg);
@@ -3046,123 +2718,11 @@ async fn get_provider_quotas(
         }));
     }
 
-    if !freebuff_accounts.is_empty() {
-        let freebuff_cfg = freebuff_cfg_res.unwrap_or_else(|_| tesie_core::ProviderConfig {
-            provider_id: "freebuff".into(),
-            enabled: true,
-            proxy_mode: "all".into(),
-            selected_proxy_ids: Vec::new(),
-            window_duration_ms: 60_000,
-            max_requests_per_window: None,
-            max_tokens_per_window: None,
-            session_ttl_ms: 14_400_000,
-            thinking_level: "auto".into(),
-            max_attempts: None,
-            probe_enabled: false,
-            probe_interval_sec: 60,
-            routing_strategy: "round-robin".into(),
-            routing_sticky_requests: 1,
-            warp_pool_slice: None,
-            updated_at: now,
-        });
-        let freebuff_strategy = normalize_routing_strategy(
-            &freebuff_cfg.routing_strategy,
-            default_routing_strategy_for("freebuff"),
-        );
-        let freebuff_active = freebuff_accounts
-            .iter()
-            .filter(|a| a.enabled && a.status == "ready")
-            .count();
-        let freebuff_cooling = freebuff_accounts
-            .iter()
-            .filter(|a| a.enabled && a.status == "cooling")
-            .count();
-
-        providers.push(json!({
-            "id": "freebuff",
-            "name": "Freebuff",
-            "description": "Per-account free-tier quota tracking for freebuff.com Codebuff sessions (5 limited sessions per day).",
-            "strategy": "account",
-            "selection_strategy": freebuff_strategy,
-            "routing_strategy": freebuff_strategy,
-            "routing_sticky_requests": freebuff_cfg.routing_sticky_requests,
-            "unit_label": "Account",
-            "active_count": freebuff_active,
-            "cooling_count": freebuff_cooling,
-            "probed_count": freebuff_accounts.len(),
-            "quotas_count": freebuff_accounts.len(),
-            "proxy_mode": freebuff_cfg.proxy_mode,
-            "window_duration_ms": freebuff_cfg.window_duration_ms,
-            "probe_enabled": freebuff_cfg.probe_enabled,
-            "probe_interval_sec": freebuff_cfg.probe_interval_sec,
-            "probe_status": json!({ "status": "idle" }),
-            "refresh_interval_sec": freebuff_cfg.probe_interval_sec,
-            "refreshed_at": now
-        }));
-    }
-
-    if !freecode_accounts.is_empty() {
-        let freecode_cfg = freecode_cfg_res.unwrap_or_else(|_| tesie_core::ProviderConfig {
-            provider_id: "freecode".into(),
-            enabled: true,
-            proxy_mode: "all".into(),
-            selected_proxy_ids: Vec::new(),
-            window_duration_ms: 60_000,
-            max_requests_per_window: None,
-            max_tokens_per_window: None,
-            session_ttl_ms: 14_400_000,
-            thinking_level: "auto".into(),
-            max_attempts: None,
-            probe_enabled: false,
-            probe_interval_sec: 60,
-            routing_strategy: "round-robin".into(),
-            routing_sticky_requests: 1,
-            warp_pool_slice: None,
-            updated_at: now,
-        });
-        let freecode_strategy = normalize_routing_strategy(
-            &freecode_cfg.routing_strategy,
-            default_routing_strategy_for("freecode"),
-        );
-        let freecode_active = freecode_accounts
-            .iter()
-            .filter(|a| a.enabled && a.status == "ready")
-            .count();
-        let freecode_cooling = freecode_accounts
-            .iter()
-            .filter(|a| a.enabled && a.status == "cooling")
-            .count();
-
-        providers.push(json!({
-            "id": "freecode",
-            "name": "FreeCode",
-            "description": "Per-account daily allowance tracking for freecode.sh desktop upstream (DPoP device OAuth, Anthropic Messages).",
-            "strategy": "account",
-            "selection_strategy": freecode_strategy,
-            "routing_strategy": freecode_strategy,
-            "routing_sticky_requests": freecode_cfg.routing_sticky_requests,
-            "unit_label": "Account",
-            "active_count": freecode_active,
-            "cooling_count": freecode_cooling,
-            "probed_count": freecode_accounts.len(),
-            "quotas_count": freecode_accounts.len(),
-            "proxy_mode": freecode_cfg.proxy_mode,
-            "window_duration_ms": freecode_cfg.window_duration_ms,
-            "probe_enabled": freecode_cfg.probe_enabled,
-            "probe_interval_sec": freecode_cfg.probe_interval_sec,
-            "probe_status": json!({ "status": "idle" }),
-            "refresh_interval_sec": freecode_cfg.probe_interval_sec,
-            "refreshed_at": now
-        }));
-    }
-
     Ok(Json(json!({
         "providers": providers,
         "antigravity_accounts": ag_accounts,
         "antigravity_probe_status": ag_probe,
         "codex_accounts": codex_accounts,
-        "freebuff_accounts": freebuff_accounts,
-        "freecode_accounts": freecode_accounts,
         "refreshed_at": now,
         "refresh_interval_sec": oc_cfg.probe_interval_sec
     })))
@@ -3172,8 +2732,6 @@ async fn list_providers(
     State(state): State<AdminState>,
 ) -> std::result::Result<Json<Value>, Response> {
     let now = now_ms();
-    let fc_live = state.engine.freecode().live_models(false).await;
-    state.catalog.set_live_freecode(fc_live);
     let (
         settings_res,
         oc_cfg_res,
@@ -3182,14 +2740,10 @@ async fn list_providers(
         kilocode_cfg_res,
         openai_cfg_res,
         codex_cfg_res,
-        freebuff_cfg_res,
-        freecode_cfg_res,
         mihomo_states_res,
         ag_accounts_res,
         openai_conns_res,
         codex_accounts_res,
-        freebuff_accounts_res,
-        freecode_accounts_res,
         all_models,
         custom_providers_res,
     ) = tokio::join!(
@@ -3200,14 +2754,10 @@ async fn list_providers(
         async { state.store.provider_configs().get_or_default("kilocode").await },
         async { state.store.provider_configs().get_or_default("openai").await },
         async { state.store.provider_configs().get_or_default("codex").await },
-        async { state.store.provider_configs().get_or_default("freebuff").await },
-        async { state.store.provider_configs().get_or_default("freecode").await },
         state.mihomo.fetch_proxy_states(),
         state.engine.antigravity().list_accounts_with_partitions(),
         async { state.store.connections().list_for_provider("openai").await },
         state.engine.codex().list_accounts(),
-        state.engine.freebuff().list_accounts(),
-        state.engine.freecode().list_accounts(),
         state.catalog.list_models(
             &state.store,
             Some(&state.mihomo),
@@ -3224,14 +2774,10 @@ async fn list_providers(
     let kilocode_cfg = kilocode_cfg_res.map_err(err_resp)?;
     let openai_cfg = openai_cfg_res.map_err(err_resp)?;
     let codex_cfg = codex_cfg_res.map_err(err_resp)?;
-    let freebuff_cfg = freebuff_cfg_res.map_err(err_resp)?;
-    let freecode_cfg = freecode_cfg_res.map_err(err_resp)?;
     let mihomo_states = mihomo_states_res.ok();
     let ag_accounts = ag_accounts_res.unwrap_or_default();
     let openai_conns = openai_conns_res.unwrap_or_default();
     let codex_accounts = codex_accounts_res.unwrap_or_default();
-    let freebuff_accounts = freebuff_accounts_res.unwrap_or_default();
-    let freecode_accounts = freecode_accounts_res.unwrap_or_default();
     let custom_providers = custom_providers_res.map_err(err_resp)?;
 
     // Load the pool once and derive every provider view from it. Each
@@ -3249,8 +2795,6 @@ async fn list_providers(
     let kilocode_proxies = proxies_for_cfg(&full_pool, &kilocode_cfg);
     let openai_proxies = proxies_for_cfg(&full_pool, &openai_cfg);
     let codex_proxies = proxies_for_cfg(&full_pool, &codex_cfg);
-    let freebuff_proxies = proxies_for_cfg(&full_pool, &freebuff_cfg);
-    let freecode_proxies = proxies_for_cfg(&full_pool, &freecode_cfg);
     let quotas = state
         .store
         .quotas()
@@ -3584,111 +3128,6 @@ async fn list_providers(
         "models": codex_models
     }));
 
-    let (freebuff_healthy, freebuff_unhealthy) = count_health(&freebuff_proxies);
-    let freebuff_strategy = normalize_routing_strategy(
-        &freebuff_cfg.routing_strategy,
-        default_routing_strategy_for("freebuff"),
-    );
-    let freebuff_models: Vec<String> = all_models
-        .iter()
-        .filter(|m| m.owned_by == "freebuff")
-        .map(|m| {
-            if m.id.contains('/') {
-                m.id.clone()
-            } else {
-                format!("fb/{}", m.id)
-            }
-        })
-        .collect();
-    let freebuff_active = freebuff_accounts
-        .iter()
-        .filter(|a| a.enabled && a.status == "ready")
-        .count();
-    let freebuff_cooling = freebuff_accounts
-        .iter()
-        .filter(|a| a.enabled && a.status == "cooling")
-        .count();
-
-    providers.push(json!({
-        "id": "freebuff",
-        "name": "Freebuff",
-        "prefix": "fb",
-        "category": "oauth",
-        "is_custom": false,
-        "auth_type": "oauth",
-        "logo": "/providers/freebuff.png",
-        "color": "#F97316",
-        "description": "Freebuff (freebuff.com) free-tier provider with device-code OAuth, multi-account rotation, and 5 daily limited sessions per account.",
-        "config": freebuff_cfg,
-        "selection_strategy": freebuff_strategy,
-        "routing_strategy": freebuff_strategy,
-        "quota_tracking": "per_account",
-        "quota_refresh_interval_sec": freebuff_cfg.probe_interval_sec,
-        "proxy_test_interval_sec": settings.proxy_test_interval_sec,
-        "health_source": "tesie-core",
-        "healthy_proxies": freebuff_healthy,
-        "unhealthy_proxies": freebuff_unhealthy,
-        "active_units": freebuff_active,
-        "cooling_units": freebuff_cooling,
-        "total_units": freebuff_accounts.len(),
-        "accounts": freebuff_accounts,
-        "refreshed_at": now,
-        "models": freebuff_models
-    }));
-
-    let (freecode_healthy, freecode_unhealthy) = count_health(&freecode_proxies);
-    let freecode_strategy = normalize_routing_strategy(
-        &freecode_cfg.routing_strategy,
-        default_routing_strategy_for("freecode"),
-    );
-    let freecode_models: Vec<String> = all_models
-        .iter()
-        .filter(|m| m.owned_by == "freecode")
-        .map(|m| {
-            if m.id.contains('/') {
-                m.id.clone()
-            } else {
-                format!("fc/{}", m.id)
-            }
-        })
-        .collect();
-    let freecode_active = freecode_accounts
-        .iter()
-        .filter(|a| a.enabled && a.status == "ready")
-        .count();
-    let freecode_cooling = freecode_accounts
-        .iter()
-        .filter(|a| a.enabled && a.status == "cooling")
-        .count();
-
-    providers.push(json!({
-        "id": "freecode",
-        "name": "FreeCode",
-        "prefix": "fc",
-        "category": "oauth",
-        "is_custom": false,
-        "auth_type": "oauth",
-        "logo": "/providers/freecode.png",
-        "color": "#7C3AED",
-        "description": "FreeCode (freecode.sh) desktop upstream with OAuth device flow + DPoP, machine-identity registration, and Anthropic Messages inference.",
-        "config": freecode_cfg,
-        "selection_strategy": freecode_strategy,
-        "routing_strategy": freecode_strategy,
-        "routing_sticky_requests": freecode_cfg.routing_sticky_requests,
-        "quota_tracking": "per_account",
-        "quota_refresh_interval_sec": freecode_cfg.probe_interval_sec,
-        "proxy_test_interval_sec": settings.proxy_test_interval_sec,
-        "health_source": "tesie-core",
-        "healthy_proxies": freecode_healthy,
-        "unhealthy_proxies": freecode_unhealthy,
-        "active_units": freecode_active,
-        "cooling_units": freecode_cooling,
-        "total_units": freecode_accounts.len(),
-        "accounts": freecode_accounts,
-        "refreshed_at": now,
-        "models": freecode_models
-    }));
-
     // One IN(...) config query + the already-loaded pool, instead of a config
     // read and a full pool scan per custom provider.
     let cp_cfg_ids: Vec<String> = custom_providers.iter().map(|cp| cp.id.clone()).collect();
@@ -3791,7 +3230,7 @@ async fn update_provider_config(
     Path(id): Path<String>,
     Json(input): Json<UpdateProviderConfigInput>,
 ) -> std::result::Result<Json<Value>, Response> {
-    let custom_match = if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" && id != "freebuff" && id != "freecode" {
+    let custom_match = if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" {
         state
             .store
             .custom_providers()
@@ -3802,7 +3241,7 @@ async fn update_provider_config(
         None
     };
 
-    if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" && id != "freebuff" && id != "freecode" && custom_match.is_none() {
+    if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" && custom_match.is_none() {
         return Err(err_resp(TesieError::NotFound(format!(
             "provider '{id}' not found"
         ))));
@@ -3839,7 +3278,7 @@ async fn update_provider_config(
 async fn ensure_provider_exists(state: &AdminState, id: &str) -> std::result::Result<(), Response> {
     if matches!(
         id,
-        "opencode" | "antigravity" | "ovh" | "kilocode" | "openai" | "codex" | "freebuff" | "freecode"
+        "opencode" | "antigravity" | "ovh" | "kilocode" | "openai" | "codex"
     ) {
         return Ok(());
     }
@@ -3921,7 +3360,7 @@ async fn test_provider(
     State(state): State<AdminState>,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, Response> {
-    let custom_match = if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" && id != "freebuff" && id != "freecode" {
+    let custom_match = if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" {
         state
             .store
             .custom_providers()
@@ -3932,7 +3371,7 @@ async fn test_provider(
         None
     };
 
-    if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" && id != "freebuff" && id != "freecode" && custom_match.is_none() {
+    if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" && custom_match.is_none() {
         return Err(err_resp(TesieError::NotFound(format!(
             "provider '{id}' not found"
         ))));
@@ -4201,66 +3640,6 @@ async fn test_provider(
         })));
     }
 
-    if id == "freebuff" {
-        let accounts = state
-            .engine
-            .freebuff()
-            .list_accounts()
-            .await
-            .map_err(err_resp)?;
-        let ready_acc = accounts.iter().find(|a| a.enabled && a.status == "ready");
-        let Some(acc) = ready_acc else {
-            let msg = if accounts.is_empty() {
-                "No Freebuff accounts connected. Sign in with Freebuff OAuth or import an auth token first."
-            } else {
-                "All connected Freebuff accounts are disabled or currently cooling down."
-            };
-            return Ok(Json(json!({
-                "ok": false,
-                "provider_id": id,
-                "latency_ms": now_ms() - started,
-                "message": msg
-            })));
-        };
-
-        return Ok(Json(json!({
-            "ok": true,
-            "provider_id": id,
-            "latency_ms": (now_ms() - started).max(1),
-            "message": format!("Freebuff active ({} account(s) connected, ready: {})", accounts.len(), acc.name)
-        })));
-    }
-
-    if id == "freecode" {
-        let accounts = state
-            .engine
-            .freecode()
-            .list_accounts()
-            .await
-            .map_err(err_resp)?;
-        let ready_acc = accounts.iter().find(|a| a.enabled && a.status == "ready");
-        let Some(acc) = ready_acc else {
-            let msg = if accounts.is_empty() {
-                "No FreeCode accounts connected. Sign in with FreeCode device OAuth or import a desktop fcv3 credential first."
-            } else {
-                "All connected FreeCode accounts are disabled or currently cooling down."
-            };
-            return Ok(Json(json!({
-                "ok": false,
-                "provider_id": id,
-                "latency_ms": now_ms() - started,
-                "message": msg
-            })));
-        };
-
-        return Ok(Json(json!({
-            "ok": true,
-            "provider_id": id,
-            "latency_ms": (now_ms() - started).max(1),
-            "message": format!("FreeCode active ({} account(s) connected, ready: {})", accounts.len(), acc.name)
-        })));
-    }
-
     if let Some(cp) = custom_match {
         return match fetch_custom_provider_models(&cp, &state.mihomo, &cfg, &state.store).await {
             Ok(models) => {
@@ -4438,17 +3817,6 @@ async fn fetch_provider_models_handler(
                 "status": "ok",
                 "provider": "kilocode",
                 "name": "KiloCode",
-                "count": count,
-                "models": live,
-            })))
-        }
-        "freecode" => {
-            let live = state.engine.freecode().live_models(true).await;
-            let count = live.len();
-            Ok(Json(json!({
-                "status": "ok",
-                "provider": "freecode",
-                "name": "FreeCode",
                 "count": count,
                 "models": live,
             })))

@@ -129,11 +129,9 @@ impl ConnectionsRepo {
             && provider_id != "antigravity"
             && provider_id != "codex"
             && provider_id != "openai"
-            && provider_id != "freebuff"
-            && provider_id != "freecode"
         {
             return Err(TesieError::BadRequest(format!(
-                "unsupported provider_id {provider_id}; expected 'opencode', 'antigravity', 'codex', 'openai', 'freebuff', or 'freecode'"
+                "unsupported provider_id {provider_id}; expected 'opencode', 'antigravity', 'codex', or 'openai'"
             )));
         }
         let name = input.name.trim().to_string();

@@ -1117,37 +1117,18 @@ async fn warp_and_pool_excluding_warp_modes_resolve_dynamically() {
 }
 
 #[tokio::test]
-async fn custom_models_are_scoped_per_provider_and_adopt_the_legacy_freecode_list() {
+async fn custom_models_are_scoped_per_provider() {
     let dir = std::env::temp_dir().join(format!("tesie-custom-models-{}", now_ms()));
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("store.db");
 
-    {
-        let store = Store::connect_file(&db_path).await.unwrap();
-        // Legacy single-provider storage from the FreeCode-only release.
-        store
-            .settings()
-            .set_raw_entry("freecode_custom_models", r#"["Legacy-A","Legacy-B"]"#)
-            .await
-            .unwrap();
-    }
-
     let store = Store::connect_file(&db_path).await.unwrap();
-    let adopted = store
+    let ag = store
         .custom_models()
-        .list_for_provider("freecode")
+        .add("antigravity", "custom-a")
         .await
         .unwrap();
-    assert_eq!(adopted, vec!["Legacy-A", "Legacy-B"]);
-    assert!(
-        store
-            .settings()
-            .get_raw("freecode_custom_models")
-            .await
-            .unwrap()
-            .is_none(),
-        "legacy key should be consumed once"
-    );
+    assert_eq!(ag, vec!["custom-a"]);
 
     let ovh = store
         .custom_models()
@@ -1158,11 +1139,10 @@ async fn custom_models_are_scoped_per_provider_and_adopt_the_legacy_freecode_lis
     assert_eq!(
         store
             .custom_models()
-            .list_for_provider("freecode")
+            .list_for_provider("antigravity")
             .await
-            .unwrap()
-            .len(),
-        2,
+            .unwrap(),
+        vec!["custom-a"],
         "other providers keep their own list"
     );
 
@@ -1184,11 +1164,11 @@ async fn custom_models_are_scoped_per_provider_and_adopt_the_legacy_freecode_lis
     assert_eq!(
         store
             .custom_models()
-            .list_for_provider("freecode")
+            .list_for_provider("antigravity")
             .await
             .unwrap()
             .len(),
-        2
+        1
     );
 
     let _ = std::fs::remove_dir_all(&dir);

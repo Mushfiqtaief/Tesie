@@ -7,8 +7,7 @@ use serde_json::Value;
 use tesie_core::catalog::base_model_id;
 use tesie_core::{
     AntigravityQuotaSnapshot, ProviderKind, canonical_antigravity_model,
-    curated_models_for_provider, display_name_for_model, freebuff_model_metadata,
-    freecode_model_metadata,
+    curated_models_for_provider, display_name_for_model,
     is_excluded_antigravity_model_key, is_kilocode_anonymous_model_id, model_level_capabilities,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
@@ -310,18 +309,11 @@ pub struct ModelCatalogCache {
     live_free: Mutex<Option<(i64, Vec<OpenAiModelEntry>)>>,
     live_ovh: Mutex<Option<(i64, Vec<OpenAiModelEntry>)>>,
     live_kilocode: Mutex<Option<(i64, Vec<OpenAiModelEntry>)>>,
-    live_freecode: Mutex<Option<Vec<(String, String)>>>,
 }
 
 impl ModelCatalogCache {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn set_live_freecode(&self, models: Vec<(String, String)>) {
-        if let Ok(mut guard) = self.live_freecode.lock() {
-            *guard = Some(models);
-        }
     }
 
     pub async fn force_fetch_live_free(
@@ -728,149 +720,6 @@ impl ModelCatalogCache {
                         created: created_sec,
                         owned_by: "codex".to_string(),
                         display_name: m.name.to_string(),
-                        supported_levels,
-                        default_level,
-                        attachment,
-                        reasoning,
-                        modalities,
-                        tool_call,
-                        limit,
-                        context_length,
-                        max_output_tokens,
-                        is_overridden: false,
-                    });
-                }
-            }
-        }
-
-        // Include Freebuff models if freebuff provider is enabled
-        let freebuff_enabled = store
-            .provider_configs()
-            .get_or_default("freebuff")
-            .await
-            .map(|c| c.enabled)
-            .unwrap_or(true);
-
-        if freebuff_enabled {
-            for m in curated_models_for_provider(ProviderKind::Freebuff) {
-                if seen.insert(m.id.to_string()) {
-                    let (supported_levels, default_level) = model_level_capabilities(
-                        ProviderKind::Freebuff,
-                        m.id,
-                        None,
-                        None,
-                    );
-                    let meta = freebuff_model_metadata(m.id);
-                    let supports_vision = meta.map(|(_, v)| v).unwrap_or(false);
-                    let live_limit = meta.map(|(ctx, _)| ModelLimitInfo {
-                        context: Some(ctx as i64),
-                        input: None,
-                        output: None,
-                    });
-                    let live_modalities = if supports_vision {
-                        Some(vec!["text".to_string(), "image".to_string()])
-                    } else {
-                        Some(vec!["text".to_string()])
-                    };
-                    let reasoning_hint = Some(!supported_levels.is_empty());
-                    let (attachment, reasoning, modalities, tool_call) =
-                        infer_model_capabilities(
-                            m.id,
-                            Some(supports_vision),
-                            reasoning_hint,
-                            live_modalities,
-                            None,
-                        );
-                    let (limit, context_length, max_output_tokens) =
-                        infer_model_limits(m.id, live_limit);
-                    out.push(OpenAiModelEntry {
-                        id: m.id.to_string(),
-                        object: "model",
-                        created: created_sec,
-                        owned_by: "freebuff".to_string(),
-                        display_name: m.name.to_string(),
-                        supported_levels,
-                        default_level,
-                        attachment,
-                        reasoning,
-                        modalities,
-                        tool_call,
-                        limit,
-                        context_length,
-                        max_output_tokens,
-                        is_overridden: false,
-                    });
-                }
-            }
-        }
-
-        // Include Freecode models (live funded-models catalog when available, plus custom IDs).
-        let freecode_enabled = store
-            .provider_configs()
-            .get_or_default("freecode")
-            .await
-            .map(|c| c.enabled)
-            .unwrap_or(true);
-
-        if freecode_enabled {
-            let live = self
-                .live_freecode
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .filter(|list| !list.is_empty());
-            let mut source: Vec<(String, String)> = match live {
-                Some(list) => list,
-                None => curated_models_for_provider(ProviderKind::Freecode)
-                    .iter()
-                    .map(|m| (m.id.to_string(), m.name.to_string()))
-                    .collect(),
-            };
-            if let Ok(custom) = store.custom_models().list_for_provider("freecode").await {
-                for id in custom {
-                    if !source.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&id)) {
-                        source.push((id.clone(), id));
-                    }
-                }
-            }
-
-            for (model_id, label) in source {
-                if seen.insert(model_id.clone()) {
-                    let (supported_levels, default_level) = model_level_capabilities(
-                        ProviderKind::Freecode,
-                        &model_id,
-                        None,
-                        None,
-                    );
-                    let meta = freecode_model_metadata(&model_id);
-                    let supports_vision = meta.map(|(_, v)| v).unwrap_or(false);
-                    let live_limit = meta.map(|(ctx, _)| ModelLimitInfo {
-                        context: Some(ctx as i64),
-                        input: None,
-                        output: None,
-                    });
-                    let live_modalities = if supports_vision {
-                        Some(vec!["text".to_string(), "image".to_string()])
-                    } else {
-                        Some(vec!["text".to_string()])
-                    };
-                    let reasoning_hint = Some(!supported_levels.is_empty());
-                    let (attachment, reasoning, modalities, tool_call) =
-                        infer_model_capabilities(
-                            &model_id,
-                            Some(supports_vision),
-                            reasoning_hint,
-                            live_modalities,
-                            None,
-                        );
-                    let (limit, context_length, max_output_tokens) =
-                        infer_model_limits(&model_id, live_limit);
-                    out.push(OpenAiModelEntry {
-                        id: model_id,
-                        object: "model",
-                        created: created_sec,
-                        owned_by: "freecode".to_string(),
-                        display_name: label,
                         supported_levels,
                         default_level,
                         attachment,

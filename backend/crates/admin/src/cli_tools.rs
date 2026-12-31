@@ -389,8 +389,6 @@ fn opencode_spec_for_entry(entry: &OpenAiModelEntry) -> String {
         "ovh" => "ovh",
         "kilocode" => "kilocode",
         "codex" => "cx",
-        "freebuff" => "fb",
-        "freecode" => "fc",
         "openai" => "oa",
         _ => "oc",
     };
@@ -703,8 +701,6 @@ pub async fn apply_opencode_settings(
     Json(input): Json<ApplyOpenCodeInput>,
 ) -> std::result::Result<Json<Value>, Response> {
     let key = resolve_cli_api_key(&state.store, input.api_key.as_deref()).await;
-    let fc_live = state.engine.freecode().live_models(false).await;
-    state.catalog.set_live_freecode(fc_live);
     let catalog_models = state
         .catalog
         .list_models(
