@@ -1,0 +1,234 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use concord_common::Address;
+use concord_common::dial::{POOL_DIALS, enter_dial};
+use concord_config::proxy::TlsOpts;
+use concord_quic::{ObfsSpec, transport_config};
+use concord_transport::XhttpReuse;
+use concord_transport::{QuicDialFn, current_dial_scope};
+
+use crate::ctx::{BuildCtx, BuildError};
+use crate::node::Egress;
+use crate::quic::{LinkTransport, QuicLink, quic_crypto};
+use crate::tlsmap::{TlsSpec, tls_options};
+
+pub(super) fn dial(
+    egress: &Egress,
+    tls: &TlsOpts,
+    (server, port): (&str, u16),
+    ctx: &BuildCtx,
+    reuse: Option<&XhttpReuse>,
+) -> Result<QuicDialFn, BuildError> {
+    if !tls.enabled {
+        return Err(BuildError::unavailable("xhttp HTTP/3 requires TLS"));
+    }
+    if tls.shadow_tls.is_some() {
+        return Err(BuildError::unavailable(
+            "xhttp HTTP/3 does not support ShadowTLS",
+        ));
+    }
+    if tls.jls.is_some() {
+        return Err(BuildError::unavailable("xhttp HTTP/3 does not support JLS"));
+    }
+    if tls.is_reality() {
+        return Err(BuildError::unavailable(
+            "xhttp HTTP/3 does not support REALITY",
+        ));
+    }
+    let sni = tls.server_name_or(server).to_string();
+    let options = tls_options(
+        tls,
+        TlsSpec {
+            sni: sni.clone(),
+            alpn: vec!["h3".into()],
+        },
+        ctx,
+        true,
+    )?;
+    let link = Arc::new(QuicLink {
+        egress: egress.clone(),
+        server: Address::new(server, port),
+        server_name: Some(sni),
+        crypto: quic_crypto(&options, ctx.trust.clone(), &["h3"])?,
+        transport: {
+            let mut transport = transport(reuse)?;
+            concord_quic::limit_windows(&mut transport, ctx.quic_windows);
+            LinkTransport::Fixed(Arc::new(transport))
+        },
+        obfs: ObfsSpec::None,
+        hop: None,
+        tasks: ctx.tasks.clone(),
+    });
+    Ok(Arc::new(move || {
+        let link = link.clone();
+        Box::pin(async move {
+            let chain = enter_dial(&POOL_DIALS, link.egress.name())?;
+            let scope = current_dial_scope().unwrap_or_default();
+            let cx = scope.cx()?;
+            POOL_DIALS
+                .scope(chain, async {
+                    let conn = Arc::new(link.connect_any(&cx).await?);
+                    Ok((conn.conn.clone(), conn as Arc<dyn Send + Sync>))
+                })
+                .await
+        })
+    }))
+}
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
+
+fn transport(reuse: Option<&XhttpReuse>) -> Result<quinn::TransportConfig, BuildError> {
+    let idle = IDLE_TIMEOUT
+        .try_into()
+        .map_err(|err| BuildError::invalid(format!("xhttp idle timeout: {err}")))?;
+    let mut transport = transport_config();
+    transport
+        .max_concurrent_bidi_streams(0u32.into())
+        .max_idle_timeout(Some(idle))
+        .keep_alive_interval(keep_alive(reuse))
+        .datagram_receive_buffer_size(None);
+    Ok(transport)
+}
+
+fn keep_alive(reuse: Option<&XhttpReuse>) -> Option<Duration> {
+    XhttpReuse::keep_alive(reuse, KEEP_ALIVE).map(|period| period.min(IDLE_TIMEOUT / 2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concord_common::{BoxStream, CoreError, DialCx, Initiator, NodeDialer, PacketSession};
+    use concord_config::{Capabilities, parse_proxy};
+    use serde_json::{Value, json};
+
+    fn outbound(extra: Value) -> Result<Arc<dyn concord_common::Outbound>, BuildError> {
+        let mut value = json!({"name": "h3", "type": "vless", "server": "127.0.0.1", "port": 443,
+            "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "tls": true, "network": "xhttp", "alpn": ["h3"],
+            "xhttp-opts": {"path": "/xh"}});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let def = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
+        crate::build::build_usable(
+            &def,
+            &BuildCtx::new(
+                concord_tls::TrustStore::new(b"", vec![]),
+                crate::testing::test_tasks(),
+            ),
+        )
+    }
+
+    #[test]
+    fn xhttp_h3_requires_tls_and_rejects_reality() {
+        assert!(outbound(json!({})).is_ok());
+        assert!(
+            outbound(json!({"shadow-tls-opts": {"password": "pw", "version": 3}}))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("HTTP/3 does not support ShadowTLS")
+        );
+        assert!(
+            outbound(json!({"jls-opts": {"username": "name", "password": "secret"}}))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("HTTP/3 does not support JLS")
+        );
+        assert!(
+            outbound(json!({"tls": false}))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("requires TLS")
+        );
+        assert!(outbound(json!({"client-fingerprint": "chrome", "reality-opts": {"public-key": "A".repeat(43)}})).err().unwrap().to_string().contains("HTTP/3 does not support REALITY"));
+    }
+
+    #[test]
+    fn xhttp_h3_keep_alive_matches_reference() {
+        for (period, seconds) in [(0, Some(10)), (37, Some(37)), (400, Some(150)), (-1, None)] {
+            let reuse = XhttpReuse {
+                h_keep_alive_period: period,
+                ..Default::default()
+            };
+            assert_eq!(keep_alive(Some(&reuse)), seconds.map(Duration::from_secs));
+        }
+    }
+
+    #[tokio::test]
+    async fn xhttp_h3_wire_disables_server_bidi_and_datagrams() {
+        use concord_config::proxy::CommonOpts;
+        use futures_util::FutureExt;
+        let (endpoint, port) = crate::testing::quic_server(b"h3", |socket| socket);
+        let ctx = BuildCtx::new(
+            concord_tls::TrustStore::new(b"", vec![]),
+            crate::testing::test_tasks(),
+        );
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, Initiator::Proxy, None);
+        let scope = concord_transport::DialScope::from_cx(&cx);
+        let dial = dial(
+            &Egress::new("h3", &CommonOpts::default()),
+            &TlsOpts {
+                enabled: true,
+                skip_cert_verify: true,
+                server_name: "localhost".into(),
+                ..Default::default()
+            },
+            ("127.0.0.1", port),
+            &ctx,
+            None,
+        )
+        .unwrap();
+        let (client, server) = tokio::join!(scope.scoped(dial()), async {
+            endpoint.accept().await.unwrap().await.unwrap()
+        });
+        let (conn, _guard) = client.unwrap();
+        assert_eq!(server.max_datagram_size(), None);
+        assert!(server.open_bi().now_or_never().is_none());
+        conn.close(0u32.into(), b"done");
+    }
+
+    struct Hop;
+
+    #[async_trait::async_trait]
+    impl NodeDialer for Hop {
+        async fn dial_via(
+            &self,
+            _: &str,
+            _: &DialCx<'_>,
+            _: &Address,
+        ) -> std::io::Result<BoxStream> {
+            panic!("HTTP/3 must dial UDP");
+        }
+
+        async fn associate_via(
+            &self,
+            name: &str,
+            _: &DialCx<'_>,
+            _: &Address,
+        ) -> std::io::Result<Arc<dyn PacketSession>> {
+            Err(CoreError::UnknownNode(name.to_owned()).into())
+        }
+    }
+
+    #[tokio::test]
+    async fn xhttp_h3_dialer_proxy_uses_a_udp_association() {
+        let outbound = outbound(json!({"dialer-proxy": "udp-hop"})).unwrap();
+        let env = crate::testing::test_env_with(Arc::new(Hop));
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let err = outbound
+            .connect(&cx, &Address::new("example.com", 80))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(CoreError::of(&err), Some(CoreError::UnknownNode(name)) if name == "udp-hop"),
+            "{err}"
+        );
+    }
+}

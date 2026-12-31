@@ -14,21 +14,19 @@ COPY frontend/ ./
 RUN bun run build
 
 # ---------------------------------------------------------------------------
-# Stage 2 — TesieCore (the mihomo-based proxy engine)
-# Cross-compiled with Go's native cross-compiler, CGO disabled, so this also
-# runs on BUILDPLATFORM rather than under emulation.
+# Stage 2 — TesieCore (the Concord Rust proxy engine)
 # ---------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS core
-ARG TARGETOS
-ARG TARGETARCH
-WORKDIR /src/mihomo
-COPY mihomo/go.mod mihomo/go.sum ./
-RUN --mount=type=cache,target=/go/pkg/mod go mod download
-COPY mihomo/ ./
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
-    go build -trimpath -ldflags="-s -w" -o /out/tesie-core .
+FROM rust:1-slim-bookworm AS core
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake clang libclang-dev nasm ninja-build pkg-config git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src/concord
+COPY concord/ ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/concord/target,sharing=locked \
+    cargo build --release -p tesie-core --bin tesie-core \
+ && mkdir -p /out \
+ && cp target/release/tesie-core /out/tesie-core
 
 # ---------------------------------------------------------------------------
 # Stage 3 — Rust gateway

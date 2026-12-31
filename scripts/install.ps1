@@ -26,7 +26,7 @@ $StageDir = Join-Path $TempRoot "stage"
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "bin"), (Join-Path $StageDir "www") | Out-Null
 
 function Build-FromSource([string]$SrcRoot) {
-    foreach ($cmd in @("go", "cargo")) {
+    foreach ($cmd in @("cargo")) {
         if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) {
             throw "Required build tool '$cmd' was not found on PATH."
         }
@@ -44,15 +44,14 @@ function Build-FromSource([string]$SrcRoot) {
     $previousEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        Write-Step "Building TesieCore (Go network engine)..."
-        Push-Location (Join-Path $SrcRoot "mihomo")
+        Write-Step "Building TesieCore (lean Concord Rust proxy engine)..."
+        Push-Location (Join-Path $SrcRoot "concord")
         try {
-            $env:CGO_ENABLED = "0"
-            go build -trimpath -ldflags="-s -w" -o (Join-Path $StageDir "bin\tesie-core.exe") .
-            if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+            cargo build --release -p tesie-core --bin tesie-core
+            if ($LASTEXITCODE -ne 0) { throw "cargo build tesie-core failed" }
+            Copy-Item -Force "target\release\tesie-core.exe" (Join-Path $StageDir "bin\tesie-core.exe")
         } finally {
             Pop-Location
-            Remove-Item Env:\CGO_ENABLED -ErrorAction SilentlyContinue
         }
 
         Write-Step "Building Tesie dashboard SPA..."
@@ -156,7 +155,7 @@ try {
     }
 
     if (-not $Downloaded) {
-        if ((Test-Path "backend\Cargo.toml") -and (Test-Path "mihomo\go.mod")) {
+        if ((Test-Path "backend\Cargo.toml") -and (Test-Path "concord\Cargo.toml")) {
             Build-FromSource (Get-Location).Path
         } elseif ($Repo -ne "OWNER/Tesie") {
             if (-not (Get-Command git -ErrorAction SilentlyContinue)) {

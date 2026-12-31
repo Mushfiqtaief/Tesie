@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tesie_core::catalog::strip_thinking_suffix;
 use tesie_core::{
-    normalize_routing_strategy, CustomProvider, ProviderConfig, ProxyNode, Result, TesRouteError,
+    normalize_routing_strategy, CustomProvider, ProviderConfig, ProxyNode, Result, TesieError,
     UsageLogInput, WireFormat,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
@@ -280,7 +280,7 @@ impl CustomProviderEngine {
         effort: Option<String>,
     ) -> Result<ProviderStreamResponse> {
         if !cp.enabled {
-            return Err(TesRouteError::BadRequest(format!(
+            return Err(TesieError::BadRequest(format!(
                 "custom provider '{}' is currently disabled",
                 cp.name
             )));
@@ -292,7 +292,7 @@ impl CustomProviderEngine {
             .get_or_default(&cp.id)
             .await?;
         if !cfg.enabled {
-            return Err(TesRouteError::BadRequest(format!(
+            return Err(TesieError::BadRequest(format!(
                 "provider '{}' is currently disabled in Provider Settings",
                 cp.name
             )));
@@ -363,7 +363,7 @@ impl CustomProviderEngine {
             .collect();
 
         if healthy_proxies.is_empty() {
-            return Err(TesRouteError::ProxyRelay(format!(
+            return Err(TesieError::ProxyRelay(format!(
                 "No healthy proxy available for custom provider '{}'",
                 cp.name
             )));
@@ -474,7 +474,7 @@ impl CustomProviderEngine {
             let status = resp.status().as_u16();
             if status == 502
                 && resp.headers().get("x-tesie-proxy-used").is_none()
-                && resp.headers().get("x-tesroute-proxy-used").is_none()
+                && resp.headers().get("x-tesie-proxy-used").is_none()
             {
                 let err_txt = resp.text().await.unwrap_or_default();
                 attempt_legs.push(CustomAttemptLeg {
@@ -584,19 +584,19 @@ impl CustomProviderEngine {
             last_error = Some(format!("HTTP {status}: {}", err_txt.chars().take(400).collect::<String>()));
 
             if tesie_core::is_context_length_error(status, &err_txt) {
-                return Err(TesRouteError::ContextLengthExceeded(
+                return Err(TesieError::ContextLengthExceeded(
                     tesie_core::extract_clean_context_message(&err_txt),
                 ));
             }
 
             if matches!(status, 400 | 422) {
-                return Err(TesRouteError::BadRequest(
+                return Err(TesieError::BadRequest(
                     tesie_core::extract_clean_context_message(&err_txt),
                 ));
             }
         }
 
-        Err(TesRouteError::ProxyRelay(last_error.unwrap_or_else(|| {
+        Err(TesieError::ProxyRelay(last_error.unwrap_or_else(|| {
             format!("all keys/routes failed for custom provider '{}'", cp.name)
         })))
     }
@@ -843,7 +843,7 @@ impl CustomProviderEngine {
                             .await;
                     }
                     if let Some(msg) = st.abort_error.take() {
-                        return Some((Err(TesRouteError::ProxyRelay(msg)), st));
+                        return Some((Err(TesieError::ProxyRelay(msg)), st));
                     }
                     return None;
                 }
@@ -920,7 +920,7 @@ impl CustomProviderEngine {
 pub fn build_custom_endpoint_url(base_url: &str, target: WireFormat) -> Result<String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let parsed = Url::parse(trimmed)
-        .map_err(|e| TesRouteError::BadRequest(format!("invalid custom base_url: {e}")))?;
+        .map_err(|e| TesieError::BadRequest(format!("invalid custom base_url: {e}")))?;
     let path = parsed.path().trim_end_matches('/');
 
     let url = match target {
@@ -960,7 +960,7 @@ pub fn build_custom_endpoint_url(base_url: &str, target: WireFormat) -> Result<S
 pub fn build_custom_models_url(base_url: &str) -> Result<String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let parsed = Url::parse(trimmed)
-        .map_err(|e| TesRouteError::BadRequest(format!("invalid custom base_url: {e}")))?;
+        .map_err(|e| TesieError::BadRequest(format!("invalid custom base_url: {e}")))?;
     let mut base = trimmed.to_string();
     for suffix in ["/chat/completions", "/responses", "/messages"] {
         if let Some(stripped) = base.strip_suffix(suffix) {
@@ -1031,7 +1031,7 @@ pub async fn fetch_custom_provider_models(
         let text = resp.text().await.unwrap_or_default();
         if status.is_success() {
             success = Some(serde_json::from_str(&text).map_err(|e| {
-                TesRouteError::ProxyRelay(format!("invalid /models JSON response: {e}"))
+                TesieError::ProxyRelay(format!("invalid /models JSON response: {e}"))
             })?);
             break;
         }
@@ -1042,7 +1042,7 @@ pub async fn fetch_custom_provider_models(
         Some(val) => val,
         None => {
             let (status, text) = last_failure.unwrap_or((0, String::new()));
-            return Err(TesRouteError::ProxyRelay(format!(
+            return Err(TesieError::ProxyRelay(format!(
                 "upstream /models returned HTTP {status}: {}",
                 text.chars().take(280).collect::<String>()
             )));

@@ -5,7 +5,7 @@ use bytes::Bytes;
 use chrono::{TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use tesie_core::{Result, TesRouteError, WireFormat};
+use tesie_core::{Result, TesieError, WireFormat};
 
 use crate::opencode::session::upstream_now_ms;
 
@@ -1202,10 +1202,10 @@ pub fn encode_opencode_body(body: &Value, target_format: WireFormat) -> Result<B
             }
             first = false;
             serde_json::to_writer(&mut buf, key)
-                .map_err(|e| TesRouteError::Internal(format!("serialize key {key}: {e}")))?;
+                .map_err(|e| TesieError::Internal(format!("serialize key {key}: {e}")))?;
             buf.push(b':');
             serde_json::to_writer(&mut buf, val)
-                .map_err(|e| TesRouteError::Internal(format!("serialize value {key}: {e}")))?;
+                .map_err(|e| TesieError::Internal(format!("serialize value {key}: {e}")))?;
             Ok(())
         };
 
@@ -1228,7 +1228,7 @@ pub fn encode_opencode_body(body: &Value, target_format: WireFormat) -> Result<B
     }
 
     let vec = serde_json::to_vec(body)
-        .map_err(|e| TesRouteError::Internal(format!("serialize upstream body: {e}")))?;
+        .map_err(|e| TesieError::Internal(format!("serialize upstream body: {e}")))?;
     Ok(Bytes::from(vec))
 }
 

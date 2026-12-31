@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
-use tesie_core::{CustomProvider, Result, TesRouteError};
+use tesie_core::{CustomProvider, Result, TesieError};
 use url::Url;
 
 use crate::provider_configs::ProviderConfigsRepo;
@@ -149,13 +149,13 @@ impl CustomProvidersRepo {
     pub async fn create(&self, input: CreateCustomProviderInput) -> Result<CustomProvider> {
         let name = input.name.trim().to_string();
         if name.is_empty() {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "custom provider name cannot be empty".into(),
             ));
         }
         let prefix = validate_prefix(&input.prefix)?;
         if self.get_by_prefix(&prefix).await?.is_some() {
-            return Err(TesRouteError::Conflict(format!(
+            return Err(TesieError::Conflict(format!(
                 "prefix '{prefix}' is already in use by another custom provider"
             )));
         }
@@ -213,7 +213,7 @@ impl CustomProvidersRepo {
 
         self.get(&id)
             .await?
-            .ok_or_else(|| TesRouteError::Store("created custom provider missing".into()))
+            .ok_or_else(|| TesieError::Store("created custom provider missing".into()))
     }
 
     pub async fn insert_or_replace_raw(&self, cp: CustomProvider) -> Result<()> {
@@ -266,13 +266,13 @@ impl CustomProvidersRepo {
         let current = self
             .get(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("custom provider {id} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("custom provider {id} not found")))?;
 
         let name = match input.name {
             Some(n) => {
                 let clean = n.trim().to_string();
                 if clean.is_empty() {
-                    return Err(TesRouteError::BadRequest(
+                    return Err(TesieError::BadRequest(
                         "custom provider name cannot be empty".into(),
                     ));
                 }
@@ -287,7 +287,7 @@ impl CustomProvidersRepo {
                 if let Some(other) = self.get_by_prefix(&clean).await?
                     && other.id != id
                 {
-                    return Err(TesRouteError::Conflict(format!(
+                    return Err(TesieError::Conflict(format!(
                         "prefix '{clean}' is already in use"
                     )));
                 }
@@ -348,7 +348,7 @@ impl CustomProvidersRepo {
 
         self.get(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("custom provider {id} not found")))
+            .ok_or_else(|| TesieError::NotFound(format!("custom provider {id} not found")))
     }
 
     pub async fn delete(&self, id: &str) -> Result<()> {
@@ -358,7 +358,7 @@ impl CustomProvidersRepo {
             .await
             .map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
-            return Err(TesRouteError::NotFound(format!(
+            return Err(TesieError::NotFound(format!(
                 "custom provider {id} not found"
             )));
         }
@@ -372,26 +372,26 @@ impl CustomProvidersRepo {
 pub fn validate_prefix(raw: &str) -> Result<String> {
     let clean = raw.trim().to_ascii_lowercase();
     if clean.is_empty() || clean.len() > 24 {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "prefix must be 1..24 characters (lowercase letters, digits, '-' or '_')".into(),
         ));
     }
     if RESERVED_PREFIXES.contains(&clean.as_str()) {
-        return Err(TesRouteError::BadRequest(format!(
+        return Err(TesieError::BadRequest(format!(
             "prefix '{clean}' is reserved"
         )));
     }
     let mut chars = clean.chars();
     let Some(first) = chars.next() else {
-        return Err(TesRouteError::BadRequest("prefix cannot be empty".into()));
+        return Err(TesieError::BadRequest("prefix cannot be empty".into()));
     };
     if !first.is_ascii_alphanumeric() {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "prefix must start with an alphanumeric character".into(),
         ));
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "prefix can only contain lowercase letters, digits, '-' or '_'".into(),
         ));
     }
@@ -401,14 +401,14 @@ pub fn validate_prefix(raw: &str) -> Result<String> {
 pub fn validate_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/').to_string();
     let parsed = Url::parse(&trimmed)
-        .map_err(|e| TesRouteError::BadRequest(format!("invalid base_url '{raw}': {e}")))?;
+        .map_err(|e| TesieError::BadRequest(format!("invalid base_url '{raw}': {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "base_url must use http:// or https://".into(),
         ));
     }
     if parsed.host_str().is_none() {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "base_url must contain a valid hostname".into(),
         ));
     }

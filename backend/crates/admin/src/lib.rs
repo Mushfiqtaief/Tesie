@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tesie_core::{
     compress_text_detailed, default_routing_strategy_for, normalize_routing_strategy,
     style_prompt_for, ApiKeyRecord, CustomProvider, IpQuotaStatus, ProviderConnection, ProxyNode,
-    TesRouteError, TokenSaverConfig,
+    TesieError, TokenSaverConfig,
 };
 use tesie_providers::{
     discover_favicon_data_uri, fetch_custom_provider_models, ModelCatalogCache, OpenCodeEngine,
@@ -650,8 +650,8 @@ async fn update_system_autostart(
         system::set_autostart_enabled(enabled_flag, &daemon_exe_for_set)
     })
     .await
-    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
-    .map_err(|msg| err_resp(TesRouteError::Internal(msg)))?;
+    .map_err(|e| err_resp(TesieError::Internal(e.to_string())))?
+    .map_err(|msg| err_resp(TesieError::Internal(msg)))?;
     Ok(Json(json!({
         "auto_start_enabled": enabled,
         "daemon_path": daemon_exe.to_string_lossy(),
@@ -946,12 +946,12 @@ async fn create_proxy(
         .filter(|s| !s.is_empty())
     {
         let val: Value = serde_json::from_str(raw_json).map_err(|e| {
-            err_resp(TesRouteError::BadRequest(format!(
+            err_resp(TesieError::BadRequest(format!(
                 "invalid raw_outbound_json: {e}"
             )))
         })?;
         if !val.is_object() {
-            return Err(err_resp(TesRouteError::BadRequest(
+            return Err(err_resp(TesieError::BadRequest(
                 "raw_outbound_json must be a JSON object".into(),
             )));
         }
@@ -1182,7 +1182,7 @@ async fn test_single_proxy(
         .get_proxy(&id)
         .await
         .map_err(err_resp)?
-        .ok_or_else(|| err_resp(TesRouteError::NotFound(format!("proxy {id} not found"))))?;
+        .ok_or_else(|| err_resp(TesieError::NotFound(format!("proxy {id} not found"))))?;
 
     let effective_url = if let Some(u) = q.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(u.to_string())
@@ -1209,10 +1209,10 @@ async fn test_single_proxy(
                 .mihomo
                 .test_proxy_delay(&node.name, effective_url.as_deref(), 5000)
                 .await
-                .map_err(|e| err_resp(TesRouteError::ProxyRelay(format!("Proxy '{}' check failed: {e}", node.name))))?
+                .map_err(|e| err_resp(TesieError::ProxyRelay(format!("Proxy '{}' check failed: {e}", node.name))))?
         }
         Err(err) => {
-            return Err(err_resp(TesRouteError::ProxyRelay(format!(
+            return Err(err_resp(TesieError::ProxyRelay(format!(
                 "Proxy '{}' check failed: {err}",
                 node.name
             ))));
@@ -1286,7 +1286,7 @@ async fn probe_single_proxy(
             .get_proxy(&id)
             .await
             .map_err(err_resp)?
-            .ok_or_else(|| err_resp(TesRouteError::NotFound(format!("proxy {id} not found"))))?;
+            .ok_or_else(|| err_resp(TesieError::NotFound(format!("proxy {id} not found"))))?;
 
         let probe = state
             .mihomo
@@ -1564,7 +1564,7 @@ async fn poll_antigravity_oauth(
     Path(oauth_state): Path<String>,
 ) -> std::result::Result<Json<Value>, Response> {
     let Some(status) = state.engine.antigravity().poll_oauth(&oauth_state) else {
-        return Err(err_resp(TesRouteError::NotFound(
+        return Err(err_resp(TesieError::NotFound(
             "OAuth state not found or expired".into(),
         )));
     };
@@ -1700,7 +1700,7 @@ async fn poll_codex_oauth(
     Path(oauth_state): Path<String>,
 ) -> std::result::Result<Json<Value>, Response> {
     let Some(status) = state.engine.codex().poll_oauth(&oauth_state) else {
-        return Err(err_resp(TesRouteError::NotFound(
+        return Err(err_resp(TesieError::NotFound(
             "OAuth state not found or expired".into(),
         )));
     };
@@ -1846,7 +1846,7 @@ async fn poll_freebuff_oauth(
     Path(oauth_state): Path<String>,
 ) -> std::result::Result<Json<Value>, Response> {
     let Some(status) = state.engine.freebuff().poll_oauth(&oauth_state) else {
-        return Err(err_resp(TesRouteError::NotFound(
+        return Err(err_resp(TesieError::NotFound(
             "OAuth state not found or expired".into(),
         )));
     };
@@ -1957,7 +1957,7 @@ async fn poll_freecode_oauth(
     Path(oauth_state): Path<String>,
 ) -> std::result::Result<Json<Value>, Response> {
     let Some(status) = state.engine.freecode().poll_oauth(&oauth_state) else {
-        return Err(err_resp(TesRouteError::NotFound(
+        return Err(err_resp(TesieError::NotFound(
             "OAuth state not found or expired".into(),
         )));
     };
@@ -2038,7 +2038,7 @@ struct CustomModelInput {
 fn builtin_provider_id(id: &str) -> std::result::Result<String, Response> {
     match tesie_core::ProviderKind::from_id(id) {
         Some(provider) => Ok(provider.id().to_string()),
-        None => Err(err_resp(TesRouteError::BadRequest(format!(
+        None => Err(err_resp(TesieError::BadRequest(format!(
             "custom models are only supported for built-in providers, got '{id}'"
         )))),
     }
@@ -3803,7 +3803,7 @@ async fn update_provider_config(
     };
 
     if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" && id != "freebuff" && id != "freecode" && custom_match.is_none() {
-        return Err(err_resp(TesRouteError::NotFound(format!(
+        return Err(err_resp(TesieError::NotFound(format!(
             "provider '{id}' not found"
         ))));
     }
@@ -3850,7 +3850,7 @@ async fn ensure_provider_exists(state: &AdminState, id: &str) -> std::result::Re
         .await
         .map_err(err_resp)?;
     if custom_match.is_none() {
-        return Err(err_resp(TesRouteError::NotFound(format!(
+        return Err(err_resp(TesieError::NotFound(format!(
             "provider '{id}' not found"
         ))));
     }
@@ -3933,7 +3933,7 @@ async fn test_provider(
     };
 
     if id != "opencode" && id != "antigravity" && id != "ovh" && id != "kilocode" && id != "openai" && id != "codex" && id != "freebuff" && id != "freecode" && custom_match.is_none() {
-        return Err(err_resp(TesRouteError::NotFound(format!(
+        return Err(err_resp(TesieError::NotFound(format!(
             "provider '{id}' not found"
         ))));
     }
@@ -4498,7 +4498,7 @@ async fn fetch_provider_models_handler(
                     "custom_provider": updated,
                 })))
             } else {
-                Err(err_resp(TesRouteError::NotFound(format!(
+                Err(err_resp(TesieError::NotFound(format!(
                     "provider '{id}' not found or does not support dynamic catalog fetch"
                 ))))
             }
@@ -4740,7 +4740,7 @@ async fn update_custom_provider(
         .get(&id)
         .await
         .map_err(err_resp)?
-        .ok_or_else(|| err_resp(TesRouteError::NotFound(format!("custom provider '{id}' not found"))))?;
+        .ok_or_else(|| err_resp(TesieError::NotFound(format!("custom provider '{id}' not found"))))?;
 
     if let Some(Some(ref url)) = input.favicon_url
         && url.starts_with("/api/custom-providers/")
@@ -4808,7 +4808,7 @@ async fn refresh_custom_provider_favicon(
         .get(&id)
         .await
         .map_err(err_resp)?
-        .ok_or_else(|| err_resp(TesRouteError::NotFound(format!("custom provider '{id}' not found"))))?;
+        .ok_or_else(|| err_resp(TesieError::NotFound(format!("custom provider '{id}' not found"))))?;
     let icon = discover_favicon_data_uri(&existing.base_url).await;
     let updated = if let Some(ref data_uri) = icon {
         state
@@ -4849,7 +4849,7 @@ async fn fetch_custom_provider_models_handler(
         .get(&id)
         .await
         .map_err(err_resp)?
-        .ok_or_else(|| err_resp(TesRouteError::NotFound(format!("custom provider '{id}' not found"))))?;
+        .ok_or_else(|| err_resp(TesieError::NotFound(format!("custom provider '{id}' not found"))))?;
     let cfg = state
         .store
         .provider_configs()
@@ -5203,7 +5203,7 @@ async fn factory_reset_maintenance(
     Json(body): Json<FactoryResetInput>,
 ) -> std::result::Result<Json<Value>, Response> {
     if body.confirm != "RESET" {
-        return Err(err_resp(TesRouteError::BadRequest(
+        return Err(err_resp(TesieError::BadRequest(
             "factory reset requires confirm = \"RESET\"".to_string(),
         )));
     }
@@ -6199,7 +6199,7 @@ async fn apply_update(
         Ok(())
     })
     .await
-    .map_err(|e| err_resp(TesRouteError::Internal(format!("extract task panicked: {e}"))))?;
+    .map_err(|e| err_resp(TesieError::Internal(format!("extract task panicked: {e}"))))?;
 
     if let Err(err_msg) = extract_res {
         let _ = std::fs::remove_dir_all(&temp_root);
@@ -6529,14 +6529,14 @@ abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789  tesie-linux-x6
     }
 }
 
-fn err_resp(err: TesRouteError) -> Response {
+fn err_resp(err: TesieError) -> Response {
     let status = match &err {
-        TesRouteError::BadRequest(_) => StatusCode::BAD_REQUEST,
-        TesRouteError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-        TesRouteError::ModelQuotaExhausted(_) => StatusCode::FORBIDDEN,
-        TesRouteError::NotFound(_) => StatusCode::NOT_FOUND,
-        TesRouteError::Conflict(_) => StatusCode::CONFLICT,
-        TesRouteError::ProxyRelay(_) => StatusCode::BAD_GATEWAY,
+        TesieError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        TesieError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+        TesieError::ModelQuotaExhausted(_) => StatusCode::FORBIDDEN,
+        TesieError::NotFound(_) => StatusCode::NOT_FOUND,
+        TesieError::Conflict(_) => StatusCode::CONFLICT,
+        TesieError::ProxyRelay(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(json!({ "error": err.to_string() }))).into_response()

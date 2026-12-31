@@ -8,7 +8,7 @@ use rand::seq::SliceRandom;
 use serde_json::{json, Value};
 use tesie_core::{
     display_name_for_model, normalize_routing_strategy, IpCandidate, ParsedModel, ProviderKind,
-    Result, TesRouteError, UsageLogInput, WireFormat,
+    Result, TesieError, UsageLogInput, WireFormat,
 };
 use tesie_proxy::unlimited::{is_quota_wall, shared_hop_guard};
 use tesie_proxy::{MihomoController, RelayRequest};
@@ -158,7 +158,7 @@ impl AnonymousEngine {
             .get_or_default(self.spec.provider_id)
             .await?;
         if !cfg.enabled {
-            return Err(TesRouteError::BadRequest(format!(
+            return Err(TesieError::BadRequest(format!(
                 "provider '{}' is currently disabled in Provider Settings",
                 self.spec.provider_id
             )));
@@ -225,7 +225,7 @@ impl AnonymousEngine {
         let model_label =
             display_name_for_model(self.spec.provider_kind, &parsed.model_id);
         if candidates.is_empty() {
-            return Err(TesRouteError::ModelQuotaExhausted(format!(
+            return Err(TesieError::ModelQuotaExhausted(format!(
                 "No healthy proxy or available quota for {model_label} ({} limit: {}). All proxies currently cooling down.",
                 self.spec.display_name, self.spec.limit_summary
             )));
@@ -447,7 +447,7 @@ impl AnonymousEngine {
                 // A 502 lacking X-Tesie-Proxy-Used is mihomo's dial failure, not an upstream reply.
                 let is_dial_failed = status_code == 502
                     && resp.headers().get("x-tesie-proxy-used").is_none()
-                    && resp.headers().get("x-tesroute-proxy-used").is_none();
+                    && resp.headers().get("x-tesie-proxy-used").is_none();
                 let err_bytes = resp.bytes().await.unwrap_or_default();
                 let err_text = String::from_utf8_lossy(&err_bytes).to_string();
                 self.record_quota_hop(egress_display.as_deref(), &err_text);
@@ -695,7 +695,7 @@ impl AnonymousEngine {
         started_at: i64,
         attempt_legs: Vec<AttemptLeg>,
         err_summary: String,
-    ) -> TesRouteError {
+    ) -> TesieError {
         let attempts = attempt_legs.len();
         let last_phase = attempt_legs
             .last()
@@ -734,7 +734,7 @@ impl AnonymousEngine {
             })
             .await;
 
-        TesRouteError::UpstreamsExhausted {
+        TesieError::UpstreamsExhausted {
             attempts,
             last_phase,
             message: err_summary,
@@ -988,7 +988,7 @@ impl AnonymousEngine {
                         st.finished = true;
                         st.stream_error = Some(msg.clone());
                         return Some((
-                            Err(TesRouteError::ProxyRelay(format!(
+                            Err(TesieError::ProxyRelay(format!(
                                 "{} upstream stream error: {msg}",
                                 st.provider_id
                             ))),

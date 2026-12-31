@@ -3,7 +3,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, SqlitePool};
-use tesie_core::{ProviderConfig, ProxyNode, Result, TesRouteError};
+use tesie_core::{ProviderConfig, ProxyNode, Result, TesieError};
 use url::Url;
 use uuid::Uuid;
 
@@ -324,7 +324,7 @@ impl ProxiesRepo {
 
     pub async fn upsert_proxy(&self, input: CreateProxyInput) -> Result<ProxyNode> {
         if input.name.trim().eq_ignore_ascii_case("DIRECT") {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "DIRECT is reserved for the built-in direct outbound".into(),
             ));
         }
@@ -357,7 +357,7 @@ impl ProxiesRepo {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if built_url.is_none() && raw_json.is_none() {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "either host+port, proxy_url, or raw_outbound_json is required".into(),
             ));
         }
@@ -425,7 +425,7 @@ impl ProxiesRepo {
         let node = self
             .get_proxy(&name)
             .await?
-            .ok_or_else(|| TesRouteError::Store("upserted proxy missing".into()))?;
+            .ok_or_else(|| TesieError::Store("upserted proxy missing".into()))?;
 
         let settings = SettingsRepo::new(self.pool.clone()).get_settings().await?;
         QuotasRepo::new(self.pool.clone())
@@ -656,7 +656,7 @@ impl ProxiesRepo {
             .into_iter()
             .map(|url| {
                 fresh_by_url.get(&url).cloned().ok_or_else(|| {
-                    TesRouteError::Store(format!("imported proxy missing for {url}"))
+                    TesieError::Store(format!("imported proxy missing for {url}"))
                 })
             })
             .collect()
@@ -685,7 +685,7 @@ impl ProxiesRepo {
             .as_ref()
             .map(row_to_proxy)
             .transpose()?
-            .ok_or_else(|| TesRouteError::NotFound(format!("proxy {id} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("proxy {id} not found")))?;
 
         let next_name = input
             .name
@@ -696,12 +696,12 @@ impl ProxiesRepo {
             .to_string();
 
         if existing.is_direct && next_name != "DIRECT" {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "cannot rename built-in DIRECT outbound".into(),
             ));
         }
         if !existing.is_direct && next_name.eq_ignore_ascii_case("DIRECT") {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "DIRECT is reserved for the built-in direct outbound".into(),
             ));
         }
@@ -715,7 +715,7 @@ impl ProxiesRepo {
                 .await
                 .map_err(map_sqlx_err)?;
             if collision.is_some() {
-                return Err(TesRouteError::Conflict(format!(
+                return Err(TesieError::Conflict(format!(
                     "another proxy named '{next_name}' already exists"
                 )));
             }
@@ -736,13 +736,13 @@ impl ProxiesRepo {
                 .filter(|s| !s.is_empty())
                 .or(existing.host.as_deref())
                 .or(existing.ip.as_deref())
-                .ok_or_else(|| TesRouteError::BadRequest("proxy host/IP cannot be empty".into()))?;
+                .ok_or_else(|| TesieError::BadRequest("proxy host/IP cannot be empty".into()))?;
             let port = input
                 .port
                 .filter(|&p| p > 0)
                 .or(existing.port)
                 .ok_or_else(|| {
-                    TesRouteError::BadRequest("valid proxy port (1-65535) is required".into())
+                    TesieError::BadRequest("valid proxy port (1-65535) is required".into())
                 })?;
             let username = match &input.username {
                 Some(opt) => opt.as_deref(),
@@ -821,7 +821,7 @@ impl ProxiesRepo {
         tx.commit().await.map_err(map_sqlx_err)?;
 
         let updated = self.get_proxy(&existing.id).await?.ok_or_else(|| {
-            TesRouteError::NotFound(format!("proxy {} missing after update", existing.id))
+            TesieError::NotFound(format!("proxy {} missing after update", existing.id))
         })?;
 
         let settings = SettingsRepo::new(self.pool.clone()).get_settings().await?;
@@ -836,9 +836,9 @@ impl ProxiesRepo {
         let existing = self
             .get_proxy(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("proxy {id} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("proxy {id} not found")))?;
         if existing.is_direct {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "cannot delete built-in DIRECT outbound".into(),
             ));
         }
@@ -921,7 +921,7 @@ impl ProxiesRepo {
 
         // Phase 1: move to unique temporary names to avoid UNIQUE(name) collisions
         for p in &external {
-            let tmp = format!("__tesroute_tmp_{}", p.id);
+            let tmp = format!("__tesie_tmp_{}", p.id);
             sqlx::query("UPDATE proxy_nodes SET name = ? WHERE id = ?")
                 .bind(&tmp)
                 .bind(&p.id)
@@ -972,7 +972,7 @@ impl ProxiesRepo {
         let existing = self
             .get_proxy(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("proxy {id} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("proxy {id} not found")))?;
         let clean_ip = egress_ip.trim();
         let next_delay = if delay_ms > 0 {
             Some(delay_ms)
@@ -1008,7 +1008,7 @@ impl ProxiesRepo {
 
         self.get_proxy(&existing.id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("proxy {id} not found")))
+            .ok_or_else(|| TesieError::NotFound(format!("proxy {id} not found")))
     }
 
     /// Applies a batch of successful egress probes in one transaction.
@@ -1290,7 +1290,7 @@ pub fn build_proxy_url(
         "https" => "https",
         "ss" | "shadowsocks" => "ss",
         other => {
-            return Err(TesRouteError::BadRequest(format!(
+            return Err(TesieError::BadRequest(format!(
                 "unsupported proxy type '{other}' (expected socks4, socks5, http, https, or ss)"
             )));
         }
@@ -1298,7 +1298,7 @@ pub fn build_proxy_url(
 
     let host = raw_host.trim().trim_matches(['[', ']']);
     if host.is_empty() {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "proxy IP/host cannot be empty".into(),
         ));
     }
@@ -1319,14 +1319,14 @@ pub fn build_proxy_url(
     }
 
     let mut base = Url::parse(&format!("{scheme}://{formatted_host}:{port}"))
-        .map_err(|e| TesRouteError::BadRequest(format!("invalid proxy host/port: {e}")))?;
+        .map_err(|e| TesieError::BadRequest(format!("invalid proxy host/port: {e}")))?;
 
     if let Some(u) = username.map(str::trim).filter(|s| !s.is_empty()) {
         base.set_username(u)
-            .map_err(|_| TesRouteError::BadRequest("invalid proxy username".into()))?;
+            .map_err(|_| TesieError::BadRequest("invalid proxy username".into()))?;
         if let Some(p) = password.filter(|s| !s.is_empty()) {
             base.set_password(Some(p))
-                .map_err(|_| TesRouteError::BadRequest("invalid proxy password".into()))?;
+                .map_err(|_| TesieError::BadRequest("invalid proxy password".into()))?;
         }
     }
 

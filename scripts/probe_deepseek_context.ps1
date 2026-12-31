@@ -4,7 +4,7 @@ param(
     [string]$Model = "deepseek-v4.1-flash-free",
     [int[]]$TargetTokens = @(150000, 220000, 400000, 700000),
     [string]$BaseUrl = "http://127.0.0.1:20129/v1",
-    [string]$OutFile = "D:\Apps\TesRoute\.data\deepseek_context_probe.log"
+    [string]$OutFile = "D:\Apps\Tesie\.data\deepseek_context_probe.log"
 )
 
 $ErrorActionPreference = "Stop"

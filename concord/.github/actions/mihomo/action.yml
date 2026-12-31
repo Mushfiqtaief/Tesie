@@ -1,0 +1,34 @@
+name: mihomo
+description: >-
+  Fetches the mihomo release `.agents/reference-choices.md` names as the CI peer, pinned by hash, and
+  sets CONCORD_MIHOMO to it.
+
+runs:
+  using: composite
+  steps:
+    - name: Cache mihomo
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/mihomo-dl
+        key: mihomo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/mihomo/action.yml') }}
+
+    - name: Fetch mihomo
+      shell: bash
+      env:
+        MIHOMO_VERSION: v1.19.34
+        MIHOMO_SHA256_X64: 0c07340a01408d033dda4088ea2a4c1e4d82aeed7b2f84f7c046e93b6ff3290c
+      run: |
+        asset=mihomo-linux-amd64-v1-$MIHOMO_VERSION.gz
+        download=$RUNNER_TEMP/mihomo-dl/$asset
+        if [ ! -f "$download" ]; then
+          mkdir -p "$RUNNER_TEMP/mihomo-dl"
+          curl -fsSL --retry 3 -o "$download" \
+            "https://github.com/MetaCubeX/mihomo/releases/download/$MIHOMO_VERSION/$asset"
+        fi
+        echo "$MIHOMO_SHA256_X64  $download" | sha256sum -c -
+        peer=$RUNNER_TEMP/mihomo
+        gunzip -c "$download" > "$peer"
+        chmod +x "$peer"
+        "$peer" -v
+        echo "CONCORD_MIHOMO=$peer" >> "$GITHUB_ENV"

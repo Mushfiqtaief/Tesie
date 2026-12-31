@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tesie_core::{
     display_name_for_model, normalize_routing_strategy, ParsedModel, ProviderConnection,
-    ProviderKind, ProxyNode, Result, TesRouteError, UsageLogInput, WireFormat,
+    ProviderKind, ProxyNode, Result, TesieError, UsageLogInput, WireFormat,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
 use tesie_store::{now_ms, Store};
@@ -94,7 +94,7 @@ impl OpenAiEngine {
             .get_or_default("openai")
             .await?;
         if !cfg.enabled {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "provider 'openai' is currently disabled in Provider Settings".into(),
             ));
         }
@@ -148,7 +148,7 @@ impl OpenAiEngine {
 
         let all_conns = self.store.connections().list_for_provider("openai").await?;
         if all_conns.is_empty() {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "No OpenAI API keys configured. Please add an API key in Provider Settings -> OpenAI.".into(),
             ));
         }
@@ -164,7 +164,7 @@ impl OpenAiEngine {
 
         let model_label = display_name_for_model(ProviderKind::OpenAi, &parsed.model_id);
         if active_conns.is_empty() {
-            return Err(TesRouteError::ModelQuotaExhausted(format!(
+            return Err(TesieError::ModelQuotaExhausted(format!(
                 "All OpenAI API keys for {model_label} are currently disabled or cooling down due to rate limits."
             )));
         }
@@ -206,7 +206,7 @@ impl OpenAiEngine {
             .collect();
 
         if healthy_proxies.is_empty() {
-            return Err(TesRouteError::ProxyRelay(
+            return Err(TesieError::ProxyRelay(
                 "No healthy proxy available for OpenAI provider".into(),
             ));
         }
@@ -392,7 +392,7 @@ impl OpenAiEngine {
                 let lat = (now_ms() - attempt_start).max(1);
                 let is_dial_failed = status_code == 502
                     && resp.headers().get("x-tesie-proxy-used").is_none()
-                    && resp.headers().get("x-tesroute-proxy-used").is_none();
+                    && resp.headers().get("x-tesie-proxy-used").is_none();
                 let err_text = resp.text().await.unwrap_or_default();
 
                 if is_dial_failed {
@@ -526,7 +526,7 @@ impl OpenAiEngine {
             })
             .await;
 
-        Err(TesRouteError::UpstreamsExhausted {
+        Err(TesieError::UpstreamsExhausted {
             attempts,
             last_phase: "openai_exhausted".into(),
             message: err_summary,
@@ -721,7 +721,7 @@ impl OpenAiEngine {
                     Some(Err(err)) => {
                         st.finished = true;
                         return Some((
-                            Err(TesRouteError::ProxyRelay(format!(
+                            Err(TesieError::ProxyRelay(format!(
                                 "openai provider upstream stream error: {err}"
                             ))),
                             st,

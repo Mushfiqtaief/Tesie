@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use tesie_core::{
     ApiKeyRecord, ComboRecord, CustomProvider, GatewaySettings, ProviderConfig, ProviderConnection,
-    ProxyNode, Result, TesRouteError, TokenSaverConfig, default_routing_strategy_for,
+    ProxyNode, Result, TesieError, TokenSaverConfig, default_routing_strategy_for,
     normalize_routing_sticky_requests, normalize_routing_strategy,
 };
 
@@ -217,10 +217,10 @@ impl BackupRepo {
 
     pub async fn import_backup(&self, payload: &Value, replace: bool) -> Result<BackupImportSummary> {
         let doc: BackupDocument = serde_json::from_value(payload.clone()).map_err(|e| {
-            TesRouteError::BadRequest(format!("invalid Tesie backup JSON format: {e}"))
+            TesieError::BadRequest(format!("invalid Tesie backup JSON format: {e}"))
         })?;
         if doc.version == 0 || doc.version > 5 {
-            return Err(TesRouteError::BadRequest(format!(
+            return Err(TesieError::BadRequest(format!(
                 "unsupported backup version {}",
                 doc.version
             )));

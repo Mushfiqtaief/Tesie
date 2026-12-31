@@ -1,0 +1,330 @@
+pub(crate) mod conn;
+mod stream;
+pub(crate) mod udp;
+pub(crate) mod wire;
+
+use std::any::Any;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use concord_common::{
+    Address, BoxStream, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession,
+};
+use concord_config::proxy::{ProxyDef, TuicOpts};
+use concord_quic::{
+    CONN_WINDOW, MAX_IDLE, ObfsSpec, QuicStream, STREAM_WINDOW, Transport, io_error, or_default,
+};
+use quinn::TransportConfig;
+
+use self::conn::Pool;
+use self::stream::{check_response, v4_response};
+use self::udp::{Relay, TuicPackets, UdpMode};
+use self::wire::Version;
+use crate::ctx::{BuildCtx, BuildError};
+use crate::lazy::{HeadFirst, Kick};
+use crate::node::Egress;
+use crate::quic::{LinkTransport, QuicLink, controller, node_crypto};
+use crate::tlsmap::check_identity;
+use crate::uot;
+
+pub(crate) const MAX_FRAME: usize = 1400;
+const UDP_PACKET: usize = 1252;
+const MAX_OPEN_STREAMS: u32 = 100;
+pub(crate) const MAX_FRAG_V5: usize = 1200 - wire::V5_OVERHEAD - 3;
+
+pub(crate) struct Shared {
+    pub(crate) link: QuicLink,
+    pub(crate) version: Version,
+    pub(crate) uuid: [u8; 16],
+    pub(crate) password: String,
+    pub(crate) token: [u8; 32],
+    pub(crate) udp_mode: UdpMode,
+}
+
+struct Tuic {
+    info: OutboundInfo,
+    shared: Arc<Shared>,
+    tcp: Pool,
+    udp: Pool,
+    max_packet: usize,
+    request_timeout: Duration,
+    fast_open: bool,
+    uot: Option<u8>,
+}
+
+impl Tuic {
+    async fn open_stream(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+        let (live, counted) = self.tcp.live(&self.shared, cx).await?;
+        let (mut send, mut recv) = live.quic.conn.open_bi().await.map_err(io_error)?;
+        let head = wire::connect(self.shared.version, dst)?;
+        if self.shared.version == Version::V5 {
+            let stream =
+                HeadFirst::new(QuicStream::new(send, recv, Box::new((live, counted))), head);
+            return Ok(Box::new(Kick::new(stream)));
+        }
+        if self.fast_open {
+            let stream =
+                HeadFirst::new(QuicStream::new(send, recv, Box::new((live, counted))), head);
+            return Ok(Box::new(Kick::new(v4_response(
+                stream,
+                self.request_timeout,
+            ))));
+        }
+        send.write_all(&head).await.map_err(io_error)?;
+        let mut answer = [0u8; 3];
+        tokio::time::timeout(self.request_timeout, recv.read_exact(&mut answer))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            .map_err(io_error)?;
+        check_response(&answer)?;
+        Ok(Box::new(QuicStream::new(
+            send,
+            recv,
+            Box::new((live, counted)),
+        )))
+    }
+}
+
+#[async_trait]
+impl Outbound for Tuic {
+    fn info(&self) -> &OutboundInfo {
+        &self.info
+    }
+
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.shared.link.egress.underlay()
+    }
+
+    async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+        self.open_stream(cx, dst).await
+    }
+
+    async fn associate(
+        &self,
+        cx: &DialCx<'_>,
+        hint: &Address,
+    ) -> io::Result<Arc<dyn PacketSession>> {
+        if let Some(version) = self.uot {
+            let stream = self.open_stream(cx, &uot::destination(version)).await?;
+            return uot::session(stream, version, hint, &self.shared.link.tasks);
+        }
+        let (live, counted) = self.udp.live(&self.shared, cx).await?;
+        let relay = Relay {
+            version: self.shared.version,
+            mode: self.shared.udp_mode,
+            max_packet: self.max_packet,
+        };
+        Ok(Arc::new(TuicPackets::new(live, relay, counted)?))
+    }
+
+    fn reset_sessions(&self) {
+        self.tcp.close();
+        self.udp.close();
+    }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(self)
+    }
+}
+
+impl IdleConnections for Tuic {
+    fn keep(&self, keep: bool) {
+        self.tcp.keep(keep);
+        self.udp.keep(keep);
+    }
+
+    fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        let held = [self.tcp.held(), self.udp.held()];
+        let open = held.iter().any(|conns| !conns.is_empty());
+        open.then(|| Arc::new(held) as _)
+    }
+}
+
+fn transport(
+    opts: &TuicOpts,
+    heartbeat: Duration,
+    max_open: u32,
+    frame: usize,
+    limit: Option<concord_common::QuicWindowLimit>,
+) -> Arc<TransportConfig> {
+    Transport {
+        stream_window: or_default(opts.recv_window_conn, STREAM_WINDOW),
+        conn_window: or_default(opts.recv_window, CONN_WINDOW),
+        peer_bounded_send: true,
+        idle: MAX_IDLE,
+        keep_alive: Some(heartbeat),
+        datagram_frame: u64::try_from(frame).unwrap_or(u64::MAX),
+        streams: Some(u64::from(max_open + max_open.div_ceil(10))),
+        mtu_discovery: !opts.disable_mtu_discovery,
+        congestion: Some(controller(
+            opts.congestion_controller,
+            opts.bbr_profile,
+            opts.cwnd,
+        )),
+        limit,
+    }
+    .build()
+}
+
+pub(crate) fn build(
+    def: &ProxyDef,
+    opts: &TuicOpts,
+    ctx: &BuildCtx,
+) -> Result<Arc<dyn Outbound>, BuildError> {
+    check_identity(&opts.tls, ctx)?;
+    let version = if opts.token.is_empty() {
+        Version::V5
+    } else {
+        Version::V4
+    };
+    let uuid = if version == Version::V5 {
+        // mihomo sends one of all zeros for a uuid it cannot read.
+        uuid::Uuid::parse_str(&opts.uuid).map_or([0; 16], uuid::Uuid::into_bytes)
+    } else {
+        [0; 16]
+    };
+    let mut tls_def = opts.tls.clone();
+    if opts.disable_sni {
+        tls_def.skip_cert_verify = true;
+    }
+    let (server_name, tls) = node_crypto(&tls_def, &opts.server, "h3", ctx)?;
+
+    let heartbeat = Duration::from_millis(or_default(opts.heartbeat_interval, 10_000));
+    let request_timeout = Duration::from_millis(or_default(opts.request_timeout, 8_000));
+    let max_open = if opts.max_open_streams == 0 {
+        MAX_OPEN_STREAMS
+    } else {
+        opts.max_open_streams
+    };
+    let client_max_open = if max_open == MAX_OPEN_STREAMS {
+        max_open - max_open.div_ceil(10)
+    } else {
+        max_open
+    }
+    .max(1);
+
+    let overhead = match version {
+        Version::V5 => wire::V5_OVERHEAD,
+        Version::V4 => wire::V4_OVERHEAD,
+    };
+    let requested = if opts.max_udp_relay_packet_size == 0 {
+        UDP_PACKET
+    } else {
+        opts.max_udp_relay_packet_size as usize
+    };
+    let frame = if opts.max_datagram_frame_size == 0 {
+        requested + overhead
+    } else {
+        opts.max_datagram_frame_size as usize
+    }
+    .min(MAX_FRAME);
+    let mut max_packet = frame.saturating_sub(overhead).max(1);
+    if version == Version::V5 {
+        max_packet = max_packet.min(MAX_FRAG_V5);
+    }
+
+    let stream_version = uot::version(
+        opts.udp_over_stream_version,
+        uot::LEGACY_VERSION,
+        &format!("tuic {}", opts.server),
+        "stream",
+    )?;
+    let uot = opts.udp_over_stream.then_some(stream_version);
+
+    let host = if opts.ip.is_empty() {
+        &opts.server
+    } else {
+        &opts.ip
+    };
+    let link = QuicLink {
+        egress: Egress::new(&def.name, &def.common),
+        server: Address::new(host, opts.port),
+        server_name: (!opts.disable_sni).then_some(server_name),
+        crypto: tls,
+        transport: LinkTransport::Fixed(transport(
+            opts,
+            heartbeat,
+            client_max_open,
+            frame,
+            ctx.quic_windows,
+        )),
+        obfs: ObfsSpec::None,
+        hop: None,
+        tasks: ctx.tasks.clone(),
+    };
+    let shared = Arc::new(Shared {
+        link,
+        version,
+        uuid,
+        password: opts.password.clone(),
+        token: *blake3::hash(opts.token.as_bytes()).as_bytes(),
+        udp_mode: if opts.udp_relay_mode == "quic" {
+            UdpMode::UniStream
+        } else {
+            UdpMode::Datagram
+        },
+    });
+    Ok(Arc::new(Tuic {
+        info: shared.link.egress.info(def, &opts.server, opts.port),
+        shared,
+        tcp: Pool::new(false, i64::from(client_max_open)),
+        udp: Pool::new(true, i64::from(client_max_open)),
+        max_packet,
+        request_timeout,
+        fast_open: opts.fast_open,
+        uot,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_send_window_follows_peer_credit() {
+        let cfg = transport(
+            &TuicOpts::default(),
+            Duration::from_secs(10),
+            MAX_OPEN_STREAMS,
+            MAX_FRAME,
+            None,
+        );
+        let debug = format!("{cfg:?}");
+        let expected = format!("send_window: {},", 2 * STREAM_WINDOW);
+        assert!(debug.contains(&expected), "{expected} not in {debug}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "the server is a loopback socket")]
+    async fn a_reset_ends_a_dial_in_progress() {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw = serde_json::json!({
+            "name": "tuic", "type": "tuic", "server": "127.0.0.1",
+            "port": silent.local_addr().unwrap().port(), "token": "t", "skip-cert-verify": true,
+        });
+        let parsed = concord_config::parse_proxy(
+            raw.as_object().unwrap(),
+            &concord_config::Capabilities::full(),
+        );
+        let def = parsed.unwrap();
+        let concord_config::proxy::ProxyKind::Tuic(opts) = &def.kind else {
+            unreachable!()
+        };
+        let trust = concord_tls::TrustStore::new(b"", vec![]);
+        let ctx = BuildCtx::new(trust, crate::testing::test_tasks());
+        let node = build(&def, opts, &ctx).unwrap();
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, concord_common::Initiator::Direct, None);
+        let dst = Address::new("example.com", 443);
+        let mut hello = [0; 1500];
+        let reset = async {
+            silent.recv_from(&mut hello).await.unwrap();
+            node.reset_sessions();
+        };
+        let both = async { tokio::join!(node.connect(&cx, &dst), reset).0.is_err() };
+        let failed = tokio::time::timeout(Duration::from_secs(5), both).await;
+        assert!(failed.expect("the dial outlived the reset"));
+    }
+}

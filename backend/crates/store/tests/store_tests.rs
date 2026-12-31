@@ -1,4 +1,4 @@
-use tesie_core::{IpQuotaStatus, TesRouteError};
+use tesie_core::{IpQuotaStatus, TesieError};
 use tesie_store::keys::CreateApiKeyInput;
 use tesie_store::proxies::CreateProxyInput;
 use tesie_store::quotas::UpdateIpQuotaLimitsInput;
@@ -236,7 +236,7 @@ async fn soft_cap_and_window_rollover_and_api_key_quota() {
         .verify_and_check_quota(&created.raw_key)
         .await
         .unwrap_err();
-    assert!(matches!(err, TesRouteError::ApiKeyQuotaExceeded(_)));
+    assert!(matches!(err, TesieError::ApiKeyQuotaExceeded(_)));
 }
 
 #[tokio::test]

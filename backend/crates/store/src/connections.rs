@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
-use tesie_core::{ProviderConnection, Result, TesRouteError};
+use tesie_core::{ProviderConnection, Result, TesieError};
 use uuid::Uuid;
 
 use crate::{map_sqlx_err, now_ms};
@@ -132,13 +132,13 @@ impl ConnectionsRepo {
             && provider_id != "freebuff"
             && provider_id != "freecode"
         {
-            return Err(TesRouteError::BadRequest(format!(
+            return Err(TesieError::BadRequest(format!(
                 "unsupported provider_id {provider_id}; expected 'opencode', 'antigravity', 'codex', 'openai', 'freebuff', or 'freecode'"
             )));
         }
         let name = input.name.trim().to_string();
         if name.is_empty() {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "connection name cannot be empty".into(),
             ));
         }
@@ -169,7 +169,7 @@ impl ConnectionsRepo {
 
         self.get_connection(&id)
             .await?
-            .ok_or_else(|| TesRouteError::Store("created connection missing".into()))
+            .ok_or_else(|| TesieError::Store("created connection missing".into()))
     }
 
     /// Upserts an OAuth account connection (e.g. Antigravity by deterministic account ID or email).
@@ -212,7 +212,7 @@ impl ConnectionsRepo {
 
         self.get_connection(id)
             .await?
-            .ok_or_else(|| TesRouteError::Store("upserted oauth connection missing".into()))
+            .ok_or_else(|| TesieError::Store("upserted oauth connection missing".into()))
     }
 
     pub async fn update_auth_data(
@@ -380,7 +380,7 @@ impl ConnectionsRepo {
         let existing = self
             .get_connection(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("connection {id} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("connection {id} not found")))?;
 
         let next_name = input
             .name
@@ -442,7 +442,7 @@ impl ConnectionsRepo {
 
         self.get_connection(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("connection {id} not found")))
+            .ok_or_else(|| TesieError::NotFound(format!("connection {id} not found")))
     }
 
     pub async fn delete_connection(&self, id: &str) -> Result<()> {
@@ -452,7 +452,7 @@ impl ConnectionsRepo {
             .await
             .map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
-            return Err(TesRouteError::NotFound(format!("connection {id} not found")));
+            return Err(TesieError::NotFound(format!("connection {id} not found")));
         }
         Ok(())
     }

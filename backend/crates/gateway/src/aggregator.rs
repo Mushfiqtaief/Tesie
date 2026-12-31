@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
-use tesie_core::{Result, TesRouteError, WireFormat};
+use tesie_core::{Result, TesieError, WireFormat};
 use tesie_providers::translator::sse::SseBuffer;
 
 pub async fn drain_and_aggregate<S>(
@@ -440,15 +440,15 @@ fn model_error_status_code(lower: &str) -> Option<u16> {
     None
 }
 
-pub fn sse_error_payload(err: &TesRouteError) -> (axum::http::StatusCode, Option<u64>, Value) {
+pub fn sse_error_payload(err: &TesieError) -> (axum::http::StatusCode, Option<u64>, Value) {
     use axum::http::StatusCode;
     match err {
-        TesRouteError::BadRequest(msg) => (
+        TesieError::BadRequest(msg) => (
             StatusCode::BAD_REQUEST,
             None,
             json!({ "error": { "message": msg, "type": "invalid_request_error" } }),
         ),
-        TesRouteError::ContextLengthExceeded(msg) => {
+        TesieError::ContextLengthExceeded(msg) => {
             let clean_msg = if msg.trim().is_empty() {
                 "This model's maximum context length was exceeded. Please compact or shorten the prompt."
             } else {
@@ -467,22 +467,22 @@ pub fn sse_error_payload(err: &TesRouteError) -> (axum::http::StatusCode, Option
                 }),
             )
         }
-        TesRouteError::Unauthorized(msg) => (
+        TesieError::Unauthorized(msg) => (
             StatusCode::UNAUTHORIZED,
             None,
             json!({ "error": { "message": msg, "type": "authentication_error" } }),
         ),
-        TesRouteError::NotFound(msg) => (
+        TesieError::NotFound(msg) => (
             StatusCode::NOT_FOUND,
             None,
             json!({ "error": { "message": msg, "type": "not_found_error" } }),
         ),
-        TesRouteError::Conflict(msg) => (
+        TesieError::Conflict(msg) => (
             StatusCode::CONFLICT,
             None,
             json!({ "error": { "message": msg, "type": "conflict_error" } }),
         ),
-        TesRouteError::AllIpsRateLimited { .. } => (
+        TesieError::AllIpsRateLimited { .. } => (
             StatusCode::FORBIDDEN,
             None,
             json!({
@@ -493,7 +493,7 @@ pub fn sse_error_payload(err: &TesRouteError) -> (axum::http::StatusCode, Option
                 }
             }),
         ),
-        TesRouteError::ModelQuotaExhausted(msg) => (
+        TesieError::ModelQuotaExhausted(msg) => (
             StatusCode::FORBIDDEN,
             None,
             json!({
@@ -504,7 +504,7 @@ pub fn sse_error_payload(err: &TesRouteError) -> (axum::http::StatusCode, Option
                 }
             }),
         ),
-        TesRouteError::ModelCoolingDown { message, .. } => (
+        TesieError::ModelCoolingDown { message, .. } => (
             StatusCode::FORBIDDEN,
             None,
             json!({
@@ -515,17 +515,17 @@ pub fn sse_error_payload(err: &TesRouteError) -> (axum::http::StatusCode, Option
                 }
             }),
         ),
-        TesRouteError::ApiKeyQuotaExceeded(msg) => (
+        TesieError::ApiKeyQuotaExceeded(msg) => (
             StatusCode::TOO_MANY_REQUESTS,
             None,
             json!({ "error": { "message": msg, "type": "insufficient_quota" } }),
         ),
-        TesRouteError::NoCredentials(msg) => (
+        TesieError::NoCredentials(msg) => (
             StatusCode::SERVICE_UNAVAILABLE,
             None,
             json!({ "error": { "message": format!("no credentials configured for {msg}"), "type": "service_unavailable" } }),
         ),
-        TesRouteError::Upstream { status, message } => {
+        TesieError::Upstream { status, message } => {
             if tesie_core::is_context_length_error(*status, message) {
                 let clean_msg = tesie_core::extract_clean_context_message(message);
                 return (
@@ -590,7 +590,7 @@ pub fn sse_error_payload(err: &TesRouteError) -> (axum::http::StatusCode, Option
                 (code, None, body)
             }
         }
-        TesRouteError::ProxyRelay(msg) => {
+        TesieError::ProxyRelay(msg) => {
             let lower = msg.to_ascii_lowercase();
             let is_quota_leak = lower.contains("freeusagelimiterror")
                 || lower.contains("freetiererror")
@@ -630,7 +630,7 @@ pub fn sse_error_payload(err: &TesRouteError) -> (axum::http::StatusCode, Option
                 )
             }
         }
-        TesRouteError::UpstreamsExhausted {
+        TesieError::UpstreamsExhausted {
             attempts,
             last_phase,
             message,
@@ -647,7 +647,7 @@ pub fn sse_error_payload(err: &TesRouteError) -> (axum::http::StatusCode, Option
                 }
             }),
         ),
-        TesRouteError::Store(msg) | TesRouteError::Internal(msg) => (
+        TesieError::Store(msg) | TesieError::Internal(msg) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             None,
             json!({ "error": { "message": msg, "type": "server_error" } }),
@@ -661,7 +661,7 @@ mod tests {
 
     #[test]
     fn exhaustion_is_a_clean_503_without_raw_upstream_payload() {
-        let err = TesRouteError::UpstreamsExhausted {
+        let err = TesieError::UpstreamsExhausted {
             attempts: 3,
             last_phase: "upstream_dial_timeout".into(),
             message: "All 3 attempts failed during upstream dial (last phase: timeout)".into(),
@@ -685,7 +685,7 @@ mod tests {
 
     #[test]
     fn context_length_errors_stay_a_deterministic_400() {
-        let err = TesRouteError::ContextLengthExceeded("too long".into());
+        let err = TesieError::ContextLengthExceeded("too long".into());
         let (status, _, body) = sse_error_payload(&err);
 
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
@@ -695,8 +695,8 @@ mod tests {
     #[test]
     fn transport_faults_are_never_reported_as_context_overflow() {
         for err in [
-            TesRouteError::ProxyRelay("relay request failed: timeout".into()),
-            TesRouteError::UpstreamsExhausted {
+            TesieError::ProxyRelay("relay request failed: timeout".into()),
+            TesieError::UpstreamsExhausted {
                 attempts: 2,
                 last_phase: "timeout".into(),
                 message: "timed out".into(),

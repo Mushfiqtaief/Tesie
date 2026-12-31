@@ -89,7 +89,7 @@ jobs:
           path: frontend/dist
           if-no-files-found: error
 
-  # Per-arch native build: compile the Rust gateway + Go core on the target
+  # Per-arch native build: compile the Rust gateway + Concord Rust core on the target
   # architecture (no QEMU), then package them into a thin runtime image.
   image:
     name: Image (${{ matrix.arch }})
@@ -108,18 +108,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "stable"
-          cache-dependency-path: mihomo/go.sum
-
-      - name: Build TesieCore (linux/${{ matrix.goarch }})
-        working-directory: mihomo
+      - name: Build TesieCore (Concord, linux/${{ matrix.arch }})
         run: |
-          mkdir -p ../dist/bin
-          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} \
-            go build -trimpath -ldflags="-s -w" -o ../dist/bin/tesie-core .
+          mkdir -p dist/bin
+          docker run --rm \
+            -v "$PWD":/src \
+            -v /tmp/tesie-concord-registry:/usr/local/cargo/registry \
+            -v /tmp/tesie-concord-target:/src/concord/target \
+            -w /src/concord \
+            rust:1-slim-bookworm \
+            bash -c 'apt-get update && apt-get install -y --no-install-recommends cmake clang libclang-dev nasm ninja-build pkg-config && cargo build --release -p tesie-core --bin tesie-core'
+          cp /tmp/tesie-concord-target/release/tesie-core dist/bin/tesie-core
 
       - name: Build Tesie gateway (bookworm glibc match)
         run: |

@@ -1,5 +1,5 @@
 use sqlx::{Row, SqlitePool};
-use tesie_core::{Result, TesRouteError};
+use tesie_core::{Result, TesieError};
 
 use crate::{map_sqlx_err, now_ms};
 
@@ -52,7 +52,7 @@ impl CustomModelsRepo {
         let pid = normalize_provider(provider_id);
         let mid = validate_model_id(model_id)?;
         if pid.is_empty() {
-            return Err(TesRouteError::BadRequest("provider_id is required".into()));
+            return Err(TesieError::BadRequest("provider_id is required".into()));
         }
         sqlx::query(
             "INSERT INTO custom_models (provider_id, model_id, created_at)
@@ -98,7 +98,7 @@ fn normalize_provider(provider_id: &str) -> String {
 pub fn validate_model_id(model_id: &str) -> Result<String> {
     let trimmed = model_id.trim();
     if trimmed.is_empty() || trimmed.len() > 200 || trimmed.chars().any(char::is_whitespace) {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "Custom model ID must be a non-empty model slug without spaces".into(),
         ));
     }

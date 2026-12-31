@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use axum::extract::{Query, State};
@@ -6,9 +7,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use tesie_core::TesRouteError;
+use tesie_core::TesieError;
 use tesie_core::catalog::base_model_id;
 use tesie_core::is_opencode_free_tier_model;
+use tesie_providers::opencode::catalog::OpenAiModelEntry;
 use tesie_store::Store;
 
 use crate::{err_resp, AdminState};
@@ -155,7 +157,7 @@ pub fn inspect_opencode_at(path: &Path, bin_found: bool) -> Value {
         .as_ref()
         .and_then(|c| c.get("provider"))
         .and_then(Value::as_object)
-        .and_then(|p| p.get("tesie").or_else(|| p.get("tesroute")))
+        .and_then(|p| p.get("tesie"))
         .and_then(Value::as_object);
 
     let models: Vec<String> = tr_provider
@@ -176,10 +178,7 @@ pub fn inspect_opencode_at(path: &Path, bin_found: bool) -> Value {
         .and_then(|c| c.get("model"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let active_model = raw_active
-        .strip_prefix("tesie/")
-        .or_else(|| raw_active.strip_prefix("tesroute/"))
-        .map(str::to_string);
+    let active_model = raw_active.strip_prefix("tesie/").map(str::to_string);
 
     let subagent_model = cfg
         .as_ref()
@@ -189,7 +188,7 @@ pub fn inspect_opencode_at(path: &Path, bin_found: bool) -> Value {
         .and_then(Value::as_object)
         .and_then(|e| e.get("model"))
         .and_then(Value::as_str)
-        .and_then(|m| m.strip_prefix("tesie/").or_else(|| m.strip_prefix("tesroute/")))
+        .and_then(|m| m.strip_prefix("tesie/"))
         .map(str::to_string);
 
     let oc_provider = cfg
@@ -269,10 +268,7 @@ pub fn inspect_codex_at(path: &Path, bin_found: bool) -> Value {
     let installed = bin_found || path.exists();
     let raw = std::fs::read_to_string(path).ok();
     let configured = raw.as_deref().is_some_and(|s| {
-        s.contains("[model_providers.tesie]")
-            || s.contains("model_provider = \"tesie\"")
-            || s.contains("[model_providers.tesroute]")
-            || s.contains("model_provider = \"tesroute\"")
+        s.contains("[model_providers.tesie]") || s.contains("model_provider = \"tesie\"")
     });
 
     let mut active_model = None;
@@ -312,7 +308,7 @@ pub async fn get_all_cli_statuses() -> std::result::Result<Json<Value>, Response
         })
     })
     .await
-    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+    .map_err(|e| err_resp(TesieError::Internal(e.to_string())))?;
     Ok(Json(payload))
 }
 
@@ -337,12 +333,109 @@ pub struct ApplyOpenCodeInput {
 }
 
 const OPENCODE_UNLIMITED_PROVIDER_NAME: &str = "OpenCode (unlimited proxy)";
+const OPENCODE_FALLBACK_OUTPUT_TOKENS: i64 = 32_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCodeModelLimit {
+    pub context: i64,
+    pub input: Option<i64>,
+    pub output: i64,
+}
+
+impl OpenCodeModelLimit {
+    fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("context".into(), json!(self.context));
+        if let Some(input) = self.input.filter(|v| *v > 0) {
+            obj.insert("input".into(), json!(input));
+        }
+        obj.insert("output".into(), json!(self.output));
+        Value::Object(obj)
+    }
+}
+
+pub fn opencode_limit_from_entry(entry: &OpenAiModelEntry) -> Option<OpenCodeModelLimit> {
+    let context = entry
+        .limit
+        .as_ref()
+        .and_then(|l| l.context)
+        .or(entry.context_length)
+        .filter(|v| *v > 0)?;
+    let input = entry
+        .limit
+        .as_ref()
+        .and_then(|l| l.input)
+        .filter(|v| *v > 0);
+    let output = entry
+        .limit
+        .as_ref()
+        .and_then(|l| l.output)
+        .or(entry.max_output_tokens)
+        .filter(|v| *v > 0)
+        .unwrap_or(OPENCODE_FALLBACK_OUTPUT_TOKENS);
+    Some(OpenCodeModelLimit {
+        context,
+        input,
+        output,
+    })
+}
+
+fn opencode_spec_for_entry(entry: &OpenAiModelEntry) -> String {
+    if entry.id.contains('/') {
+        return entry.id.clone();
+    }
+    let prefix = match entry.owned_by.as_str() {
+        "antigravity" => "ag",
+        "ovh" => "ovh",
+        "kilocode" => "kilocode",
+        "codex" => "cx",
+        "freebuff" => "fb",
+        "freecode" => "fc",
+        "openai" => "oa",
+        _ => "oc",
+    };
+    format!("{prefix}/{}", entry.id)
+}
+
+pub fn collect_opencode_model_limits(
+    models: &[OpenAiModelEntry],
+) -> HashMap<String, OpenCodeModelLimit> {
+    let mut limits = HashMap::new();
+    for entry in models {
+        let Some(limit) = opencode_limit_from_entry(entry) else {
+            continue;
+        };
+        limits.entry(entry.id.clone()).or_insert_with(|| limit.clone());
+        if !entry.owned_by.eq_ignore_ascii_case("combo") {
+            limits
+                .entry(opencode_spec_for_entry(entry))
+                .or_insert_with(|| limit.clone());
+        }
+    }
+    limits
+}
+
+fn opencode_limit_for_key(
+    limits: Option<&HashMap<String, OpenCodeModelLimit>>,
+    key: &str,
+) -> Option<Value> {
+    let limits = limits?;
+    let trimmed = key.trim();
+    let limit = limits.get(trimmed).or_else(|| {
+        let base = base_model_id(trimmed);
+        limits
+            .get(base)
+            .or_else(|| limits.get(&format!("oc/{base}")))
+    })?;
+    Some(limit.to_json())
+}
 
 fn apply_opencode_unlimited_provider(
     providers_obj: &mut Map<String, Value>,
     base_url_v1: &str,
     api_key: &str,
     candidate_models: &[String],
+    model_limits: Option<&HashMap<String, OpenCodeModelLimit>>,
 ) {
     let mut existing = providers_obj
         .get("opencode")
@@ -370,7 +463,13 @@ fn apply_opencode_unlimited_provider(
         }
         let id = base_model_id(raw);
         if !id.is_empty() {
-            models.entry(id.to_string()).or_insert_with(|| json!({}));
+            let entry = models.entry(id.to_string()).or_insert_with(|| json!({}));
+            if let Some(obj) = entry.as_object_mut()
+                && !obj.contains_key("limit")
+                && let Some(limit) = opencode_limit_for_key(model_limits, raw)
+            {
+                obj.insert("limit".into(), limit);
+            }
         }
     }
 
@@ -396,6 +495,7 @@ pub fn apply_opencode_to_path(
     active_model: Option<&str>,
     subagent_model: Option<&str>,
     unlimited_models: Option<&[String]>,
+    model_limits: Option<&HashMap<String, OpenCodeModelLimit>>,
 ) -> std::result::Result<(), String> {
     let clean_models: Vec<String> = models
         .iter()
@@ -429,19 +529,21 @@ pub fn apply_opencode_to_path(
 
     let mut models_map = Map::new();
     for m in &clean_models {
-        models_map.insert(
-            m.clone(),
-            json!({
-                "name": m,
-                "modalities": {
-                    "input": ["text", "image"],
-                    "output": ["text"]
-                }
-            }),
-        );
+        let mut entry = json!({
+            "name": m,
+            "modalities": {
+                "input": ["text", "image"],
+                "output": ["text"]
+            }
+        });
+        if let Some(limit) = opencode_limit_for_key(model_limits, m)
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert("limit".into(), limit);
+        }
+        models_map.insert(m.clone(), entry);
     }
 
-    providers_obj.remove("tesroute");
     providers_obj.insert(
         "tesie".into(),
         json!({
@@ -455,7 +557,13 @@ pub fn apply_opencode_to_path(
         }),
     );
     if let Some(free_models) = unlimited_models {
-        apply_opencode_unlimited_provider(providers_obj, &normalized_url, api_key, free_models);
+        apply_opencode_unlimited_provider(
+            providers_obj,
+            &normalized_url,
+            api_key,
+            free_models,
+            model_limits,
+        );
     }
 
     let chosen_active = active_model
@@ -505,19 +613,10 @@ pub fn reset_opencode_at_path(path: &Path, model_to_remove: Option<&str>) -> std
     if let Some(target_model) = model_to_remove.map(str::trim).filter(|s| !s.is_empty()) {
         let mut remove_provider = false;
         let mut fallback_model: Option<String> = None;
-        let active_key = if root
-            .get("provider")
-            .and_then(Value::as_object)
-            .is_some_and(|p| p.contains_key("tesie"))
-        {
-            "tesie"
-        } else {
-            "tesroute"
-        };
         if let Some(tr) = root
             .get_mut("provider")
             .and_then(Value::as_object_mut)
-            .and_then(|p| p.get_mut(active_key))
+            .and_then(|p| p.get_mut("tesie"))
             .and_then(Value::as_object_mut)
             && let Some(models_obj) = tr.get_mut("models").and_then(Value::as_object_mut)
         {
@@ -531,25 +630,25 @@ pub fn reset_opencode_at_path(path: &Path, model_to_remove: Option<&str>) -> std
         if remove_provider {
             if let Some(p) = root.get_mut("provider").and_then(Value::as_object_mut) {
                 p.remove("tesie");
-                p.remove("tesroute");
             }
             if root
                 .get("model")
                 .and_then(Value::as_str)
-                .is_some_and(|m| m.starts_with("tesie/") || m.starts_with("tesroute/"))
+                .is_some_and(|m| m.starts_with("tesie/"))
             {
                 root.remove("model");
             }
-        } else if root.get("model").and_then(Value::as_str).is_some_and(|m| {
-            m == format!("tesie/{target_model}") || m == format!("tesroute/{target_model}")
-        }) && let Some(fb) = fallback_model
+        } else if root
+            .get("model")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m == format!("tesie/{target_model}"))
+            && let Some(fb) = fallback_model
         {
-            root.insert("model".into(), Value::String(format!("{active_key}/{fb}")));
+            root.insert("model".into(), Value::String(format!("tesie/{fb}")));
         }
     } else {
         if let Some(p) = root.get_mut("provider").and_then(Value::as_object_mut) {
             p.remove("tesie");
-            p.remove("tesroute");
             let unlimited_ours = p
                 .get("opencode")
                 .and_then(Value::as_object)
@@ -563,7 +662,7 @@ pub fn reset_opencode_at_path(path: &Path, model_to_remove: Option<&str>) -> std
         if root
             .get("model")
             .and_then(Value::as_str)
-            .is_some_and(|m| m.starts_with("tesie/") || m.starts_with("tesroute/"))
+            .is_some_and(|m| m.starts_with("tesie/"))
         {
             root.remove("model");
         }
@@ -573,7 +672,7 @@ pub fn reset_opencode_at_path(path: &Path, model_to_remove: Option<&str>) -> std
                 .and_then(Value::as_object)
                 .and_then(|e| e.get("model"))
                 .and_then(Value::as_str)
-                .is_some_and(|m| m.starts_with("tesie/") || m.starts_with("tesroute/"));
+                .is_some_and(|m| m.starts_with("tesie/"));
             if should_remove {
                 agent_obj.remove("explorer");
             }
@@ -595,7 +694,7 @@ pub async fn get_opencode_settings() -> std::result::Result<Json<Value>, Respons
         inspect_opencode_at(&path, binary_exists_on_system("opencode"))
     })
     .await
-    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+    .map_err(|e| err_resp(TesieError::Internal(e.to_string())))?;
     Ok(Json(status))
 }
 
@@ -604,6 +703,18 @@ pub async fn apply_opencode_settings(
     Json(input): Json<ApplyOpenCodeInput>,
 ) -> std::result::Result<Json<Value>, Response> {
     let key = resolve_cli_api_key(&state.store, input.api_key.as_deref()).await;
+    let fc_live = state.engine.freecode().live_models(false).await;
+    state.catalog.set_live_freecode(fc_live);
+    let catalog_models = state
+        .catalog
+        .list_models(
+            &state.store,
+            Some(&state.mihomo),
+            &state.zen_base_url,
+            state.fetch_live_models,
+        )
+        .await;
+    let model_limits = collect_opencode_model_limits(&catalog_models);
     let status = tokio::task::spawn_blocking(move || -> std::result::Result<Value, String> {
         let path = opencode_config_path();
         let unlimited_models = input
@@ -617,11 +728,12 @@ pub async fn apply_opencode_settings(
             input.active_model.as_deref(),
             input.subagent_model.as_deref(),
             unlimited_models.as_deref(),
+            Some(&model_limits),
         )?;
         Ok(inspect_opencode_at(&path, true))
     })
     .await
-    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|e| err_resp(TesieError::Internal(e.to_string())))?
     .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())?;
 
     Ok(Json(json!({
@@ -645,7 +757,7 @@ pub async fn reset_opencode_settings(
         Ok(inspect_opencode_at(&path, binary_exists_on_system("opencode")))
     })
     .await
-    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|e| err_resp(TesieError::Internal(e.to_string())))?
     .map_err(|msg| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response()
     })?;
@@ -773,7 +885,7 @@ pub async fn get_claude_settings() -> std::result::Result<Json<Value>, Response>
         inspect_claude_at(&path, binary_exists_on_system("claude"))
     })
     .await
-    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+    .map_err(|e| err_resp(TesieError::Internal(e.to_string())))?;
     Ok(Json(status))
 }
 
@@ -788,7 +900,7 @@ pub async fn apply_claude_settings(
         Ok(inspect_claude_at(&path, true))
     })
     .await
-    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|e| err_resp(TesieError::Internal(e.to_string())))?
     .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())?;
     Ok(Json(json!({
         "success": true,
@@ -803,7 +915,7 @@ pub async fn reset_claude_settings() -> std::result::Result<Json<Value>, Respons
         Ok(inspect_claude_at(&path, binary_exists_on_system("claude")))
     })
     .await
-    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|e| err_resp(TesieError::Internal(e.to_string())))?
     .map_err(|msg| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response()
     })?;
@@ -827,19 +939,17 @@ pub struct ApplyCodexInput {
 
 const CODEX_BLOCK_START: &str = "# --- TESIE MANAGED START ---";
 const CODEX_BLOCK_END: &str = "# --- TESIE MANAGED END ---";
-const LEGACY_CODEX_START: &str = "# --- TESROUTE MANAGED START ---";
-const LEGACY_CODEX_END: &str = "# --- TESROUTE MANAGED END ---";
 
 fn strip_codex_managed_block(existing: &str) -> String {
     let mut out = Vec::new();
     let mut inside = false;
     for line in existing.lines() {
         let trimmed = line.trim();
-        if trimmed == CODEX_BLOCK_START || trimmed == LEGACY_CODEX_START {
+        if trimmed == CODEX_BLOCK_START {
             inside = true;
             continue;
         }
-        if trimmed == CODEX_BLOCK_END || trimmed == LEGACY_CODEX_END {
+        if trimmed == CODEX_BLOCK_END {
             inside = false;
             continue;
         }
@@ -919,7 +1029,7 @@ pub async fn get_codex_settings() -> std::result::Result<Json<Value>, Response> 
         inspect_codex_at(&path, binary_exists_on_system("codex"))
     })
     .await
-    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?;
+    .map_err(|e| err_resp(TesieError::Internal(e.to_string())))?;
     Ok(Json(status))
 }
 
@@ -935,7 +1045,7 @@ pub async fn apply_codex_settings(
         Ok(inspect_codex_at(&path, true))
     })
     .await
-    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|e| err_resp(TesieError::Internal(e.to_string())))?
     .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())?;
     Ok(Json(json!({
         "success": true,
@@ -950,7 +1060,7 @@ pub async fn reset_codex_settings() -> std::result::Result<Json<Value>, Response
         Ok(inspect_codex_at(&path, binary_exists_on_system("codex")))
     })
     .await
-    .map_err(|e| err_resp(TesRouteError::Internal(e.to_string())))?
+    .map_err(|e| err_resp(TesieError::Internal(e.to_string())))?
     .map_err(|msg| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response()
     })?;
@@ -971,11 +1081,20 @@ mod tests {
 
     #[test]
     fn opencode_apply_and_reset_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("tesroute_oc_test_{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("tesie_oc_test_{}", uuid::Uuid::new_v4()));
         let path = dir.join("opencode.json");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&path, r#"{"theme": "dark",}"#).unwrap();
 
+        let mut limits = HashMap::new();
+        limits.insert(
+            "smart-combo".to_string(),
+            OpenCodeModelLimit {
+                context: 338_000,
+                input: Some(338_000),
+                output: 32_000,
+            },
+        );
         apply_opencode_to_path(
             &path,
             "http://127.0.0.1:20129",
@@ -987,6 +1106,7 @@ mod tests {
             Some("smart-combo"),
             Some("oc/glm-5.3-flash-free"),
             None,
+            Some(&limits),
         )
         .unwrap();
 
@@ -995,6 +1115,16 @@ mod tests {
         assert_eq!(status["active_model"], "smart-combo");
         assert_eq!(status["subagent_model"], "oc/glm-5.3-flash-free");
         assert_eq!(status["base_url"], "http://127.0.0.1:20129/v1");
+        let written = Value::Object(read_json_object_lenient(&path).unwrap());
+        let combo_limit = &written["provider"]["tesie"]["models"]["smart-combo"]["limit"];
+        assert_eq!(combo_limit["context"], 338_000);
+        assert_eq!(combo_limit["input"], 338_000);
+        assert_eq!(combo_limit["output"], 32_000);
+        assert!(
+            written["provider"]["tesie"]["models"]["oc/glm-5.3-flash-free"]
+                .get("limit")
+                .is_none()
+        );
 
         reset_opencode_at_path(&path, None).unwrap();
         let after = inspect_opencode_at(&path, false);
@@ -1027,6 +1157,7 @@ mod tests {
             Some("deepseek-v4.1-flash-free"),
             Some("deepseek-v4.1-flash-free"),
             Some(&free_models),
+            None,
         )
         .unwrap();
 
@@ -1054,7 +1185,7 @@ mod tests {
 
     #[test]
     fn claude_apply_and_reset_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("tesroute_cl_test_{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("tesie_cl_test_{}", uuid::Uuid::new_v4()));
         let path = dir.join("settings.json");
         apply_claude_to_path(
             &path,

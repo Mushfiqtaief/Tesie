@@ -4,7 +4,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tesie_core::{
-    FreebuffActiveSession, FreebuffQuotaSnapshot, ProviderConnection, Result, TesRouteError,
+    FreebuffActiveSession, FreebuffQuotaSnapshot, ProviderConnection, Result, TesieError,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
 use tesie_store::{Store, now_ms};
@@ -88,7 +88,7 @@ pub async fn persist_snapshot(
     snapshot: &FreebuffQuotaSnapshot,
 ) -> Result<()> {
     let raw = serde_json::to_string(snapshot)
-        .map_err(|e| TesRouteError::Internal(e.to_string()))?;
+        .map_err(|e| TesieError::Internal(e.to_string()))?;
     store
         .connections()
         .update_quota_snapshot(conn_id, &raw, now_ms())
@@ -338,20 +338,20 @@ pub async fn fetch_live_quota(
 
     let status = resp.status().as_u16();
     if status == 401 || status == 403 {
-        return Err(TesRouteError::Upstream {
+        return Err(TesieError::Upstream {
             status,
             message: "Freebuff auth token was rejected while fetching session quota".into(),
         });
     }
     let raw = resp.text().await.unwrap_or_default();
     if !(200..300).contains(&status) && status != 429 {
-        return Err(TesRouteError::Upstream {
+        return Err(TesieError::Upstream {
             status,
             message: format!("Freebuff session quota returned HTTP {status}"),
         });
     }
     let payload: Value = serde_json::from_str(&raw).map_err(|e| {
-        TesRouteError::Internal(format!("parse Freebuff session quota JSON: {e}"))
+        TesieError::Internal(format!("parse Freebuff session quota JSON: {e}"))
     })?;
     Ok(parse_freebuff_usage(&payload, now_ms()))
 }

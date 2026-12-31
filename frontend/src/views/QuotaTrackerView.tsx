@@ -139,13 +139,10 @@ function ipQuotasForProvider(
 }
 
 const VIEW_MODE_STORAGE_KEY = "tesie_quota_view_mode";
-const LEGACY_VIEW_MODE_STORAGE_KEY = "tesroute_quota_view_mode";
 
 function readInitialViewMode(): QuotaViewMode {
   try {
-    const saved =
-      localStorage.getItem(VIEW_MODE_STORAGE_KEY) ||
-      localStorage.getItem(LEGACY_VIEW_MODE_STORAGE_KEY);
+    const saved = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
     if (saved === "list") return "list";
     if (saved === "table" || saved === "cards") return "table";
   } catch {

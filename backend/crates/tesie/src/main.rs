@@ -205,40 +205,7 @@ fn resolve_core_bin(explicit: Option<PathBuf>, data_dir: &Path) -> PathBuf {
 }
 
 fn ensure_safe_database_path(data_dir: &Path) -> PathBuf {
-    let target_db = data_dir.join("tesie.db");
-    if target_db.is_file() {
-        return target_db;
-    }
-
-    // Migrate existing legacy database seamlessly so all proxies, logs, keys, and accounts stay safe
-    let legacy_candidates = [
-        data_dir.join("tesroute.db"),
-        PathBuf::from(".data").join("tesroute.db"),
-    ];
-    for legacy in legacy_candidates {
-        if legacy.is_file() {
-            if std::fs::copy(&legacy, &target_db).is_ok() {
-                let legacy_wal = PathBuf::from(format!("{}-wal", legacy.display()));
-                let target_wal = PathBuf::from(format!("{}-wal", target_db.display()));
-                if legacy_wal.is_file() {
-                    let _ = std::fs::copy(&legacy_wal, &target_wal);
-                }
-                let legacy_shm = PathBuf::from(format!("{}-shm", legacy.display()));
-                let target_shm = PathBuf::from(format!("{}-shm", target_db.display()));
-                if legacy_shm.is_file() {
-                    let _ = std::fs::copy(&legacy_shm, &target_shm);
-                }
-                info!(
-                    from = %legacy.display(),
-                    to = %target_db.display(),
-                    "migrated database (including WAL) to dedicated Tesie storage path"
-                );
-                return target_db;
-            }
-        }
-    }
-
-    target_db
+    data_dir.join("tesie.db")
 }
 
 fn generate_secret() -> String {

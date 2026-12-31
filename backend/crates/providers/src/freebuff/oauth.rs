@@ -8,7 +8,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tesie_core::{ProviderConnection, Result, TesRouteError};
+use tesie_core::{ProviderConnection, Result, TesieError};
 use tesie_store::{Store, now_ms};
 
 use crate::antigravity::oauth::{OAuthSessionPollStatus, StartedOAuthFlow};
@@ -95,7 +95,7 @@ pub async fn start_freebuff_oauth_flow(
         .json(&json!({ "fingerprintId": fingerprint_id }))
         .send()
         .await
-        .map_err(|e| TesRouteError::Upstream {
+        .map_err(|e| TesieError::Upstream {
             status: 502,
             message: format!("Freebuff login start failed: {e}"),
         })?;
@@ -103,13 +103,13 @@ pub async fn start_freebuff_oauth_flow(
     let status = response.status().as_u16();
     let raw = response.text().await.unwrap_or_default();
     if !(200..300).contains(&status) {
-        return Err(TesRouteError::Upstream {
+        return Err(TesieError::Upstream {
             status,
             message: format!("Freebuff login start failed (HTTP {status}): {raw}"),
         });
     }
 
-    let payload: Value = serde_json::from_str(&raw).map_err(|e| TesRouteError::Internal(format!(
+    let payload: Value = serde_json::from_str(&raw).map_err(|e| TesieError::Internal(format!(
         "parse Freebuff login start response: {e}"
     )))?;
 
@@ -135,7 +135,7 @@ pub async fn start_freebuff_oauth_flow(
         .unwrap_or_default();
 
     if login_url.is_empty() || fingerprint_hash.is_empty() {
-        return Err(TesRouteError::Upstream {
+        return Err(TesieError::Upstream {
             status: 502,
             message: "Freebuff login start response missing loginUrl or fingerprintHash".into(),
         });
@@ -301,7 +301,7 @@ pub async fn upsert_freebuff_connection(
 ) -> Result<ProviderConnection> {
     let token = raw_token.trim();
     if token.is_empty() {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "Freebuff auth token cannot be empty".into(),
         ));
     }
@@ -324,7 +324,7 @@ pub async fn upsert_freebuff_connection(
         access_tier: None,
         last_validated_at: Some(now_ms()),
     };
-    let auth_json = serde_json::to_string(&auth).map_err(|e| TesRouteError::Internal(e.to_string()))?;
+    let auth_json = serde_json::to_string(&auth).map_err(|e| TesieError::Internal(e.to_string()))?;
 
     let name = clean_label
         .or_else(|| email.clone())

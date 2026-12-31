@@ -11,7 +11,7 @@ use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use tesie_core::{
     normalize_routing_strategy, CodexQuotaSnapshot, ParsedModel, ProviderConnection, Result,
-    TesRouteError, UsageLogInput, WireFormat,
+    TesieError, UsageLogInput, WireFormat,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
 use tesie_store::{now_ms, Store};
@@ -214,7 +214,7 @@ impl CodexEngine {
             .connections()
             .get_connection(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("Connection {id} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("Connection {id} not found")))?;
         quota::fetch_codex_account_quota(&self.store, &self.mihomo, &conn).await
     }
 
@@ -234,7 +234,7 @@ impl CodexEngine {
             .get_or_default("codex")
             .await?;
         if !cfg.enabled {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "provider 'codex' (OpenAI Codex) is currently disabled in Provider Settings".into(),
             ));
         }
@@ -244,7 +244,7 @@ impl CodexEngine {
             all_conns.into_iter().filter(|c| c.enabled).collect();
 
         if enabled_conns.is_empty() {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "No enabled OpenAI Codex accounts configured. Connect your ChatGPT account via OAuth or import your Codex refresh token.".into(),
             ));
         }
@@ -503,7 +503,7 @@ impl CodexEngine {
                 let lat = (now_ms() - attempt_start).max(1);
                 let is_dial_failed = status_code == 502
                     && resp.headers().get("x-tesie-proxy-used").is_none()
-                    && resp.headers().get("x-tesroute-proxy-used").is_none();
+                    && resp.headers().get("x-tesie-proxy-used").is_none();
                 let err_text = resp.text().await.unwrap_or_default();
 
                 if is_dial_failed {
@@ -631,7 +631,7 @@ impl CodexEngine {
             })
             .await;
 
-        Err(TesRouteError::UpstreamsExhausted {
+        Err(TesieError::UpstreamsExhausted {
             attempts,
             last_phase: "codex_exhausted".into(),
             message: err_summary,
@@ -813,7 +813,7 @@ impl CodexEngine {
                     Some(Err(err)) => {
                         st.finished = true;
                         return Some((
-                            Err(TesRouteError::ProxyRelay(format!(
+                            Err(TesieError::ProxyRelay(format!(
                                 "codex provider upstream stream error: {err}"
                             ))),
                             st,

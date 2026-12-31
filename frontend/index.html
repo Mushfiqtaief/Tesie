@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light dark" />
     <script>
       try {
-        var t = localStorage.getItem("tesie_theme") || localStorage.getItem("tesroute_theme");
+        var t = localStorage.getItem("tesie_theme");
         var meta = document.querySelector('meta[name="color-scheme"]');
         if (t === "light" || t === "dark") {
           if (meta) meta.content = t;

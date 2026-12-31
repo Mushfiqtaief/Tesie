@@ -6,7 +6,7 @@ use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
-use tesie_core::{DEFAULT_PROXY_TEST_URL, GatewaySettings, Result, TesRouteError};
+use tesie_core::{DEFAULT_PROXY_TEST_URL, GatewaySettings, Result, TesieError};
 use url::Url;
 
 use crate::{StoreRuntimeCache, map_sqlx_err, now_ms};
@@ -567,12 +567,12 @@ pub(crate) fn build_settings_updates(
             DEFAULT_PROXY_TEST_URL
         } else {
             let parsed = Url::parse(trimmed).map_err(|_| {
-                TesRouteError::BadRequest(
+                TesieError::BadRequest(
                     "proxy_test_url must be a valid http:// or https:// URL".into(),
                 )
             })?;
             if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-                return Err(TesRouteError::BadRequest(
+                return Err(TesieError::BadRequest(
                     "proxy_test_url must use http:// or https:// with a hostname".into(),
                 ));
             }
@@ -649,7 +649,7 @@ pub(crate) fn build_settings_updates(
     if let Some(ref relay) = input.warp_socks_udp_relay {
         let trimmed = relay.trim();
         if !trimmed.is_empty() && !trimmed.contains(':') {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "warp_socks_udp_relay must be host:port".into(),
             ));
         }
@@ -664,7 +664,7 @@ pub fn hash_admin_password(password: &str) -> Result<String> {
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .map(|h| h.to_string())
-        .map_err(|e| TesRouteError::BadRequest(format!("failed to hash admin password: {e}")))
+        .map_err(|e| TesieError::BadRequest(format!("failed to hash admin password: {e}")))
 }
 
 fn verify_phc(phc: &str, candidate: &str) -> bool {

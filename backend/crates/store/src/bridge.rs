@@ -49,7 +49,7 @@ impl BridgeRepo {
     pub async fn save_config(&self, cfg: &MultimodalBridgeConfig) -> Result<()> {
         let now = crate::now_ms();
         let raw = serde_json::to_string(cfg)
-            .map_err(|e| tesie_core::TesRouteError::Store(e.to_string()))?;
+            .map_err(|e| tesie_core::TesieError::Store(e.to_string()))?;
         sqlx::query(
             "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",

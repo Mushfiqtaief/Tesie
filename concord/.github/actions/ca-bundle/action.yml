@@ -1,0 +1,16 @@
+name: ca-bundle
+description: Puts the CA bundle the release core embeds, which tool/fetch_ca_bundle.sh pins, at assets/ca-certificates.crt.
+
+runs:
+  using: composite
+  steps:
+    - name: Cache CA certificates
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/ca
+        key: ca-${{ hashFiles('tool/fetch_ca_bundle.sh') }}
+
+    - name: Install CA certificates
+      shell: bash
+      run: bash tool/fetch_ca_bundle.sh "$RUNNER_TEMP/ca"

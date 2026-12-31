@@ -389,7 +389,7 @@ async fn e2e_opencode_multi_ip_proxy_quota_and_failover() {
     let proxy_gamma_addr = spawn_connect_proxy(mock_gamma_addr).await;
 
     let work_dir = std::env::temp_dir().join(format!(
-        "tesroute-e2e-{}-{}",
+        "tesie-e2e-{}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
@@ -552,7 +552,7 @@ async fn e2e_opencode_multi_ip_proxy_quota_and_failover() {
     assert_eq!(beta_row["egress_ip"].as_str(), Some("198.51.100.22"));
 
     // 4. Send /v1/chat/completions with a gated tool name; proxy-alpha returns 429 and
-    // TesRoute must seamlessly fail over to proxy-beta and restore the caller tool name.
+    // Tesie must seamlessly fail over to proxy-beta and restore the caller tool name.
     let chat_res = client
         .post(format!("{base}/v1/chat/completions"))
         .json(&json!({
@@ -576,14 +576,14 @@ async fn e2e_opencode_multi_ip_proxy_quota_and_failover() {
     assert_eq!(
         chat_res
             .headers()
-            .get("x-tesroute-egress-ip")
+            .get("x-tesie-egress-ip")
             .and_then(|v| v.to_str().ok()),
         Some("198.51.100.22")
     );
     assert_eq!(
         chat_res
             .headers()
-            .get("x-tesroute-proxy")
+            .get("x-tesie-proxy")
             .and_then(|v| v.to_str().ok()),
         Some("proxy-beta")
     );
@@ -636,7 +636,7 @@ async fn e2e_opencode_multi_ip_proxy_quota_and_failover() {
     assert_eq!(resp_res.status(), 200);
     let rr_first_proxy = resp_res
         .headers()
-        .get("x-tesroute-proxy")
+        .get("x-tesie-proxy")
         .and_then(|v| v.to_str().ok())
         .unwrap()
         .to_string();
@@ -661,7 +661,7 @@ async fn e2e_opencode_multi_ip_proxy_quota_and_failover() {
     assert_eq!(msg_res.status(), 200);
     let rr_second_proxy = msg_res
         .headers()
-        .get("x-tesroute-proxy")
+        .get("x-tesie-proxy")
         .and_then(|v| v.to_str().ok())
         .unwrap()
         .to_string();

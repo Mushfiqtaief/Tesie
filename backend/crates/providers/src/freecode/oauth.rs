@@ -6,7 +6,7 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tesie_core::{ProviderConnection, Result, TesRouteError};
+use tesie_core::{ProviderConnection, Result, TesieError};
 use tesie_store::{Store, now_ms};
 
 use crate::antigravity::oauth::{OAuthSessionPollStatus, StartedOAuthFlow};
@@ -69,9 +69,9 @@ impl UpstreamError {
     }
 }
 
-impl From<UpstreamError> for TesRouteError {
+impl From<UpstreamError> for TesieError {
     fn from(e: UpstreamError) -> Self {
-        TesRouteError::Upstream {
+        TesieError::Upstream {
             status: e.status,
             message: match &e.code {
                 Some(code) => format!("FreeCode HTTP {} ({}): {}", e.status, code, e.message),
@@ -192,7 +192,7 @@ pub async fn fetch_session(
     for (k, v) in protocol::client_headers(Some(auth), version) {
         req = req.header(k, v);
     }
-    let resp = req.send().await.map_err(|e| TesRouteError::Upstream {
+    let resp = req.send().await.map_err(|e| TesieError::Upstream {
         status: 502,
         message: format!("FreeCode get-session failed: {e}"),
     })?;
@@ -235,10 +235,10 @@ pub async fn refresh_auth_data(
     let jwk = auth
         .dpop_jwk
         .clone()
-        .ok_or_else(|| TesRouteError::BadRequest("FreeCode account has no DPoP key".into()))?;
+        .ok_or_else(|| TesieError::BadRequest("FreeCode account has no DPoP key".into()))?;
     let refresh = auth.refresh_token.trim().to_string();
     if refresh.is_empty() {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "FreeCode account has no refresh token".into(),
         ));
     }
@@ -307,7 +307,7 @@ pub async fn start_freecode_oauth_flow(
     for (k, v) in protocol::client_headers(None, version) {
         req = req.header(k, v);
     }
-    let resp = req.send().await.map_err(|e| TesRouteError::Upstream {
+    let resp = req.send().await.map_err(|e| TesieError::Upstream {
         status: 502,
         message: format!("FreeCode device login start failed: {e}"),
     })?;
@@ -317,10 +317,10 @@ pub async fn start_freecode_oauth_flow(
         return Err(UpstreamError::from_body(status, &text).into());
     }
     let device: DeviceCode = serde_json::from_str(&text).map_err(|e| {
-        TesRouteError::Internal(format!("parse FreeCode device code response: {e}"))
+        TesieError::Internal(format!("parse FreeCode device code response: {e}"))
     })?;
     if device.device_code.is_empty() || device.user_code.is_empty() {
-        return Err(TesRouteError::Upstream {
+        return Err(TesieError::Upstream {
             status: 502,
             message: "FreeCode device code response incomplete".into(),
         });
@@ -518,7 +518,7 @@ pub async fn upsert_freecode_connection(
     user_name: Option<&str>,
 ) -> Result<ProviderConnection> {
     if !auth.credential_ready() {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "FreeCode credential is incomplete (needs refresh token and DPoP key)".into(),
         ));
     }
@@ -584,7 +584,7 @@ pub async fn upsert_freecode_connection(
         .unwrap_or_else(|| "FreeCode Account".to_string());
 
     let auth_json =
-        serde_json::to_string(&stored).map_err(|e| TesRouteError::Internal(e.to_string()))?;
+        serde_json::to_string(&stored).map_err(|e| TesieError::Internal(e.to_string()))?;
     let access = stored.access_token.clone().unwrap_or_default();
 
     store
@@ -619,7 +619,7 @@ pub fn parse_freecode_credential(raw: &str) -> Result<(String, Jwk)> {
     let trimmed = raw.trim();
     let json_part = trimmed.strip_prefix("fcv3:").unwrap_or(trimmed).trim();
     let parsed: ImportedCredential = serde_json::from_str(json_part).map_err(|e| {
-        TesRouteError::BadRequest(format!(
+        TesieError::BadRequest(format!(
             "invalid FreeCode credential: expected fcv3:{{refreshToken,dpopPrivateJwk}} JSON ({e})"
         ))
     })?;
@@ -627,12 +627,12 @@ pub fn parse_freecode_credential(raw: &str) -> Result<(String, Jwk)> {
         .refresh_token
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| TesRouteError::BadRequest("FreeCode credential missing refreshToken".into()))?;
+        .ok_or_else(|| TesieError::BadRequest("FreeCode credential missing refreshToken".into()))?;
     let jwk = parsed
         .dpop_jwk
-        .ok_or_else(|| TesRouteError::BadRequest("FreeCode credential missing dpopPrivateJwk".into()))?;
+        .ok_or_else(|| TesieError::BadRequest("FreeCode credential missing dpopPrivateJwk".into()))?;
     if !jwk.valid() {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "FreeCode credential has an invalid DPoP key".into(),
         ));
     }

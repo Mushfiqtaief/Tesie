@@ -15,7 +15,7 @@ use serde::Serialize;
 use tesie_core::{
     antigravity_quota_short_name, canonical_antigravity_model,
     is_excluded_antigravity_model_key, normalize_routing_strategy, AntigravityQuotaSnapshot,
-    ParsedModel, ProviderConnection, ProviderKind, ProxyNode, Result, TesRouteError, UsageLogInput,
+    ParsedModel, ProviderConnection, ProviderKind, ProxyNode, Result, TesieError, UsageLogInput,
     WireFormat,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
@@ -489,7 +489,7 @@ impl AntigravityEngine {
             .connections()
             .get_connection(conn_id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("account {conn_id} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("account {conn_id} not found")))?;
         let snap = refresh_account_quota(&self.store, &self.mihomo, &conn, None).await?;
         self.clear_model_cooldowns_for_available_models(&conn.id, &snap);
         if let Ok(mut lp) = self.last_probe_at.lock() {
@@ -704,7 +704,7 @@ impl AntigravityEngine {
             .get_or_default("antigravity")
             .await?;
         if !ag_cfg.enabled {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "Antigravity provider is currently disabled in Provider Settings".into(),
             ));
         }
@@ -718,7 +718,7 @@ impl AntigravityEngine {
             .await?;
         let any_enabled = all_conns.iter().any(|c| c.enabled);
         if !any_enabled {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "No enabled Antigravity accounts connected — add an account in Providers → Antigravity".into(),
             ));
         }
@@ -734,11 +734,11 @@ impl AntigravityEngine {
                 .filter(|c| c.enabled)
                 .all(|c| c.last_error.as_deref().is_some_and(is_account_service_disabled));
             if all_tos_disabled {
-                return Err(TesRouteError::BadRequest(
+                return Err(TesieError::BadRequest(
                     "All Antigravity Google accounts have Cloud Code service disabled (Terms of Service).".into(),
                 ));
             }
-            return Err(TesRouteError::ModelQuotaExhausted(format!(
+            return Err(TesieError::ModelQuotaExhausted(format!(
                 "No quota available for {short_model_name}."
             )));
         }
@@ -827,14 +827,14 @@ impl AntigravityEngine {
         if eligible_accounts.is_empty() {
             if let Some(soonest) = failure_cooldown_untils.into_iter().min() {
                 let secs = ((soonest - check_now).max(1000) + 999) / 1000;
-                return Err(TesRouteError::ModelCoolingDown {
+                return Err(TesieError::ModelCoolingDown {
                     message: format!(
                         "All accounts for {short_model_name} are cooling down, next retry in {secs}s"
                     ),
                     retry_after_secs: secs as u64,
                 });
             }
-            return Err(TesRouteError::ModelQuotaExhausted(format!(
+            return Err(TesieError::ModelQuotaExhausted(format!(
                 "No quota available for {short_model_name}."
             )));
         }
@@ -1039,7 +1039,7 @@ impl AntigravityEngine {
                     let status = resp.status().as_u16();
                     if status == 502
                         && resp.headers().get("x-tesie-proxy-used").is_none()
-                        && resp.headers().get("x-tesroute-proxy-used").is_none()
+                        && resp.headers().get("x-tesie-proxy-used").is_none()
                     {
                         let err_txt = resp.text().await.unwrap_or_default();
                         account_had_proxy_failure = true;
@@ -1240,14 +1240,14 @@ impl AntigravityEngine {
 
                     // Context length / token limit exceeded: fast-fail direct to client without retrying other accounts
                     if tesie_core::is_context_length_error(status, &err_body) {
-                        return Err(TesRouteError::ContextLengthExceeded(
+                        return Err(TesieError::ContextLengthExceeded(
                             tesie_core::extract_clean_context_message(&err_body),
                         ));
                     }
 
                     // Deterministic client 400 / 422 invalid-request error: do NOT burn cooldown or retry other accounts
                     if matches!(status, 400 | 422) {
-                        return Err(TesRouteError::BadRequest(
+                        return Err(TesieError::BadRequest(
                             tesie_core::extract_clean_context_message(&err_body),
                         ));
                     }
@@ -1414,7 +1414,7 @@ impl AntigravityEngine {
                 });
             if let Some(until) = soonest_until {
                 let secs = ((until - cur).max(1000) + 999) / 1000;
-                return Err(TesRouteError::ModelCoolingDown {
+                return Err(TesieError::ModelCoolingDown {
                     message: format!(
                         "All accounts for {short_model_name} are cooling down, next retry in {secs}s"
                     ),
@@ -1424,12 +1424,12 @@ impl AntigravityEngine {
         }
 
         if saw_quota_exhausted {
-            return Err(TesRouteError::ModelQuotaExhausted(format!(
+            return Err(TesieError::ModelQuotaExhausted(format!(
                 "No quota available for {short_model_name}."
             )));
         }
 
-        Err(TesRouteError::ProxyRelay(
+        Err(TesieError::ProxyRelay(
             last_err_msg.unwrap_or_else(|| "All Antigravity proxy attempts failed".into()),
         ))
     }
@@ -1497,7 +1497,7 @@ impl AntigravityEngine {
                     Ok(b) => b,
                     Err(e) => {
                         let _ = tx
-                            .send(Err(TesRouteError::Upstream {
+                            .send(Err(TesieError::Upstream {
                                 status: 502,
                                 message: format!("Antigravity stream read error: {e}"),
                             }))

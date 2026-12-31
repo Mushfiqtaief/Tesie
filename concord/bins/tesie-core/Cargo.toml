@@ -1,0 +1,50 @@
+[package]
+name = "tesie-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Lean Concord-based proxy relay and TLS-fingerprinting core for Tesie"
+repository.workspace = true
+
+[[bin]]
+name = "tesie-core"
+path = "src/main.rs"
+
+[dependencies]
+concord-common = { workspace = true, features = ["io", "zstd"] }
+concord-config = { workspace = true }
+concord-platform = { workspace = true }
+concord-net = { workspace = true }
+concord-tls = { workspace = true }
+concord-proxy = { workspace = true }
+arc-swap = { workspace = true }
+async-trait = { workspace = true }
+brotli-decompressor = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+flate2 = { workspace = true }
+futures-util = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+indexmap = { workspace = true }
+percent-encoding = { workspace = true }
+regex = { workspace = true }
+ruzstd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[lints]
+workspace = true

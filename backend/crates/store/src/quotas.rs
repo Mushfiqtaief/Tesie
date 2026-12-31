@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use tesie_core::{
     GatewaySettings, IpCandidate, IpQuota, IpQuotaStatus, ProviderConfig, ProxyNode, Result,
-    TesRouteError,
+    TesieError,
 };
 
 use crate::proxies::ProxiesRepo;
@@ -783,7 +783,7 @@ impl QuotasRepo {
         let current = self
             .get_ip_quota(ip_key)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("ip quota {ip_key} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("ip quota {ip_key} not found")))?;
 
         let new_level = (current.backoff_level + 1).min(4);
         // Queued nodes wait until the next live probe check interval (default 30s)
@@ -1245,14 +1245,14 @@ impl QuotasRepo {
         .map_err(map_sqlx_err)?;
 
         if res.rows_affected() == 0 {
-            return Err(TesRouteError::NotFound(format!(
+            return Err(TesieError::NotFound(format!(
                 "ip quota {ip_key} not found"
             )));
         }
 
         self.get_ip_quota(ip_key)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("ip quota {ip_key} not found")))
+            .ok_or_else(|| TesieError::NotFound(format!("ip quota {ip_key} not found")))
     }
 
     /// Resets many quota windows in one transaction.
@@ -1325,7 +1325,7 @@ impl QuotasRepo {
         let existing = self
             .get_ip_quota(ip_key)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("ip quota {ip_key} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("ip quota {ip_key} not found")))?;
 
         let window_duration_ms = input
             .window_duration_ms
@@ -1357,7 +1357,7 @@ impl QuotasRepo {
 
         self.get_ip_quota(ip_key)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("ip quota {ip_key} not found")))
+            .ok_or_else(|| TesieError::NotFound(format!("ip quota {ip_key} not found")))
     }
 }
 

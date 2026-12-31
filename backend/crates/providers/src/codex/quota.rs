@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tesie_core::{
     CodexModelQuotaEntry, CodexQuotaSnapshot, CodexWindowQuota, ProviderConnection, Result,
-    TesRouteError,
+    TesieError,
 };
 use tesie_proxy::MihomoController;
 use tesie_store::{now_ms, Store};
@@ -143,7 +143,7 @@ pub async fn fetch_codex_account_quota(
 
     let access_token = auth_data.access_token.clone();
     if access_token.is_empty() {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "Codex account has no access token. Please re-authenticate.".into(),
         ));
     }
@@ -161,7 +161,7 @@ pub async fn fetch_codex_account_quota(
         req = req.header("ChatGPT-Account-ID", acc_id);
     }
 
-    let resp = req.send().await.map_err(|e| TesRouteError::Upstream {
+    let resp = req.send().await.map_err(|e| TesieError::Upstream {
         status: 502,
         message: format!("Failed to reach Codex usage API: {e}"),
     })?;
@@ -169,7 +169,7 @@ pub async fn fetch_codex_account_quota(
     let status = resp.status().as_u16();
     if status != 200 {
         let err_text = resp.text().await.unwrap_or_default();
-        return Err(TesRouteError::Upstream {
+        return Err(TesieError::Upstream {
             status,
             message: format!("Codex usage API returned HTTP {status}: {err_text}"),
         });
@@ -178,7 +178,7 @@ pub async fn fetch_codex_account_quota(
     let data: Value = resp
         .json()
         .await
-        .map_err(|e| TesRouteError::Internal(format!("Parse Codex usage JSON: {e}")))?;
+        .map_err(|e| TesieError::Internal(format!("Parse Codex usage JSON: {e}")))?;
 
     // Also fetch reset credits
     let mut reset_credits_count: u32 = data
@@ -308,7 +308,7 @@ pub async fn redeem_codex_reset_credit(
         .connections()
         .get_connection(conn_id)
         .await?
-        .ok_or_else(|| TesRouteError::NotFound(format!("Connection {conn_id} not found")))?;
+        .ok_or_else(|| TesieError::NotFound(format!("Connection {conn_id} not found")))?;
 
     let mut auth_data: CodexAuthData = conn
         .auth_data_json
@@ -356,7 +356,7 @@ pub async fn redeem_codex_reset_credit(
         req = req.header("ChatGPT-Account-ID", acc_id);
     }
 
-    let resp = req.send().await.map_err(|e| TesRouteError::Upstream {
+    let resp = req.send().await.map_err(|e| TesieError::Upstream {
         status: 502,
         message: format!("Failed to reach Codex redeem credit API: {e}"),
     })?;
@@ -364,7 +364,7 @@ pub async fn redeem_codex_reset_credit(
     let status = resp.status().as_u16();
     if !resp.status().is_success() {
         let err_text = resp.text().await.unwrap_or_default();
-        return Err(TesRouteError::BadRequest(format!(
+        return Err(TesieError::BadRequest(format!(
             "Failed to redeem Codex reset credit (HTTP {status}): {err_text}"
         )));
     }

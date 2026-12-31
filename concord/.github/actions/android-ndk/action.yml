@@ -1,0 +1,51 @@
+name: android-ndk
+description: >-
+  Installs the NDK FlClash's `cargoCore` builds `libconcord.so` with and sets the variables it sets for one target.
+
+inputs:
+  target:
+    description: The Rust target, such as aarch64-linux-android
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install the NDK
+      shell: bash
+      env:
+        NDK_VERSION: 28.2.13676358
+      run: |
+        "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+        echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+    - name: Point cargo at the NDK
+      shell: bash
+      env:
+        API: 24
+        TARGET: ${{ inputs.target }}
+      run: |
+        # The clang prefix and the CMake ABI FlClash's `cargoCore` gives each target.
+        case "$TARGET" in
+          aarch64-linux-android) prefix=$TARGET abi=arm64-v8a ;;
+          armv7-linux-androideabi) prefix=armv7a-linux-androideabi abi=armeabi-v7a ;;
+          x86_64-linux-android) prefix=$TARGET abi=x86_64 ;;
+          *) echo "no Android ABI for $TARGET" >&2; exit 1 ;;
+        esac
+        ndk=$ANDROID_NDK_ROOT
+        host=$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/)
+        clang=${host}bin/$prefix$API-clang
+        under=${TARGET//-/_}
+        upper=${under^^}
+        toolchain=$RUNNER_TEMP/android.toolchain.cmake
+        printf 'set(ANDROID_ABI "%s")\nset(ANDROID_PLATFORM "android-%s")\ninclude("%s")\n' \
+          "$abi" "$API" "$ndk/build/cmake/android.toolchain.cmake" > "$toolchain"
+        {
+          echo "ANDROID_NDK_HOME=$ndk"
+          echo "CC_$under=$clang"
+          echo "CXX_$under=$clang++"
+          echo "AR_$under=${host}bin/llvm-ar"
+          echo "CARGO_TARGET_${upper}_LINKER=$clang"
+          echo "CMAKE_TOOLCHAIN_FILE_$under=$toolchain"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_$under=--sysroot=${host}sysroot --target=$prefix$API"
+          echo "BORING_BSSL_RUST_CPPLIB=c++_static"
+        } >> "$GITHUB_ENV"

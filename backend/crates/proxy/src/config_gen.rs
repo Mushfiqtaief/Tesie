@@ -1,10 +1,10 @@
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use serde_json::{json, Map, Value};
-use tesie_core::{ProxyNode, Result, TesRouteError};
+use tesie_core::{ProxyNode, Result, TesieError};
 use url::Url;
 
-pub const TESROUTE_POOL_GROUP: &str = "TESIE_POOL";
+pub const TESIE_POOL_GROUP: &str = "TESIE_POOL";
 pub const DEFAULT_MIHOMO_TEST_URL: &str = tesie_core::DEFAULT_PROXY_TEST_URL;
 
 pub fn validate_proxy_url(proxy_url: &str) -> Result<()> {
@@ -15,7 +15,7 @@ pub fn validate_proxy_url(proxy_url: &str) -> Result<()> {
 pub fn parse_proxy_url_to_mihomo(name: &str, proxy_url: &str) -> Result<Value> {
     let trimmed = proxy_url.trim();
     if trimmed.is_empty() {
-        return Err(TesRouteError::BadRequest("proxy_url is empty".into()));
+        return Err(TesieError::BadRequest("proxy_url is empty".into()));
     }
     // Rotating-gateway marker: `pool+<url>` (and `#pool` fragments, which
     // Url::parse already ignores) select fresh-connection relay semantics.
@@ -29,12 +29,12 @@ pub fn parse_proxy_url_to_mihomo(name: &str, proxy_url: &str) -> Result<Value> {
     }
 
     let parsed = Url::parse(trimmed)
-        .map_err(|e| TesRouteError::BadRequest(format!("invalid proxy URL {trimmed}: {e}")))?;
+        .map_err(|e| TesieError::BadRequest(format!("invalid proxy URL {trimmed}: {e}")))?;
 
     let scheme = parsed.scheme().to_ascii_lowercase();
     let host = parsed
         .host_str()
-        .ok_or_else(|| TesRouteError::BadRequest(format!("proxy URL missing host: {trimmed}")))?;
+        .ok_or_else(|| TesieError::BadRequest(format!("proxy URL missing host: {trimmed}")))?;
 
     let mut obj = Map::new();
     obj.insert("name".into(), Value::String(name.to_string()));
@@ -79,7 +79,7 @@ pub fn parse_proxy_url_to_mihomo(name: &str, proxy_url: &str) -> Result<Value> {
             obj.insert("udp".into(), Value::Bool(true));
         }
         other => {
-            return Err(TesRouteError::BadRequest(format!(
+            return Err(TesieError::BadRequest(format!(
                 "unsupported proxy scheme '{other}' (use socks4, socks4a, socks5, socks5h, http, https, ss, or raw_outbound_json)"
             )));
         }
@@ -109,7 +109,7 @@ fn parse_ss_url(name: &str, raw: &str) -> Result<Value> {
         let decoded = decode_base64_flexible(body)?;
         let (left, right) = decoded
             .rsplit_once('@')
-            .ok_or_else(|| TesRouteError::BadRequest("invalid ss:// URL".into()))?;
+            .ok_or_else(|| TesieError::BadRequest("invalid ss:// URL".into()))?;
         return build_ss_object(name, left, right);
     };
 
@@ -125,16 +125,16 @@ fn parse_ss_url(name: &str, raw: &str) -> Result<Value> {
 fn build_ss_object(name: &str, userinfo: &str, host_port: &str) -> Result<Value> {
     let (cipher, password) = userinfo
         .split_once(':')
-        .ok_or_else(|| TesRouteError::BadRequest("ss:// missing cipher:password".into()))?;
+        .ok_or_else(|| TesieError::BadRequest("ss:// missing cipher:password".into()))?;
 
     let dummy = Url::parse(&format!("http://{host_port}"))
-        .map_err(|e| TesRouteError::BadRequest(format!("invalid ss:// host:port: {e}")))?;
+        .map_err(|e| TesieError::BadRequest(format!("invalid ss:// host:port: {e}")))?;
     let server = dummy
         .host_str()
-        .ok_or_else(|| TesRouteError::BadRequest("ss:// missing server host".into()))?;
+        .ok_or_else(|| TesieError::BadRequest("ss:// missing server host".into()))?;
     let port = dummy
         .port()
-        .ok_or_else(|| TesRouteError::BadRequest("ss:// missing server port".into()))?;
+        .ok_or_else(|| TesieError::BadRequest("ss:// missing server port".into()))?;
 
     Ok(json!({
         "name": name,
@@ -152,9 +152,9 @@ fn decode_base64_flexible(input: &str) -> Result<String> {
         .decode(input)
         .or_else(|_| URL_SAFE.decode(input))
         .or_else(|_| STANDARD.decode(input))
-        .map_err(|e| TesRouteError::BadRequest(format!("invalid base64 in ss:// URL: {e}")))?;
+        .map_err(|e| TesieError::BadRequest(format!("invalid base64 in ss:// URL: {e}")))?;
     String::from_utf8(bytes)
-        .map_err(|e| TesRouteError::BadRequest(format!("invalid utf8 in ss:// URL: {e}")))
+        .map_err(|e| TesieError::BadRequest(format!("invalid utf8 in ss:// URL: {e}")))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -188,13 +188,13 @@ pub fn node_to_mihomo_outbound(node: &ProxyNode) -> Result<Option<Value>> {
         && !raw_json.is_empty()
     {
         let mut val: Value = serde_json::from_str(raw_json).map_err(|e| {
-            TesRouteError::BadRequest(format!(
+            TesieError::BadRequest(format!(
                 "invalid raw_outbound_json for {}: {e}",
                 node.name
             ))
         })?;
         let obj = val.as_object_mut().ok_or_else(|| {
-            TesRouteError::BadRequest(format!(
+            TesieError::BadRequest(format!(
                 "raw_outbound_json for {} must be a JSON object",
                 node.name
             ))
@@ -220,7 +220,7 @@ pub fn node_to_mihomo_outbound(node: &ProxyNode) -> Result<Option<Value>> {
 /// which would leave every other proxy in the store missing from the core.
 fn validate_wireguard_outbound(name: &str, outbound: &Value) -> Result<()> {
     let bad = |reason: &str| {
-        Err(TesRouteError::BadRequest(format!(
+        Err(TesieError::BadRequest(format!(
             "invalid wireguard outbound for {name}: {reason}"
         )))
     };
@@ -293,7 +293,7 @@ pub fn generate_mihomo_yaml_with_test_url(
         .unwrap_or(DEFAULT_MIHOMO_TEST_URL);
 
     let proxy_groups = vec![json!({
-        "name": TESROUTE_POOL_GROUP,
+        "name": TESIE_POOL_GROUP,
         "type": "select",
         "url": effective_test_url,
         "proxies": pool_member_names,
@@ -329,7 +329,7 @@ pub fn generate_mihomo_yaml_with_test_url(
     });
 
     serde_yaml::to_string(&doc)
-        .map_err(|e| TesRouteError::Internal(format!("serialize mihomo yaml: {e}")))
+        .map_err(|e| TesieError::Internal(format!("serialize mihomo yaml: {e}")))
 }
 
 #[cfg(test)]
@@ -396,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn generates_yaml_with_tesroute_pool_group_and_skips_direct() {
+    fn generates_yaml_with_tesie_pool_group_and_skips_direct() {
         let nodes = vec![
             mk_node("DIRECT", None, None, true),
             mk_node("p1", Some("http://127.0.0.1:8080"), None, false),

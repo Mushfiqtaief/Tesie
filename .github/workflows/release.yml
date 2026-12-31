@@ -54,21 +54,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: 'stable'
-          cache-dependency-path: mihomo/go.sum
-
-      - name: Test & build TesieCore
-        working-directory: mihomo
+      - name: Install Concord native build deps
         run: |
-          go test ./hub/route -run TestTesRoute
-          mkdir -p ../.data/bin
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../.data/bin/tesie-core .
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev nasm ninja-build pkg-config
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Cache Concord Cargo workspace
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: concord
+
+      - name: Test & build TesieCore (Concord Lean)
+        working-directory: concord
+        run: |
+          cargo test -p concord-tls opencode_bun
+          cargo test -p concord-proxy --lib socks4
+          cargo test -p tesie-core
+          mkdir -p ../.data/bin
+          cargo build --release -p tesie-core --bin tesie-core
+          cp target/release/tesie-core ../.data/bin/tesie-core
 
       - name: Cache Cargo workspace
         uses: Swatinem/rust-cache@v2
@@ -146,27 +155,57 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: 'stable'
-          cache-dependency-path: mihomo/go.sum
-
-      - name: Build TesieCore (${{ matrix.goos }}/${{ matrix.goarch }})
-        working-directory: mihomo
-        shell: bash
-        env:
-          CGO_ENABLED: "0"
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
+      - name: Install Linux Concord native build deps
+        if: "startsWith(matrix.os, 'ubuntu-')"
         run: |
-          mkdir -p ../stage/bin
-          go build -trimpath -ldflags="-s -w" -o "../stage/bin/tesie-core${{ matrix.bin_ext }}" .
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev nasm ninja-build pkg-config
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: '1.100.0'
           targets: ${{ matrix.rust_target }}
+
+      - name: Cache Concord Cargo workspace
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: concord
+          key: ${{ matrix.rust_target }}
+
+      - name: Install macOS Concord native build deps
+        if: "startsWith(matrix.os, 'macos-')"
+        shell: bash
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          command -v nasm >/dev/null || brew install nasm
+
+      - name: Install Windows Concord native build deps
+        if: "startsWith(matrix.os, 'windows-')"
+        shell: pwsh
+        run: |
+          if (Test-Path 'C:\Program Files\LLVM\bin') {
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if (Test-Path 'C:\Program Files\NASM') {
+              "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            }
+          }
+
+      - name: Build TesieCore (Concord, ${{ matrix.rust_target }})
+        working-directory: concord
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          mkdir -p ../stage/bin
+          cargo build --release -p tesie-core --bin tesie-core --target "${{ matrix.rust_target }}"
+          cp "target/${{ matrix.rust_target }}/release/tesie-core${{ matrix.bin_ext }}" "../stage/bin/tesie-core${{ matrix.bin_ext }}"
 
       - name: Cache Cargo workspace
         uses: Swatinem/rust-cache@v2

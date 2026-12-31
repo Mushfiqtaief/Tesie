@@ -4,7 +4,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
-use tesie_core::{ApiKeyRecord, Result, TesRouteError};
+use tesie_core::{ApiKeyRecord, Result, TesieError};
 use uuid::Uuid;
 
 use crate::{map_sqlx_err, now_ms, StoreRuntimeCache};
@@ -56,7 +56,7 @@ impl KeysRepo {
     pub async fn create_key(&self, input: CreateApiKeyInput) -> Result<CreatedApiKey> {
         let name = input.name.trim().to_string();
         if name.is_empty() {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "api key name cannot be empty".into(),
             ));
         }
@@ -92,7 +92,7 @@ impl KeysRepo {
         let record = self
             .get_by_id(&id)
             .await?
-            .ok_or_else(|| TesRouteError::Store("created key missing".into()))?;
+            .ok_or_else(|| TesieError::Store("created key missing".into()))?;
         self.invalidate_enabled_cache();
         Ok(CreatedApiKey { record, raw_key })
     }
@@ -168,17 +168,17 @@ impl KeysRepo {
             .as_ref()
             .map(row_to_key)
             .transpose()?
-            .ok_or_else(|| TesRouteError::Unauthorized("invalid API key".into()))?;
+            .ok_or_else(|| TesieError::Unauthorized("invalid API key".into()))?;
 
         if !record.enabled {
-            return Err(TesRouteError::Unauthorized("API key is disabled".into()));
+            return Err(TesieError::Unauthorized("API key is disabled".into()));
         }
 
         if let Some(req_limit) = record.quota_requests_limit
             && req_limit >= 0
             && record.quota_requests_used >= req_limit
         {
-            return Err(TesRouteError::ApiKeyQuotaExceeded(format!(
+            return Err(TesieError::ApiKeyQuotaExceeded(format!(
                 "request quota reached ({}/{})",
                 record.quota_requests_used, req_limit
             )));
@@ -188,7 +188,7 @@ impl KeysRepo {
             && tok_limit >= 0
             && record.quota_tokens_used >= tok_limit
         {
-            return Err(TesRouteError::ApiKeyQuotaExceeded(format!(
+            return Err(TesieError::ApiKeyQuotaExceeded(format!(
                 "token quota reached ({}/{})",
                 record.quota_tokens_used, tok_limit
             )));
@@ -218,7 +218,7 @@ impl KeysRepo {
         let existing = self
             .get_by_id(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("api key {id} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("api key {id} not found")))?;
 
         let next_name = input
             .name
@@ -254,7 +254,7 @@ impl KeysRepo {
         self.invalidate_enabled_cache();
         self.get_by_id(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("api key {id} not found")))
+            .ok_or_else(|| TesieError::NotFound(format!("api key {id} not found")))
     }
 
     pub async fn delete_key(&self, id: &str) -> Result<()> {
@@ -264,7 +264,7 @@ impl KeysRepo {
             .await
             .map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
-            return Err(TesRouteError::NotFound(format!("api key {id} not found")));
+            return Err(TesieError::NotFound(format!("api key {id} not found")));
         }
         self.invalidate_enabled_cache();
         Ok(())

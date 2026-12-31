@@ -17,7 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
 use serde_json::{json, Value};
-use tesie_core::{apply_token_saver_to_request, Result, TesRouteError, WireFormat};
+use tesie_core::{apply_token_saver_to_request, Result, TesieError, WireFormat};
 use tesie_providers::{ModelCatalogCache, OpenCodeEngine, ProviderRequest};
 use tesie_proxy::MihomoController;
 use tesie_store::Store;
@@ -128,7 +128,7 @@ async fn authorize_client(state: &GatewayState, headers: &HeaderMap) -> Result<O
     }
 
     let token = extract_bearer_or_api_key(headers).ok_or_else(|| {
-        TesRouteError::Unauthorized("missing API key in Authorization or x-api-key header".into())
+        TesieError::Unauthorized("missing API key in Authorization or x-api-key header".into())
     })?;
     let rec = state.store.keys().verify_and_check_quota(token).await?;
     Ok(Some(rec.id))
@@ -1174,7 +1174,7 @@ async fn handle_gateway_request_with_auth(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
     else {
-        return error_to_response(&TesRouteError::BadRequest(
+        return error_to_response(&TesieError::BadRequest(
             "missing required 'model' string field".into(),
         ));
     };
@@ -1371,20 +1371,20 @@ async fn handle_gateway_request_with_auth(
             }
         } else if let Some(combo) = maybe_combo {
         if !combo.enabled {
-            return error_to_response(&TesRouteError::BadRequest(format!(
+            return error_to_response(&TesieError::BadRequest(format!(
                 "combo '{}' is currently disabled",
                 combo.name
             )));
         }
         let ordered = order_combo_models(&combo.models, &combo.strategy);
         if ordered.is_empty() {
-            return error_to_response(&TesRouteError::BadRequest(format!(
+            return error_to_response(&TesieError::BadRequest(format!(
                 "combo '{}' has no models configured",
                 combo.name
             )));
         }
 
-        let mut last_err: Option<TesRouteError> = None;
+        let mut last_err: Option<TesieError> = None;
         let mut success = None;
         for candidate_model in ordered {
             let mut candidate_body = body.clone();
@@ -1430,7 +1430,7 @@ async fn handle_gateway_request_with_auth(
             Some(r) => (r, Some(combo.name), None),
             None => {
                 let err = last_err.unwrap_or_else(|| {
-                    TesRouteError::Internal("all models in combo failed".into())
+                    TesieError::Internal("all models in combo failed".into())
                 });
                 return error_to_response(&err);
             }
@@ -1653,24 +1653,24 @@ fn attach_proxy_headers(
 ) {
     if let Ok(val) = HeaderValue::from_str(proxy_name) {
         headers.insert(HeaderName::from_static("x-tesie-proxy"), val.clone());
-        headers.insert(HeaderName::from_static("x-tesroute-proxy"), val);
+        headers.insert(HeaderName::from_static("x-tesie-proxy"), val);
     }
     if let Some(ip) = egress_ip
         && !ip.is_empty()
         && let Ok(val) = HeaderValue::from_str(ip)
     {
         headers.insert(HeaderName::from_static("x-tesie-egress-ip"), val.clone());
-        headers.insert(HeaderName::from_static("x-tesroute-egress-ip"), val);
+        headers.insert(HeaderName::from_static("x-tesie-egress-ip"), val);
     }
     if let Ok(val) = HeaderValue::from_str(resolved_model) {
         headers.insert(HeaderName::from_static("x-tesie-model"), val.clone());
-        headers.insert(HeaderName::from_static("x-tesroute-model"), val);
+        headers.insert(HeaderName::from_static("x-tesie-model"), val);
     }
     if let Some(combo) = combo_name
         && let Ok(val) = HeaderValue::from_str(combo)
     {
         headers.insert(HeaderName::from_static("x-tesie-combo"), val.clone());
-        headers.insert(HeaderName::from_static("x-tesroute-combo"), val);
+        headers.insert(HeaderName::from_static("x-tesie-combo"), val);
     }
     if tokens_saved > 0
         && let Ok(val) = HeaderValue::from_str(&tokens_saved.to_string())
@@ -1682,11 +1682,11 @@ fn attach_proxy_headers(
 /// Rejects `n != 1` chat completions (maurerr opencode2api behavior): the
 /// gateway serves a single completion, and silently dropping extra choices
 /// would return fewer than the client asked for.
-fn validate_n(body: &Value) -> std::result::Result<(), TesRouteError> {
+fn validate_n(body: &Value) -> std::result::Result<(), TesieError> {
     if let Some(raw) = body.get("n")
         && raw.as_f64() != Some(1.0)
     {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "n must be 1; multiple choices are not supported".into(),
         ));
     }
@@ -1740,7 +1740,7 @@ fn note_rotation_success(model: &str) {
     }
 }
 
-fn note_rotation_failure(model: &str, err: &TesRouteError, now_ms: i64) {
+fn note_rotation_failure(model: &str, err: &TesieError, now_ms: i64) {
     let pause_ms = rotation_pause_ms(err);
     let Ok(mut st) = ROTATION_STATE.lock() else {
         return;
@@ -1766,7 +1766,7 @@ fn note_rotation_failure(model: &str, err: &TesRouteError, now_ms: i64) {
 /// Pause length for a quota-flavored error, or `-1` for an ordinary failure.
 /// Quota errors pause immediately (Retry-After hint when the error carries
 /// one, else 60s); ordinary failures only count toward the 3-strike pause.
-fn rotation_pause_ms(err: &TesRouteError) -> i64 {
+fn rotation_pause_ms(err: &TesieError) -> i64 {
     const QUOTA_MARKERS: &[&str] = &[
         "insufficient_quota",
         "quota",
@@ -1788,16 +1788,16 @@ fn rotation_pause_ms(err: &TesRouteError) -> i64 {
         }
     };
     let message = match err {
-        TesRouteError::ModelCoolingDown {
+        TesieError::ModelCoolingDown {
             retry_after_secs, ..
         } => return hint_or_default(*retry_after_secs),
-        TesRouteError::AllIpsRateLimited {
+        TesieError::AllIpsRateLimited {
             retry_after_secs, ..
         } => return hint_or_default(*retry_after_secs),
-        TesRouteError::ModelQuotaExhausted(_) | TesRouteError::ApiKeyQuotaExceeded(_) => {
+        TesieError::ModelQuotaExhausted(_) | TesieError::ApiKeyQuotaExceeded(_) => {
             return ROTATION_PAUSE_QUOTA_DEFAULT_MS;
         }
-        TesRouteError::Upstream { message, .. } => message.as_str(),
+        TesieError::Upstream { message, .. } => message.as_str(),
         _ => return -1,
     };
     let lower = message.to_ascii_lowercase();
@@ -1818,10 +1818,10 @@ async fn dispatch_rotation_group(
     group: &tesie_core::RotationGroup,
 ) -> std::result::Result<
     (tesie_providers::ProviderStreamResponse, String),
-    TesRouteError,
+    TesieError,
 > {
     let now = tesie_store::now_ms();
-    let mut last_err: Option<TesRouteError> = None;
+    let mut last_err: Option<TesieError> = None;
     for candidate_model in &group.order {
         let candidate_model = candidate_model.trim();
         if candidate_model.is_empty() || candidate_model.eq_ignore_ascii_case(&group.alias) {
@@ -1864,7 +1864,7 @@ async fn dispatch_rotation_group(
         }
     }
     Err(last_err.unwrap_or_else(|| {
-        TesRouteError::BadRequest(format!(
+        TesieError::BadRequest(format!(
             "rotation group '{}' has no available models (all paused or failed)",
             group.alias
         ))
@@ -1879,15 +1879,15 @@ fn attach_rotation_headers(
     let Some(group) = group else { return };
     if let Ok(val) = HeaderValue::from_str(&group.alias) {
         headers.insert(HeaderName::from_static("x-tesie-rotation-group"), val.clone());
-        headers.insert(HeaderName::from_static("x-tesroute-rotation-group"), val);
+        headers.insert(HeaderName::from_static("x-tesie-rotation-group"), val);
     }
     if let Ok(val) = HeaderValue::from_str(member_model) {
         headers.insert(HeaderName::from_static("x-tesie-resolved-model"), val.clone());
-        headers.insert(HeaderName::from_static("x-tesroute-resolved-model"), val);
+        headers.insert(HeaderName::from_static("x-tesie-resolved-model"), val);
     }
 }
 
-fn error_to_response(err: &TesRouteError) -> Response {
+fn error_to_response(err: &TesieError) -> Response {
     let (status, retry_after, body) = sse_error_payload(err);
     let mut resp = (status, Json(body)).into_response();
     if let Some(secs) = retry_after
@@ -1972,7 +1972,7 @@ mod tests {
         ] {
             let err = validate_n(&bad).unwrap_err();
             assert!(
-                matches!(err, TesRouteError::BadRequest(_)),
+                matches!(err, TesieError::BadRequest(_)),
                 "n={:?} must be a 400-class rejection",
                 bad.get("n")
             );
@@ -2002,32 +2002,32 @@ mod tests {
     #[test]
     fn rotation_pause_classifies_quota_errors() {
         assert_eq!(
-            rotation_pause_ms(&TesRouteError::ModelQuotaExhausted("insufficient_quota".into())),
+            rotation_pause_ms(&TesieError::ModelQuotaExhausted("insufficient_quota".into())),
             ROTATION_PAUSE_QUOTA_DEFAULT_MS
         );
         assert_eq!(
-            rotation_pause_ms(&TesRouteError::ModelCoolingDown {
+            rotation_pause_ms(&TesieError::ModelCoolingDown {
                 message: "rate limit".into(),
                 retry_after_secs: 240,
             }),
             240_000
         );
         assert_eq!(
-            rotation_pause_ms(&TesRouteError::AllIpsRateLimited {
+            rotation_pause_ms(&TesieError::AllIpsRateLimited {
                 retry_after_secs: 30,
                 last_error: None,
             }),
             30_000
         );
         assert_eq!(
-            rotation_pause_ms(&TesRouteError::Upstream {
+            rotation_pause_ms(&TesieError::Upstream {
                 status: 429,
                 message: "Too Many Requests".into(),
             }),
             ROTATION_PAUSE_QUOTA_DEFAULT_MS
         );
         assert_eq!(
-            rotation_pause_ms(&TesRouteError::ProxyRelay("dial timeout".into())),
+            rotation_pause_ms(&TesieError::ProxyRelay("dial timeout".into())),
             -1
         );
     }
@@ -2039,14 +2039,14 @@ mod tests {
         assert!(!is_rotation_paused(&model, now));
         note_rotation_failure(
             &model,
-            &TesRouteError::ModelQuotaExhausted("insufficient_quota".into()),
+            &TesieError::ModelQuotaExhausted("insufficient_quota".into()),
             now,
         );
         assert!(is_rotation_paused(&model, now + 1_000));
         note_rotation_success(&model);
         assert!(!is_rotation_paused(&model, now + 1_000));
         for _ in 0..ROTATION_FAILURE_THRESHOLD {
-            note_rotation_failure(&model, &TesRouteError::ProxyRelay("boom".into()), now);
+            note_rotation_failure(&model, &TesieError::ProxyRelay("boom".into()), now);
         }
         assert!(is_rotation_paused(&model, now + 1_000));
         note_rotation_success(&model);

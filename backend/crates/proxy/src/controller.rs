@@ -10,7 +10,7 @@ use futures::stream::{self, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tesie_core::{Result, TesRouteError};
+use tesie_core::{Result, TesieError};
 use tesie_store::{now_ms, Store};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 use crate::config_gen::{
-    generate_mihomo_yaml_with_test_url, DEFAULT_MIHOMO_TEST_URL, TESROUTE_POOL_GROUP,
+    generate_mihomo_yaml_with_test_url, DEFAULT_MIHOMO_TEST_URL, TESIE_POOL_GROUP,
 };
 
 #[derive(Debug, Clone)]
@@ -152,7 +152,7 @@ impl MihomoController {
             .pool_max_idle_per_host(512)
             .connect_timeout(Duration::from_secs(10))
             .build()
-            .map_err(|e| TesRouteError::ProxyRelay(format!("build mihomo client: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("build mihomo client: {e}")))?;
         Ok(Self {
             base_url,
             ctl_addr,
@@ -181,11 +181,11 @@ impl MihomoController {
         let work_dir_cfg = cfg.work_dir.clone();
         tokio::task::spawn_blocking(move || std::fs::create_dir_all(&work_dir_cfg))
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("create mihomo work_dir: {e}")))?
-            .map_err(|e| TesRouteError::ProxyRelay(format!("create mihomo work_dir: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("create mihomo work_dir: {e}")))?
+            .map_err(|e| TesieError::ProxyRelay(format!("create mihomo work_dir: {e}")))?;
 
         let abs_work_dir = std::path::absolute(&cfg.work_dir)
-            .map_err(|e| TesRouteError::ProxyRelay(format!("resolve work_dir: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("resolve work_dir: {e}")))?;
         let config_path = abs_work_dir.join("config.yaml");
 
         // Register/warm the WARP pool before reading nodes so the generated config
@@ -207,15 +207,15 @@ impl MihomoController {
         let write_path = config_path.clone();
         tokio::task::spawn_blocking(move || std::fs::write(&write_path, yaml))
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("write mihomo config.yaml: {e}")))?
-            .map_err(|e| TesRouteError::ProxyRelay(format!("write mihomo config.yaml: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("write mihomo config.yaml: {e}")))?
+            .map_err(|e| TesieError::ProxyRelay(format!("write mihomo config.yaml: {e}")))?;
 
         // Reclaim only orphans tied to this work_dir. A by-image kill also took out the
         // production daemon, so start_managed in tests killed the live app.
         let orphans_dir = abs_work_dir.clone();
         let orphans = tokio::task::spawn_blocking(move || kill_orphans_for_work_dir(&orphans_dir))
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("reclaim orphan TesieCore: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("reclaim orphan TesieCore: {e}")))?;
         let _ = orphans;
         tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -235,7 +235,7 @@ impl MihomoController {
         }
 
         let mut child = cmd.spawn().map_err(|e| {
-            TesRouteError::ProxyRelay(format!(
+            TesieError::ProxyRelay(format!(
                 "failed to spawn TesieCore at {}: {e}",
                 cfg.bin_path.display()
             ))
@@ -256,7 +256,7 @@ impl MihomoController {
                 .pool_max_idle_per_host(512)
                 .connect_timeout(Duration::from_secs(10))
                 .build()
-                .map_err(|e| TesRouteError::ProxyRelay(format!("build mihomo client: {e}")))?,
+                .map_err(|e| TesieError::ProxyRelay(format!("build mihomo client: {e}")))?,
             child: Mutex::new(Some(child)),
             quarantined_proxies: Mutex::new(HashMap::new()),
             reload_lock: tokio::sync::Mutex::new(()),
@@ -276,7 +276,7 @@ impl MihomoController {
         let mut last_err: Option<String> = None;
         loop {
             if let Some(status) = controller.try_wait_child()? {
-                return Err(TesRouteError::ProxyRelay(format!(
+                return Err(TesieError::ProxyRelay(format!(
                     "TesieCore exited prematurely with status {status}"
                 )));
             }
@@ -294,7 +294,7 @@ impl MihomoController {
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(TesRouteError::ProxyRelay(format!(
+                return Err(TesieError::ProxyRelay(format!(
                     "timed out waiting for TesieCore /tesie/health ({})",
                     last_err.as_deref().unwrap_or("no response")
                 )));
@@ -308,7 +308,7 @@ impl MihomoController {
         if let Some(child) = guard.as_mut() {
             return child
                 .try_wait()
-                .map_err(|e| TesRouteError::ProxyRelay(format!("check mihomo process: {e}")));
+                .map_err(|e| TesieError::ProxyRelay(format!("check mihomo process: {e}")));
         }
         Ok(None)
     }
@@ -379,8 +379,8 @@ impl MihomoController {
             let write_path = config_path.clone();
             tokio::task::spawn_blocking(move || std::fs::write(&write_path, yaml))
                 .await
-                .map_err(|e| TesRouteError::ProxyRelay(format!("write config.yaml: {e}")))?
-                .map_err(|e| TesRouteError::ProxyRelay(format!("write config.yaml: {e}")))?;
+                .map_err(|e| TesieError::ProxyRelay(format!("write config.yaml: {e}")))?
+                .map_err(|e| TesieError::ProxyRelay(format!("write config.yaml: {e}")))?;
 
             let mut cmd = tokio::process::Command::new(bin_path);
             cmd.arg("-d")
@@ -453,18 +453,18 @@ impl MihomoController {
         let resp = req
             .send()
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("health check failed: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("health check failed: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(TesRouteError::ProxyRelay(format!(
+            return Err(TesieError::ProxyRelay(format!(
                 "TesieCore health status {status}: {text}"
             )));
         }
         let health = resp
             .json::<MihomoHealth>()
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("parse health JSON: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("parse health JSON: {e}")))?;
         *self.health_cache.write().await = Some((now_ms(), health.clone()));
         Ok(health)
     }
@@ -528,7 +528,7 @@ impl MihomoController {
                     );
                     return Ok(Arc::clone(stale));
                 }
-                Err(TesRouteError::ProxyRelay(format!(
+                Err(TesieError::ProxyRelay(format!(
                     "mihomo /proxies timed out after {STATES_FETCH_TIMEOUT_MS}ms"
                 )))
             }
@@ -552,11 +552,11 @@ impl MihomoController {
         let resp = req
             .send()
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("mihomo /proxies failed: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("mihomo /proxies failed: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(TesRouteError::ProxyRelay(format!(
+            return Err(TesieError::ProxyRelay(format!(
                 "mihomo /proxies status {status}: {text}"
             )));
         }
@@ -564,7 +564,7 @@ impl MihomoController {
         let payload: Value = resp
             .json()
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("parse mihomo /proxies JSON: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("parse mihomo /proxies JSON: {e}")))?;
 
         let quarantined: HashMap<String, i64> = if apply_quarantine {
             self.quarantined_proxies
@@ -640,11 +640,11 @@ impl MihomoController {
         let resp = req
             .send()
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("mihomo delay test {proxy_name}: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("mihomo delay test {proxy_name}: {e}")))?;
 
         if resp.status().is_success() {
             let body: Value = resp.json().await.map_err(|e| {
-                TesRouteError::ProxyRelay(format!("parse mihomo delay JSON: {e}"))
+                TesieError::ProxyRelay(format!("parse mihomo delay JSON: {e}"))
             })?;
             let delay = body
                 .get("delay")
@@ -665,12 +665,12 @@ impl MihomoController {
         }
 
         let text = resp.text().await.unwrap_or_default();
-        Err(TesRouteError::ProxyRelay(format!(
+        Err(TesieError::ProxyRelay(format!(
             "mihomo delay test {proxy_name} returned {code}: {text}"
         )))
     }
 
-    /// Uses Mihomo's built-in group latency test (`GET /group/TESROUTE_POOL/delay`) to test
+    /// Uses Mihomo's built-in group latency test (`GET /group/TESIE_POOL/delay`) to test
     /// all proxies in the global pool concurrently, then syncs Mihomo's authoritative `alive`
     /// and `delay` states into SQLite.
     pub async fn test_all_delays(
@@ -695,7 +695,7 @@ impl MihomoController {
             .or_else(|| configured_url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
             .unwrap_or(DEFAULT_MIHOMO_TEST_URL);
 
-        let encoded_group = encode_uri_path_segment(TESROUTE_POOL_GROUP);
+        let encoded_group = encode_uri_path_segment(TESIE_POOL_GROUP);
         let mut req = self
             .http
             .get(format!("{}/group/{}/delay", self.base_url, encoded_group))
@@ -980,15 +980,15 @@ impl MihomoController {
             let parent = parent.to_path_buf();
             tokio::task::spawn_blocking(move || std::fs::create_dir_all(parent))
                 .await
-                .map_err(|e| TesRouteError::ProxyRelay(format!("create config dir: {e}")))?
-                .map_err(|e| TesRouteError::ProxyRelay(format!("create config dir: {e}")))?;
+                .map_err(|e| TesieError::ProxyRelay(format!("create config dir: {e}")))?
+                .map_err(|e| TesieError::ProxyRelay(format!("create config dir: {e}")))?;
         }
         let write_path = config_path.clone();
         let yaml_for_disk = yaml.clone();
         tokio::task::spawn_blocking(move || std::fs::write(&write_path, &yaml_for_disk))
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("write config.yaml: {e}")))?
-            .map_err(|e| TesRouteError::ProxyRelay(format!("write config.yaml: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("write config.yaml: {e}")))?
+            .map_err(|e| TesieError::ProxyRelay(format!("write config.yaml: {e}")))?;
 
         let mut req = self
             .http
@@ -1000,11 +1000,11 @@ impl MihomoController {
         let resp = req
             .send()
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("reload mihomo configs: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("reload mihomo configs: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(TesRouteError::ProxyRelay(format!(
+            return Err(TesieError::ProxyRelay(format!(
                 "mihomo /configs reload returned {status}: {body}"
             )));
         }
@@ -1048,18 +1048,18 @@ impl MihomoController {
         let resp = req
             .send()
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("probe {proxy_name}: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("probe {proxy_name}: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(TesRouteError::ProxyRelay(format!(
+            return Err(TesieError::ProxyRelay(format!(
                 "probe {proxy_name} failed ({status}): {text}"
             )));
         }
 
         resp.json::<EgressProbeResult>()
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("parse probe JSON: {e}")))
+            .map_err(|e| TesieError::ProxyRelay(format!("parse probe JSON: {e}")))
     }
 
     pub async fn probe_all_enabled(
@@ -1123,7 +1123,7 @@ impl MihomoController {
         let mut headers = HeaderMap::new();
         if !self.ctl_secret.is_empty() {
             let val = HeaderValue::from_str(&format!("Bearer {}", self.ctl_secret))
-                .map_err(|e| TesRouteError::Internal(format!("invalid ctl secret header: {e}")))?;
+                .map_err(|e| TesieError::Internal(format!("invalid ctl secret header: {e}")))?;
             headers.insert(AUTHORIZATION, val);
         }
 
@@ -1153,7 +1153,7 @@ impl MihomoController {
 
         for (k, v) in &req.headers {
             let kl = k.to_ascii_lowercase();
-            if kl == "authorization" || kl.starts_with("x-tesie-") || kl.starts_with("x-tesroute-")
+            if kl == "authorization" || kl.starts_with("x-tesie-")
             {
                 continue;
             }
@@ -1172,7 +1172,7 @@ impl MihomoController {
             .body(req.body)
             .send()
             .await
-            .map_err(|e| TesRouteError::ProxyRelay(format!("relay request failed: {e}")))?;
+            .map_err(|e| TesieError::ProxyRelay(format!("relay request failed: {e}")))?;
 
         Ok(resp)
     }
@@ -1216,7 +1216,7 @@ fn kill_orphans_for_work_dir(work_dir: &Path) {
 fn insert_header(map: &mut HeaderMap, name: &'static str, value: &str) -> Result<()> {
     let hname = HeaderName::from_static(name);
     let hval = HeaderValue::from_str(value)
-        .map_err(|e| TesRouteError::BadRequest(format!("invalid header {name}: {e}")))?;
+        .map_err(|e| TesieError::BadRequest(format!("invalid header {name}: {e}")))?;
     map.insert(hname, hval);
     Ok(())
 }

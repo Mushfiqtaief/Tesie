@@ -5,7 +5,7 @@ use bytes::Bytes;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tesie_core::{Result, TesRouteError};
+use tesie_core::{Result, TesieError};
 use tesie_store::now_ms;
 
 /// Official fallback thought signature from `luqman-v1/9router-go` (`DefaultThinkingSignature`)
@@ -927,7 +927,7 @@ pub fn build_antigravity_envelope(
     });
 
     let encoded = serde_json::to_vec(&envelope)
-        .map_err(|e| TesRouteError::Internal(format!("encode Antigravity envelope: {e}")))?;
+        .map_err(|e| TesieError::Internal(format!("encode Antigravity envelope: {e}")))?;
     Ok(Bytes::from(encoded))
 }
 

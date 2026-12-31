@@ -455,7 +455,7 @@ impl UsageRepo {
                     last_used_at: row.try_get("last_used").map_err(map_sqlx_err)?,
                 });
             }
-            Ok::<_, tesie_core::TesRouteError>(by_provider)
+            Ok::<_, tesie_core::TesieError>(by_provider)
         };
 
         let key_fut = async {
@@ -492,7 +492,7 @@ impl UsageRepo {
                     last_used_at: row.try_get("last_used").map_err(map_sqlx_err)?,
                 });
             }
-            Ok::<_, tesie_core::TesRouteError>(by_api_key)
+            Ok::<_, tesie_core::TesieError>(by_api_key)
         };
 
         let px_fut = async {
@@ -535,7 +535,7 @@ impl UsageRepo {
                     last_used_at: row.try_get("last_used").map_err(map_sqlx_err)?,
                 });
             }
-            Ok::<_, tesie_core::TesRouteError>(by_proxy)
+            Ok::<_, tesie_core::TesieError>(by_proxy)
         };
 
         let ip_fut = async {
@@ -566,7 +566,7 @@ impl UsageRepo {
                     avg_latency_ms: round2(row.try_get("avg_lat").map_err(map_sqlx_err)?),
                 });
             }
-            Ok::<_, tesie_core::TesRouteError>(by_ip)
+            Ok::<_, tesie_core::TesieError>(by_ip)
         };
 
         let model_fut = async {
@@ -613,7 +613,7 @@ impl UsageRepo {
                     last_used_at: row.try_get("last_used").map_err(map_sqlx_err)?,
                 });
             }
-            Ok::<_, tesie_core::TesRouteError>(by_model)
+            Ok::<_, tesie_core::TesieError>(by_model)
         };
 
         let recent_fut = self.list_recent_logs_since(recent_limit, since);

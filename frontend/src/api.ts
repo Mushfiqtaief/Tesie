@@ -76,7 +76,6 @@ import type {
 } from "./types";
 
 const ADMIN_TOKEN_STORAGE_KEY = "tesie_admin_token";
-const LEGACY_ADMIN_TOKEN_KEY = "tesroute_admin_token";
 
 // Admin endpoints are local, so anything past this is a stuck backend rather
 // than a slow network.
@@ -101,11 +100,7 @@ export class ApiError extends Error {
 
 export function getStoredAdminToken(): string {
   try {
-    return (
-      localStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) ||
-      localStorage.getItem(LEGACY_ADMIN_TOKEN_KEY) ||
-      ""
-    );
+    return localStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || "";
   } catch {
     return "";
   }
@@ -1216,7 +1211,6 @@ function collectSafeHeaders(headers: Headers): Record<string, string> {
     const lk = key.toLowerCase();
     if (
       lk.startsWith("x-tesie-") ||
-      lk.startsWith("x-tesroute-") ||
       lk === "content-type" ||
       lk === "x-request-id" ||
       lk === "retry-after" ||
@@ -1301,14 +1295,10 @@ export async function runPlaygroundChat(opts: {
   });
 
   const responseHeaders = collectSafeHeaders(resp.headers);
-  const proxyUsed =
-    resp.headers.get("x-tesie-proxy") ?? resp.headers.get("x-tesroute-proxy");
-  const egressIp =
-    resp.headers.get("x-tesie-egress-ip") ?? resp.headers.get("x-tesroute-egress-ip");
-  const resolvedModel =
-    resp.headers.get("x-tesie-model") ?? resp.headers.get("x-tesroute-model");
-  const comboUsed =
-    resp.headers.get("x-tesie-combo") ?? resp.headers.get("x-tesroute-combo");
+  const proxyUsed = resp.headers.get("x-tesie-proxy");
+  const egressIp = resp.headers.get("x-tesie-egress-ip");
+  const resolvedModel = resp.headers.get("x-tesie-model");
+  const comboUsed = resp.headers.get("x-tesie-combo");
 
   if (!resp.ok) {
     const raw = await resp.text();

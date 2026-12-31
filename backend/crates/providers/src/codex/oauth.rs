@@ -8,7 +8,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tesie_core::{ProviderConnection, Result, TesRouteError};
+use tesie_core::{ProviderConnection, Result, TesieError};
 use tesie_proxy::MihomoController;
 use tesie_store::{now_ms, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -175,7 +175,7 @@ pub async fn start_codex_oauth_flow(
         let listener = match TcpListener::bind(format!("127.0.0.1:{CODEX_FIXED_PORT}")).await {
             Ok(l) => l,
             Err(e) => {
-                return Err(TesRouteError::BadRequest(format!(
+                return Err(TesieError::BadRequest(format!(
                     "Port {CODEX_FIXED_PORT} is currently in use ({e}). OpenAI OAuth requires port {CODEX_FIXED_PORT}. Please free port {CODEX_FIXED_PORT} or use the 'Callback URL' / 'Import Token' tabs."
                 )));
             }
@@ -356,7 +356,7 @@ pub async fn complete_codex_oauth_from_callback_or_code(
             clean.to_string()
         };
         let parsed = Url::parse(&dummy)
-            .map_err(|e| TesRouteError::BadRequest(format!("invalid callback url: {e}")))?;
+            .map_err(|e| TesieError::BadRequest(format!("invalid callback url: {e}")))?;
 
         if let Some(err) = parsed.query_pairs().find(|(k, _)| k == "error") {
             let desc = parsed
@@ -364,14 +364,14 @@ pub async fn complete_codex_oauth_from_callback_or_code(
                 .find(|(k, _)| k == "error_description")
                 .map(|(_, v)| v.to_string())
                 .unwrap_or_else(|| err.1.to_string());
-            return Err(TesRouteError::BadRequest(format!("Codex OAuth rejected: {desc}")));
+            return Err(TesieError::BadRequest(format!("Codex OAuth rejected: {desc}")));
         }
 
         let code = parsed
             .query_pairs()
             .find(|(k, _)| k == "code")
             .map(|(_, v)| v.to_string())
-            .ok_or_else(|| TesRouteError::BadRequest("no code= found in callback URL".into()))?;
+            .ok_or_else(|| TesieError::BadRequest("no code= found in callback URL".into()))?;
 
         let red = format!(
             "{}://{}{}",
@@ -422,7 +422,7 @@ pub async fn complete_codex_oauth_from_callback_or_code(
             ("code_verifier", verifier.as_str()),
         ],
     )
-    .map_err(|e| TesRouteError::Internal(e.to_string()))?;
+    .map_err(|e| TesieError::Internal(e.to_string()))?;
     let body_str = form_builder.query().unwrap_or("").to_string();
 
     let client = codex_oauth_client();
@@ -435,7 +435,7 @@ pub async fn complete_codex_oauth_from_callback_or_code(
         .body(body_str)
         .send()
         .await
-        .map_err(|e| TesRouteError::Upstream {
+        .map_err(|e| TesieError::Upstream {
             status: 502,
             message: format!("Codex token exchange failed: {e}"),
         })?;
@@ -445,14 +445,14 @@ pub async fn complete_codex_oauth_from_callback_or_code(
 
     if status != 200 {
         let err_text = String::from_utf8_lossy(&resp_bytes);
-        return Err(TesRouteError::Upstream {
+        return Err(TesieError::Upstream {
             status,
             message: format!("Codex token exchange failed (HTTP {status}): {err_text}"),
         });
     }
 
     let token_json: Value = serde_json::from_slice(&resp_bytes)
-        .map_err(|e| TesRouteError::Internal(format!("parse token response: {e}")))?;
+        .map_err(|e| TesieError::Internal(format!("parse token response: {e}")))?;
 
     let access_token = token_json.get("access_token").and_then(Value::as_str).unwrap_or("");
     let refresh_token = token_json.get("refresh_token").and_then(Value::as_str).unwrap_or("");
@@ -460,7 +460,7 @@ pub async fn complete_codex_oauth_from_callback_or_code(
     let expires_in = token_json.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
 
     if access_token.is_empty() || refresh_token.is_empty() {
-        return Err(TesRouteError::Upstream {
+        return Err(TesieError::Upstream {
             status: 502,
             message: "Codex token exchange response missing access_token or refresh_token".into(),
         });
@@ -489,7 +489,7 @@ pub async fn complete_codex_oauth_from_callback_or_code(
         }
     });
 
-    let auth_json = serde_json::to_string(&auth_data).map_err(|e| TesRouteError::Internal(e.to_string()))?;
+    let auth_json = serde_json::to_string(&auth_data).map_err(|e| TesieError::Internal(e.to_string()))?;
 
     let conn_id = if let Some(ref acc) = account_id {
         format!("codex-{acc}")
@@ -525,7 +525,7 @@ pub async fn import_codex_refresh_token(
 ) -> Result<ProviderConnection> {
     let clean_token = raw_refresh_token.trim();
     if clean_token.is_empty() {
-        return Err(TesRouteError::BadRequest("refresh token cannot be empty".into()));
+        return Err(TesieError::BadRequest("refresh token cannot be empty".into()));
     }
 
     let client = codex_oauth_client();
@@ -544,7 +544,7 @@ pub async fn import_codex_refresh_token(
         .json(&req_body)
         .send()
         .await
-        .map_err(|e| TesRouteError::Upstream {
+        .map_err(|e| TesieError::Upstream {
             status: 502,
             message: format!("Codex token refresh direct failed: {e}"),
         })?;
@@ -554,14 +554,14 @@ pub async fn import_codex_refresh_token(
 
     if status != 200 {
         let err_text = String::from_utf8_lossy(&resp_bytes);
-        return Err(TesRouteError::Upstream {
+        return Err(TesieError::Upstream {
             status,
             message: format!("Failed to validate Codex refresh token (HTTP {status}): {err_text}"),
         });
     }
 
     let token_json: Value = serde_json::from_slice(&resp_bytes)
-        .map_err(|e| TesRouteError::Internal(format!("parse token response: {e}")))?;
+        .map_err(|e| TesieError::Internal(format!("parse token response: {e}")))?;
 
     let access_token = token_json.get("access_token").and_then(Value::as_str).unwrap_or("");
     let new_refresh = token_json.get("refresh_token").and_then(Value::as_str).unwrap_or(clean_token);
@@ -594,7 +594,7 @@ pub async fn import_codex_refresh_token(
         }
     });
 
-    let auth_json = serde_json::to_string(&auth_data).map_err(|e| TesRouteError::Internal(e.to_string()))?;
+    let auth_json = serde_json::to_string(&auth_data).map_err(|e| TesieError::Internal(e.to_string()))?;
 
     let conn_id = if let Some(ref acc) = account_id {
         format!("codex-{acc}")
@@ -641,7 +641,7 @@ pub async fn refresh_codex_tokens(
         .json(&req_body)
         .send()
         .await
-        .map_err(|e| TesRouteError::Upstream {
+        .map_err(|e| TesieError::Upstream {
             status: 502,
             message: format!("Codex token refresh direct failed: {e}"),
         })?;
@@ -651,14 +651,14 @@ pub async fn refresh_codex_tokens(
 
     if status != 200 {
         let err_text = String::from_utf8_lossy(&resp_bytes);
-        return Err(TesRouteError::Upstream {
+        return Err(TesieError::Upstream {
             status,
             message: format!("Codex token refresh failed (HTTP {status}): {err_text}"),
         });
     }
 
     let token_json: Value = serde_json::from_slice(&resp_bytes)
-        .map_err(|e| TesRouteError::Internal(format!("parse token response: {e}")))?;
+        .map_err(|e| TesieError::Internal(format!("parse token response: {e}")))?;
 
     let access_token = token_json.get("access_token").and_then(Value::as_str).unwrap_or("");
     let new_refresh = token_json.get("refresh_token").and_then(Value::as_str).unwrap_or(refresh_token);
@@ -666,7 +666,7 @@ pub async fn refresh_codex_tokens(
     let expires_in = token_json.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
 
     if access_token.is_empty() {
-        return Err(TesRouteError::Upstream {
+        return Err(TesieError::Upstream {
             status: 502,
             message: "Codex token refresh missing access_token".into(),
         });

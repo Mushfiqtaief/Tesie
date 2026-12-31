@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tesie_core::{
     canonical_antigravity_model, curated_models_for_provider, is_excluded_antigravity_model_key,
     AntigravityModelQuotaEntry, AntigravityPoolWindow, AntigravityQuotaSnapshot,
-    ProviderConnection, ProviderKind, Result, TesRouteError,
+    ProviderConnection, ProviderKind, Result, TesieError,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
 use tesie_store::{now_ms, Store};
@@ -243,18 +243,18 @@ pub async fn start_local_oauth_flow(
         Ok(l) => l,
         Err(_) => TcpListener::bind("127.0.0.1:0")
             .await
-            .map_err(|e| TesRouteError::Internal(format!("bind oauth callback port: {e}")))?,
+            .map_err(|e| TesieError::Internal(format!("bind oauth callback port: {e}")))?,
     };
     let port = listener
         .local_addr()
-        .map_err(|e| TesRouteError::Internal(format!("oauth callback addr: {e}")))?
+        .map_err(|e| TesieError::Internal(format!("oauth callback addr: {e}")))?
         .port();
     let redirect_uri = format!("http://localhost:{port}/callback");
     let state = random_hex(16);
     let (client_id, _, _) = oauth_credentials();
 
     let mut auth_url = Url::parse(GOOGLE_AUTH_URL)
-        .map_err(|e| TesRouteError::Internal(format!("parse google auth url: {e}")))?;
+        .map_err(|e| TesieError::Internal(format!("parse google auth url: {e}")))?;
     auth_url
         .query_pairs_mut()
         .append_pair("client_id", &client_id)
@@ -467,16 +467,16 @@ pub async fn complete_oauth_from_callback_or_code(
 ) -> Result<ProviderConnection> {
     let trimmed = callback_url_or_code.trim();
     if trimmed.is_empty() {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "missing callback URL or authorization code".into(),
         ));
     }
 
     let (code, derived_redirect) = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let parsed = Url::parse(trimmed)
-            .map_err(|e| TesRouteError::BadRequest(format!("invalid callback URL: {e}")))?;
+            .map_err(|e| TesieError::BadRequest(format!("invalid callback URL: {e}")))?;
         if let Some((_, err_val)) = parsed.query_pairs().find(|(k, _)| k == "error") {
-            return Err(TesRouteError::BadRequest(format!(
+            return Err(TesieError::BadRequest(format!(
                 "Google OAuth returned error: {err_val}"
             )));
         }
@@ -485,7 +485,7 @@ pub async fn complete_oauth_from_callback_or_code(
             .find(|(k, _)| k == "code")
             .map(|(_, v)| v.into_owned())
             .ok_or_else(|| {
-                TesRouteError::BadRequest("callback URL contains no ?code= parameter".into())
+                TesieError::BadRequest("callback URL contains no ?code= parameter".into())
             })?;
         let origin_path = format!(
             "{}://{}{}{}",
@@ -519,7 +519,7 @@ pub async fn complete_oauth_from_callback_or_code(
             ("grant_type", "authorization_code"),
         ],
     )
-    .map_err(|e| TesRouteError::Internal(format!("encode token form: {e}")))?
+    .map_err(|e| TesieError::Internal(format!("encode token form: {e}")))?
     .query()
     .unwrap_or("")
     .to_string();
@@ -544,7 +544,7 @@ pub async fn complete_oauth_from_callback_or_code(
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        return Err(TesRouteError::BadRequest(format!(
+        return Err(TesieError::BadRequest(format!(
             "Google token exchange returned HTTP {status}: {}",
             body.chars().take(200).collect::<String>()
         )));
@@ -553,7 +553,7 @@ pub async fn complete_oauth_from_callback_or_code(
     let tok: GoogleTokenResponse = resp
         .json()
         .await
-        .map_err(|e| TesRouteError::Internal(format!("decode Google token response: {e}")))?;
+        .map_err(|e| TesieError::Internal(format!("decode Google token response: {e}")))?;
 
     persist_and_onboard_tokens(store, mihomo, tok, None, None, &proxy_name).await
 }
@@ -568,7 +568,7 @@ pub async fn import_antigravity_refresh_token(
 ) -> Result<ProviderConnection> {
     let clean_rt = refresh_token.trim();
     if clean_rt.is_empty() {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "refresh_token cannot be empty".into(),
         ));
     }
@@ -667,7 +667,7 @@ async fn persist_and_onboard_tokens(
         onboard_checked: true,
     };
     let auth_json = serde_json::to_string(&auth_data)
-        .map_err(|e| TesRouteError::Internal(format!("serialize auth data: {e}")))?;
+        .map_err(|e| TesieError::Internal(format!("serialize auth data: {e}")))?;
 
     let display_name = custom_name
         .map(str::trim)
@@ -696,7 +696,7 @@ async fn persist_and_onboard_tokens(
         .connections()
         .get_connection(&conn.id)
         .await?
-        .ok_or_else(|| TesRouteError::NotFound("connected account missing".into()))
+        .ok_or_else(|| TesieError::NotFound("connected account missing".into()))
 }
 
 pub async fn refresh_google_access_token(
@@ -714,7 +714,7 @@ pub async fn refresh_google_access_token(
             ("grant_type", "refresh_token"),
         ],
     )
-    .map_err(|e| TesRouteError::Internal(format!("encode refresh form: {e}")))?
+    .map_err(|e| TesieError::Internal(format!("encode refresh form: {e}")))?
     .query()
     .unwrap_or("")
     .to_string();
@@ -739,7 +739,7 @@ pub async fn refresh_google_access_token(
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        return Err(TesRouteError::Unauthorized(format!(
+        return Err(TesieError::Unauthorized(format!(
             "Antigravity OAuth refresh failed ({status}): {}",
             body.chars().take(180).collect::<String>()
         )));
@@ -747,7 +747,7 @@ pub async fn refresh_google_access_token(
 
     resp.json::<GoogleTokenResponse>()
         .await
-        .map_err(|e| TesRouteError::Internal(format!("parse refresh response: {e}")))
+        .map_err(|e| TesieError::Internal(format!("parse refresh response: {e}")))
 }
 
 pub async fn ensure_fresh_auth_for_connection(
@@ -770,7 +770,7 @@ pub async fn ensure_fresh_auth_for_connection(
             auth.refresh_token = rt;
         }
         let serialized = serde_json::to_string(&auth)
-            .map_err(|e| TesRouteError::Internal(format!("serialize auth: {e}")))?;
+            .map_err(|e| TesieError::Internal(format!("serialize auth: {e}")))?;
         store
             .connections()
             .update_auth_data(&conn.id, &auth.access_token, &serialized, now)
@@ -1388,7 +1388,7 @@ pub async fn refresh_account_quota(
                 .connections()
                 .disable_banned_connection(&conn.id, reason, now_ms())
                 .await;
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 if is_account_unlicensed(&err_body) {
                     "Account auto-disabled: No active license".to_string()
                 } else {
@@ -1397,7 +1397,7 @@ pub async fn refresh_account_quota(
             ));
         }
         warn!(conn = %conn.id, status = code, "Antigravity fetchAvailableModels returned non-200");
-        return Err(TesRouteError::BadRequest(format!(
+        return Err(TesieError::BadRequest(format!(
             "Antigravity quota endpoint returned HTTP {code}"
         )));
     }
@@ -1405,7 +1405,7 @@ pub async fn refresh_account_quota(
     let data: Value = resp
         .json()
         .await
-        .map_err(|e| TesRouteError::Internal(format!("decode Antigravity quota JSON: {e}")))?;
+        .map_err(|e| TesieError::Internal(format!("decode Antigravity quota JSON: {e}")))?;
 
     let (pools, locked_families) = summary_opt.unwrap_or_default();
     let pool_map: HashMap<String, AntigravityPoolWindow> = pools
@@ -1725,7 +1725,7 @@ pub async fn fetch_available_models_raw(
         }
     }
 
-    Err(TesRouteError::NoCredentials(format!(
+    Err(TesieError::NoCredentials(format!(
         "Antigravity model list ({})",
         last_err.unwrap_or_else(|| "no enabled account".into())
     )))

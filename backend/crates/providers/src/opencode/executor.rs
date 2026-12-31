@@ -15,7 +15,7 @@ use tesie_core::catalog::{
 };
 use tesie_core::{
     IpCandidate, IpQuota, IpQuotaStatus, ParsedModel, ProviderKind, ProxyNode, Result,
-    TesRouteError, UsageLogInput, WireFormat,
+    TesieError, UsageLogInput, WireFormat,
 };
 use tesie_proxy::{IpPoolSelector, MihomoController, RelayRequest};
 use tesie_store::{now_ms, Store};
@@ -779,7 +779,7 @@ impl OpenCodeEngine {
         let status = resp.status().as_u16();
         if status == 502
             && resp.headers().get("x-tesie-proxy-used").is_none()
-            && resp.headers().get("x-tesroute-proxy-used").is_none()
+            && resp.headers().get("x-tesie-proxy-used").is_none()
         {
             self.quarantine_proxy_if_static(&proxy).await;
             if is_already_queued {
@@ -853,7 +853,7 @@ impl OpenCodeEngine {
             .quotas()
             .get_ip_quota(ip_key)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("ip quota {ip_key} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("ip quota {ip_key} not found")))?;
 
         if ip_key.starts_with("ovh:")
             || existing.provider_id == "ovh"
@@ -1280,7 +1280,7 @@ impl OpenCodeEngine {
             .get_or_default(provider.id())
             .await?;
         if !provider_cfg.enabled {
-            return Err(TesRouteError::BadRequest(format!(
+            return Err(TesieError::BadRequest(format!(
                 "provider '{}' is currently disabled in Provider Settings",
                 provider.id()
             )));
@@ -1488,7 +1488,7 @@ impl OpenCodeEngine {
             let mut breaker = self.lane_breaker.lock().unwrap();
             if !breaker.allow(now) {
                 let remaining = breaker.remaining_ms(now);
-                return Err(TesRouteError::ModelQuotaExhausted(format!(
+                return Err(TesieError::ModelQuotaExhausted(format!(
                     "No quota available for {}. Free lane paused ({remaining}ms); retry shortly.",
                     display_name_for_model(provider, &parsed.model_id)
                 )));
@@ -1527,7 +1527,7 @@ impl OpenCodeEngine {
             // trip the breaker immediately (one window, no threshold) instead
             // of letting each request re-walk an empty candidate set.
             self.lane_breaker.lock().unwrap().force_open(now);
-            return Err(TesRouteError::ModelQuotaExhausted(format!(
+            return Err(TesieError::ModelQuotaExhausted(format!(
                 "No quota available for {model_label}."
             )));
         }
@@ -1681,7 +1681,7 @@ impl OpenCodeEngine {
                         if is_local_relay_unreachable {
                             warn!("local TesieCore relay daemon (port 29090) is unreachable; aborting candidate pool rotation immediately");
                             self.lane_breaker.lock().unwrap().on_neutral();
-                            return Err(TesRouteError::ProxyRelay(
+                            return Err(TesieError::ProxyRelay(
                                 "TesieCore local relay daemon is unreachable (port 29090). Ensure tesie-core is running.".into(),
                             ));
                         }
@@ -1697,7 +1697,7 @@ impl OpenCodeEngine {
                 let status = resp.status().as_u16();
                 if status == 502
                     && resp.headers().get("x-tesie-proxy-used").is_none()
-                    && resp.headers().get("x-tesroute-proxy-used").is_none()
+                    && resp.headers().get("x-tesie-proxy-used").is_none()
                 {
                     let err_txt = resp.text().await.unwrap_or_default();
                     let lat = (now_ms() - attempt_start).max(0);
@@ -1915,7 +1915,7 @@ impl OpenCodeEngine {
                                 // any half-open probe slot) before returning —
                                 // bypassing this stranded `probe_in_flight`.
                                 self.lane_breaker.lock().unwrap().on_quota_failure(now);
-                                return Err(TesRouteError::ModelQuotaExhausted(format!(
+                                return Err(TesieError::ModelQuotaExhausted(format!(
                                     "No quota available for {model_label}."
                                 )));
                             }
@@ -2172,7 +2172,7 @@ impl OpenCodeEngine {
                         // half-open probe slot) before returning — bypassing
                         // this stranded `probe_in_flight`.
                         self.lane_breaker.lock().unwrap().on_quota_failure(now);
-                        return Err(TesRouteError::ModelQuotaExhausted(format!(
+                        return Err(TesieError::ModelQuotaExhausted(format!(
                             "No quota available for {model_label}."
                         )));
                     }
@@ -2226,7 +2226,7 @@ impl OpenCodeEngine {
                         "context length exceeded; fast-failing direct to client without proxy cooldown"
                     );
                     self.lane_breaker.lock().unwrap().on_neutral();
-                    return Err(TesRouteError::ContextLengthExceeded(
+                    return Err(TesieError::ContextLengthExceeded(
                         tesie_core::extract_clean_context_message(&err_body),
                     ));
                 }
@@ -2296,7 +2296,7 @@ impl OpenCodeEngine {
                 }
 
                 self.lane_breaker.lock().unwrap().on_neutral();
-                return Err(TesRouteError::Upstream {
+                return Err(TesieError::Upstream {
                     status,
                     message: err_body,
                 });
@@ -2321,12 +2321,12 @@ impl OpenCodeEngine {
                 .unwrap_or(false)
         {
             self.lane_breaker.lock().unwrap().on_quota_failure(now);
-            Err(TesRouteError::ModelQuotaExhausted(format!(
+            Err(TesieError::ModelQuotaExhausted(format!(
                 "No quota available for {model_label}."
             )))
         } else {
             self.lane_breaker.lock().unwrap().on_neutral();
-            Err(TesRouteError::ProxyRelay(
+            Err(TesieError::ProxyRelay(
                 last_error.unwrap_or_else(|| "All proxy attempts failed".into()),
             ))
         }
@@ -2704,7 +2704,7 @@ impl OpenCodeEngine {
                         }
                         st.finished = true;
                         return Some((
-                            Err(TesRouteError::ProxyRelay(format!(
+                            Err(TesieError::ProxyRelay(format!(
                                 "upstream stream error: {err}"
                             ))),
                             st,

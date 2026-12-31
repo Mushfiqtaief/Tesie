@@ -1,11 +1,9 @@
 # Build artifacts
 /target/
 /backend/target/
+/concord/target/
 *.exe
 *.pdb
-mihomo/tesie-core*
-mihomo/mihomo*
-mihomo/bin/
 
 # Frontend
 web/

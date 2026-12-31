@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tesie_core::{
-    FreebuffQuotaSnapshot, ParsedModel, ProviderConnection, Result, TesRouteError, UsageLogInput,
+    FreebuffQuotaSnapshot, ParsedModel, ProviderConnection, Result, TesieError, UsageLogInput,
     WireFormat, canonical_freebuff_model, freebuff_route, normalize_routing_strategy,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
@@ -496,7 +496,7 @@ impl FreebuffEngine {
             .connections()
             .get_connection(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("Connection {id} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("Connection {id} not found")))?;
         let auth: FreebuffAuthData = conn
             .auth_data_json
             .as_deref()
@@ -935,7 +935,7 @@ impl FreebuffEngine {
             .get_or_default("freebuff")
             .await?;
         if !cfg.enabled {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "provider 'freebuff' is currently disabled in Provider Settings".into(),
             ));
         }
@@ -946,7 +946,7 @@ impl FreebuffEngine {
             .filter(|c| c.enabled)
             .collect();
         if enabled_conns.is_empty() {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "No enabled Freebuff accounts configured. Connect freebuff.com via OAuth or import a Freebuff auth token.".into(),
             ));
         }
@@ -1331,7 +1331,7 @@ impl FreebuffEngine {
                                 wire_format: Some("openai".into()),
                             })
                             .await;
-                        return Err(TesRouteError::Upstream {
+                        return Err(TesieError::Upstream {
                             status: 403,
                             message: paused_msg,
                         });
@@ -1630,7 +1630,7 @@ impl FreebuffEngine {
                         .map(str::to_string);
                     let is_dial_failed = status_code == 502
                         && resp.headers().get("x-tesie-proxy-used").is_none()
-                        && resp.headers().get("x-tesroute-proxy-used").is_none();
+                        && resp.headers().get("x-tesie-proxy-used").is_none();
                     let err_text = resp.text().await.unwrap_or_default();
                     let lat = (now_ms() - attempt_start).max(1);
 
@@ -1714,7 +1714,7 @@ impl FreebuffEngine {
                                 wire_format: Some("openai".into()),
                             })
                             .await;
-                        return Err(TesRouteError::Upstream {
+                        return Err(TesieError::Upstream {
                             status: 403,
                             message: paused_msg,
                         });
@@ -1941,7 +1941,7 @@ impl FreebuffEngine {
             })
             .await;
 
-        Err(TesRouteError::UpstreamsExhausted {
+        Err(TesieError::UpstreamsExhausted {
             attempts,
             last_phase: "freebuff_exhausted".into(),
             message: err_summary,
@@ -2134,7 +2134,7 @@ impl FreebuffEngine {
                     Some(Err(err)) => {
                         st.finished = true;
                         return Some((
-                            Err(TesRouteError::ProxyRelay(format!(
+                            Err(TesieError::ProxyRelay(format!(
                                 "freebuff provider upstream stream error: {err}"
                             ))),
                             st,

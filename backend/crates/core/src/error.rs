@@ -1,9 +1,9 @@
 use thiserror::Error;
 
-pub type Result<T> = std::result::Result<T, TesRouteError>;
+pub type Result<T> = std::result::Result<T, TesieError>;
 
 #[derive(Debug, Error)]
-pub enum TesRouteError {
+pub enum TesieError {
     #[error("invalid request: {0}")]
     BadRequest(String),
 

@@ -84,8 +84,8 @@ build_from_source() {
   bold "Building Tesie from source ($src_dir)..."
 
   local missing=""
-  command -v go >/dev/null 2>&1    || missing="$missing go"
   command -v cargo >/dev/null 2>&1 || missing="$missing rust/cargo"
+  command -v cmake >/dev/null 2>&1 || missing="$missing cmake"
   if ! command -v bun >/dev/null 2>&1 && ! command -v npm >/dev/null 2>&1; then
     missing="$missing bun-or-nodejs"
   fi
@@ -93,22 +93,23 @@ build_from_source() {
     warn "Missing build tools:$missing"
     case "$OS_TAG" in
       macos)
-        warn "Install via Homebrew: brew install go rust oven-sh/bun/bun"
+        warn "Install via Homebrew: brew install cmake nasm rust oven-sh/bun/bun"
         ;;
       linux)
-        warn "Ubuntu/Debian: sudo apt update && sudo apt install -y build-essential curl git golang-go nodejs npm && curl -fsSL https://sh.rustup.rs | sh"
-        warn "Fedora/RHEL:   sudo dnf install -y gcc gcc-c++ make git golang nodejs npm && curl -fsSL https://sh.rustup.rs | sh"
-        warn "Arch Linux:    sudo pacman -S --needed base-devel git go rustup nodejs npm && rustup default stable"
-        warn "Alpine Linux:  sudo apk add build-base git go rust cargo nodejs npm"
+        warn "Ubuntu/Debian: sudo apt update && sudo apt install -y build-essential cmake clang libclang-dev nasm ninja-build pkg-config curl git nodejs npm && curl -fsSL https://sh.rustup.rs | sh"
+        warn "Fedora/RHEL:   sudo dnf install -y gcc gcc-c++ make cmake clang clang-devel nasm ninja-build pkgconf-pkg-config git nodejs npm && curl -fsSL https://sh.rustup.rs | sh"
+        warn "Arch Linux:    sudo pacman -S --needed base-devel cmake clang nasm ninja pkgconf git rustup nodejs npm && rustup default stable"
+        warn "Alpine Linux:  sudo apk add build-base cmake clang clang-dev nasm ninja pkgconfig git rust cargo nodejs npm"
         ;;
     esac
     fail "Install the missing toolchains above and re-run."
   fi
 
-  info "Building TesieCore (Go network engine)..."
+  info "Building TesieCore (lean Concord Rust proxy engine)..."
   (
-    cd "$src_dir/mihomo"
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$STAGE_DIR/bin/tesie-core" .
+    cd "$src_dir/concord"
+    cargo build --release -p tesie-core --bin tesie-core
+    cp "target/release/tesie-core" "$STAGE_DIR/bin/tesie-core"
   )
 
   info "Building Tesie dashboard SPA..."
@@ -166,7 +167,7 @@ if [ "$FROM_SOURCE" != "1" ] && [ "$REPO" != "OWNER/Tesie" ]; then
 fi
 
 if [ "$INSTALLED_VIA_ARCHIVE" -eq 0 ]; then
-  if [ -f "backend/Cargo.toml" ] && [ -f "mihomo/go.mod" ]; then
+  if [ -f "backend/Cargo.toml" ] && [ -f "concord/Cargo.toml" ]; then
     build_from_source "$(pwd)"
   elif [ "$REPO" != "OWNER/Tesie" ]; then
     command -v git >/dev/null 2>&1 || fail "git is required to clone https://github.com/${REPO}.git"

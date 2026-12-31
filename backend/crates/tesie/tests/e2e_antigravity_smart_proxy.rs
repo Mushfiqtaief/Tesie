@@ -391,7 +391,7 @@ async fn e2e_antigravity_smart_proxy_partition_sticky_and_fallback() {
     }
 
     let work_dir = std::env::temp_dir().join(format!(
-        "tesroute-e2e-ag-{}-{}",
+        "tesie-e2e-ag-{}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
@@ -683,7 +683,7 @@ async fn e2e_antigravity_smart_proxy_partition_sticky_and_fallback() {
         );
     }
 
-    // 6. Exhaust Account 1 (`429 RESOURCE_EXHAUSTED`) -> TesRoute must automatically fall back to Account 2 on `NODE - 4`!
+    // 6. Exhaust Account 1 (`429 RESOURCE_EXHAUSTED`) -> Tesie must automatically fall back to Account 2 on `NODE - 4`!
     exhaust_acct_1.store(true, Ordering::SeqCst);
     let acct_failover_res = client
         .post(format!("{base}/v1/chat/completions"))

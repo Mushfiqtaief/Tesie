@@ -15,7 +15,7 @@ use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tesie_core::{
-    FreecodeQuotaSnapshot, ParsedModel, ProviderConnection, Result, TesRouteError, UsageLogInput,
+    FreecodeQuotaSnapshot, ParsedModel, ProviderConnection, Result, TesieError, UsageLogInput,
     WireFormat, canonical_freecode_model, normalize_routing_strategy,
 };
 use tesie_proxy::{MihomoController, RelayRequest};
@@ -328,10 +328,10 @@ impl FreecodeEngine {
             .connections()
             .get_connection(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("Connection {id} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("Connection {id} not found")))?;
         let mut auth = quota::parse_auth(&conn);
         if !auth.credential_ready() {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "FreeCode account credential is incomplete".into(),
             ));
         }
@@ -397,7 +397,7 @@ impl FreecodeEngine {
             .unwrap_or_default();
         let snapshot = quota::parse_usage_snapshot(&payload, models);
         let json =
-            serde_json::to_string(&snapshot).map_err(|e| TesRouteError::Internal(e.to_string()))?;
+            serde_json::to_string(&snapshot).map_err(|e| TesieError::Internal(e.to_string()))?;
         let _ = self
             .store
             .connections()
@@ -456,14 +456,14 @@ impl FreecodeEngine {
             return Err(UpstreamError::from_body(status, &text).into());
         }
         let payload: Value = serde_json::from_str(&text).map_err(|e| {
-            TesRouteError::Upstream {
+            TesieError::Upstream {
                 status: 502,
                 message: format!("FreeCode catalog parse failed: {e}"),
             }
         })?;
         let (models, default_model) = catalog::parse_funded_models(&payload);
         if models.is_empty() {
-            return Err(TesRouteError::Upstream {
+            return Err(TesieError::Upstream {
                 status: 502,
                 message: "FreeCode funded-models catalog is empty".into(),
             });
@@ -666,7 +666,7 @@ impl FreecodeEngine {
         let jwk = auth
             .dpop_jwk
             .as_ref()
-            .ok_or_else(|| TesRouteError::BadRequest("FreeCode account has no DPoP key".into()))?;
+            .ok_or_else(|| TesieError::BadRequest("FreeCode account has no DPoP key".into()))?;
         let proof = jwk.proof(method, url, Some(access_token), now_ms() / 1000)?;
         let mut headers = protocol::client_headers(Some(auth), &self.client_version);
         headers.extend(extra_headers);
@@ -729,7 +729,7 @@ impl FreecodeEngine {
             })
             .unwrap_or(false);
         if !has_id {
-            return Err(TesRouteError::Upstream {
+            return Err(TesieError::Upstream {
                 status: 403,
                 message: "FreeCode get-session returned no user (device not registered)".into(),
             });
@@ -793,7 +793,7 @@ impl FreecodeEngine {
             .get_or_default("freecode")
             .await?;
         if !cfg.enabled {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "provider 'freecode' is currently disabled in Provider Settings".into(),
             ));
         }
@@ -802,7 +802,7 @@ impl FreecodeEngine {
         let enabled_conns: Vec<ProviderConnection> =
             all_conns.into_iter().filter(|c| c.enabled).collect();
         if enabled_conns.is_empty() {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "No enabled FreeCode accounts configured. Sign in with FreeCode OAuth (device code) or import a desktop fcv3 credential.".into(),
             ));
         }
@@ -921,7 +921,7 @@ impl FreecodeEngine {
                 }
             }
 
-            let mut conn_fatal: Option<TesRouteError> = None;
+            let mut conn_fatal: Option<TesieError> = None;
 
             for try_idx in 0..4usize {
                 attempt_num += 1;
@@ -1108,7 +1108,7 @@ impl FreecodeEngine {
                             None,
                             Some(msg.clone()),
                         ));
-                        conn_fatal = Some(TesRouteError::Upstream {
+                        conn_fatal = Some(TesieError::Upstream {
                             status: 409,
                             message: msg,
                         });
@@ -1162,7 +1162,7 @@ impl FreecodeEngine {
                             None,
                             Some(msg.clone()),
                         ));
-                        conn_fatal = Some(TesRouteError::Upstream {
+                        conn_fatal = Some(TesieError::Upstream {
                             status,
                             message: msg,
                         });
@@ -1191,7 +1191,7 @@ impl FreecodeEngine {
                         if device_err {
                             // Device attestation issue, not a dead account: short cooldown and try other accounts.
                             self.record_cooldown(&conn.id, 20_000, "FreeCode device verification failed");
-                            conn_fatal = Some(TesRouteError::Upstream {
+                            conn_fatal = Some(TesieError::Upstream {
                                 status: 403,
                                 message: format!(
                                     "FreeCode device verification failed (HTTP 403): {}",
@@ -1299,7 +1299,7 @@ impl FreecodeEngine {
             })
             .await;
 
-        Err(TesRouteError::UpstreamsExhausted {
+        Err(TesieError::UpstreamsExhausted {
             attempts,
             last_phase: "freecode_exhausted".into(),
             message: err_summary,
@@ -1483,7 +1483,7 @@ impl FreecodeEngine {
                     Some(Err(err)) => {
                         st.finished = true;
                         return Some((
-                            Err(TesRouteError::ProxyRelay(format!(
+                            Err(TesieError::ProxyRelay(format!(
                                 "freecode provider upstream stream error: {err}"
                             ))),
                             st,

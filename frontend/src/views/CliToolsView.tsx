@@ -51,6 +51,50 @@ import type {
 
 type ToolTab = "opencode" | "claude" | "codex" | "ides" | "mitm";
 
+interface OpenCodeLimit {
+  context: number;
+  input?: number;
+  output: number;
+}
+
+const OPENCODE_FALLBACK_OUTPUT_TOKENS = 32000;
+
+function opencodeLimitForEntry(entry?: OpenAiModelEntry): OpenCodeLimit | undefined {
+  if (!entry) return undefined;
+  const context = entry.limit?.context ?? entry.context_length;
+  if (!context || context <= 0) return undefined;
+  const input = entry.limit?.input;
+  const rawOutput = entry.limit?.output ?? entry.max_output_tokens;
+  const limit: OpenCodeLimit = {
+    context,
+    output: rawOutput && rawOutput > 0 ? rawOutput : OPENCODE_FALLBACK_OUTPUT_TOKENS,
+  };
+  if (input && input > 0) limit.input = input;
+  return limit;
+}
+
+function opencodeSpecForEntry(entry: OpenAiModelEntry): string {
+  if (entry.id.includes("/")) return entry.id;
+  switch (entry.owned_by) {
+    case "antigravity":
+      return `ag/${entry.id}`;
+    case "ovh":
+      return `ovh/${entry.id}`;
+    case "kilocode":
+      return `kilocode/${entry.id}`;
+    case "codex":
+      return `cx/${entry.id}`;
+    case "freebuff":
+      return `fb/${entry.id}`;
+    case "freecode":
+      return `fc/${entry.id}`;
+    case "openai":
+      return `oa/${entry.id}`;
+    default:
+      return `oc/${entry.id}`;
+  }
+}
+
 interface InterceptedModelDef {
   id: string;
   name: string;
@@ -268,19 +312,23 @@ export const CliToolsView = memo(function CliToolsView({
       new Set(
         models
           .filter((m) => m.owned_by !== "combo")
-          .map((m) => {
-            if (m.id.includes("/")) return m.id;
-            if (m.owned_by === "antigravity") return `ag/${m.id}`;
-            if (m.owned_by === "ovh") return `ovh/${m.id}`;
-            if (m.owned_by === "kilocode") return `kilocode/${m.id}`;
-            if (m.owned_by === "codex") return `cx/${m.id}`;
-            if (m.owned_by === "freebuff") return `fb/${m.id}`;
-            if (m.owned_by === "freecode") return `fc/${m.id}`;
-            if (m.owned_by === "openai") return `oa/${m.id}`;
-            return `oc/${m.id}`;
-          }),
+          .map((m) => opencodeSpecForEntry(m)),
       ),
     );
+  }, [models]);
+
+  const opencodeLimitsBySpec = useMemo(() => {
+    const limits = new Map<string, OpenCodeLimit>();
+    for (const m of models) {
+      const limit = opencodeLimitForEntry(m);
+      if (!limit) continue;
+      if (!limits.has(m.id)) limits.set(m.id, limit);
+      if (m.owned_by !== "combo") {
+        const spec = opencodeSpecForEntry(m);
+        if (!limits.has(spec)) limits.set(spec, limit);
+      }
+    }
+    return limits;
   }, [models]);
 
   const allSelectableModels = useMemo(
@@ -502,10 +550,13 @@ export const CliToolsView = memo(function CliToolsView({
     const normalizedBaseUrl = baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`;
     const modelsObj: Record<string, unknown> = {};
     for (const m of list) {
-      modelsObj[m] = {
+      const entry: Record<string, unknown> = {
         name: m,
         modalities: { input: ["text", "image"], output: ["text"] },
       };
+      const limit = opencodeLimitsBySpec.get(m);
+      if (limit) entry.limit = limit;
+      modelsObj[m] = entry;
     }
     const providers: Record<string, unknown> = {
       tesie: {
@@ -521,7 +572,10 @@ export const CliToolsView = memo(function CliToolsView({
     if (ocUnlimited) {
       const ocModelsMap: Record<string, unknown> = {};
       for (const m of ocUnlimitedModels) {
-        ocModelsMap[m] = {};
+        const entry: Record<string, unknown> = {};
+        const limit = opencodeLimitsBySpec.get(m) ?? opencodeLimitsBySpec.get(`oc/${m}`);
+        if (limit) entry.limit = limit;
+        ocModelsMap[m] = entry;
       }
       providers.opencode = {
         npm: "@ai-sdk/openai-compatible",

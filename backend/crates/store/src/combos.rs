@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
-use tesie_core::{ComboRecord, Result, TesRouteError};
+use tesie_core::{ComboRecord, Result, TesieError};
 use uuid::Uuid;
 
 use crate::{map_sqlx_err, now_ms, StoreRuntimeCache};
@@ -134,7 +134,7 @@ impl CombosRepo {
         let enabled = input.enabled.unwrap_or(true);
 
         if self.get_by_name(&name).await?.is_some() {
-            return Err(TesRouteError::Conflict(format!(
+            return Err(TesieError::Conflict(format!(
                 "combo '{name}' already exists"
             )));
         }
@@ -142,7 +142,7 @@ impl CombosRepo {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
         let models_json = serde_json::to_string(&models)
-            .map_err(|e| TesRouteError::Internal(format!("serialize combo models: {e}")))?;
+            .map_err(|e| TesieError::Internal(format!("serialize combo models: {e}")))?;
 
         sqlx::query(
             "INSERT INTO combos (id, name, strategy, models_json, enabled, created_at, updated_at)
@@ -162,14 +162,14 @@ impl CombosRepo {
         self.invalidate_cache();
         self.get_by_id(&id)
             .await?
-            .ok_or_else(|| TesRouteError::Store("created combo missing".into()))
+            .ok_or_else(|| TesieError::Store("created combo missing".into()))
     }
 
     pub async fn update_combo(&self, id: &str, input: UpdateComboInput) -> Result<ComboRecord> {
         let existing = self
             .get_by_id(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("combo {id} not found")))?;
+            .ok_or_else(|| TesieError::NotFound(format!("combo {id} not found")))?;
 
         let next_name = match input.name {
             Some(n) => {
@@ -177,7 +177,7 @@ impl CombosRepo {
                 if !valid.eq_ignore_ascii_case(&existing.name)
                     && self.get_by_name(&valid).await?.is_some()
                 {
-                    return Err(TesRouteError::Conflict(format!(
+                    return Err(TesieError::Conflict(format!(
                         "combo '{valid}' already exists"
                     )));
                 }
@@ -200,7 +200,7 @@ impl CombosRepo {
         let next_enabled = input.enabled.unwrap_or(existing.enabled);
         let now = now_ms();
         let models_json = serde_json::to_string(&next_models)
-            .map_err(|e| TesRouteError::Internal(format!("serialize combo models: {e}")))?;
+            .map_err(|e| TesieError::Internal(format!("serialize combo models: {e}")))?;
 
         sqlx::query(
             "UPDATE combos
@@ -220,7 +220,7 @@ impl CombosRepo {
         self.invalidate_cache();
         self.get_by_id(id)
             .await?
-            .ok_or_else(|| TesRouteError::NotFound(format!("combo {id} not found")))
+            .ok_or_else(|| TesieError::NotFound(format!("combo {id} not found")))
     }
 
     pub async fn delete_combo(&self, id: &str) -> Result<()> {
@@ -230,7 +230,7 @@ impl CombosRepo {
             .await
             .map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
-            return Err(TesRouteError::NotFound(format!("combo {id} not found")));
+            return Err(TesieError::NotFound(format!("combo {id} not found")));
         }
         self.invalidate_cache();
         Ok(())
@@ -240,12 +240,12 @@ impl CombosRepo {
 fn validate_combo_name(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "combo name cannot be empty".into(),
         ));
     }
     if trimmed.len() > 64 {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "combo name must be 64 characters or fewer".into(),
         ));
     }
@@ -253,7 +253,7 @@ fn validate_combo_name(raw: &str) -> Result<String> {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "combo name may only contain letters, digits, '-', '_', or '.'".into(),
         ));
     }
@@ -269,7 +269,7 @@ fn sanitize_models(raw: &[String]) -> Result<Vec<String>> {
         }
     }
     if out.is_empty() {
-        return Err(TesRouteError::BadRequest(
+        return Err(TesieError::BadRequest(
             "combo must include at least one target model".into(),
         ));
     }

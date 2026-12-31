@@ -4,7 +4,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tesie_core::{Result, TesRouteError};
+use tesie_core::{Result, TesieError};
 
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const OID_PRIME256V1: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
@@ -157,21 +157,21 @@ impl Jwk {
     pub fn generate() -> Result<Self> {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-            .map_err(|e| TesRouteError::Internal(format!("generate dpop key: {e}")))?;
+            .map_err(|e| TesieError::Internal(format!("generate dpop key: {e}")))?;
         let pair = EcdsaKeyPair::from_pkcs8(
             &ECDSA_P256_SHA256_FIXED_SIGNING,
             pkcs8.as_ref(),
             &rng,
         )
-        .map_err(|e| TesRouteError::Internal(format!("load dpop key: {e}")))?;
+        .map_err(|e| TesieError::Internal(format!("load dpop key: {e}")))?;
         let public = pair.public_key().as_ref();
         if public.len() != 65 || public[0] != 0x04 {
-            return Err(TesRouteError::Internal(
+            return Err(TesieError::Internal(
                 "unexpected generated dpop public key".into(),
             ));
         }
         let d = parse_private_scalar(pkcs8.as_ref())
-            .ok_or_else(|| TesRouteError::Internal("parse generated dpop scalar".into()))?;
+            .ok_or_else(|| TesieError::Internal("parse generated dpop scalar".into()))?;
         Ok(Self {
             kty: "EC".into(),
             crv: "P-256".into(),
@@ -183,21 +183,21 @@ impl Jwk {
 
     fn key_pair(&self) -> Result<EcdsaKeyPair> {
         if !self.valid() {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "invalid dpop private key".into(),
             ));
         }
         let x = decode_b64url(&self.x)
-            .ok_or_else(|| TesRouteError::BadRequest("invalid dpop x".into()))?;
+            .ok_or_else(|| TesieError::BadRequest("invalid dpop x".into()))?;
         let y = decode_b64url(&self.y)
-            .ok_or_else(|| TesRouteError::BadRequest("invalid dpop y".into()))?;
+            .ok_or_else(|| TesieError::BadRequest("invalid dpop y".into()))?;
         let d = decode_b64url(&self.d)
-            .ok_or_else(|| TesRouteError::BadRequest("invalid dpop d".into()))?;
+            .ok_or_else(|| TesieError::BadRequest("invalid dpop d".into()))?;
         let der = build_pkcs8(&x, &y, &d)
-            .ok_or_else(|| TesRouteError::BadRequest("invalid dpop key material".into()))?;
+            .ok_or_else(|| TesieError::BadRequest("invalid dpop key material".into()))?;
         let rng = SystemRandom::new();
         EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &der, &rng)
-            .map_err(|e| TesRouteError::BadRequest(format!("invalid dpop private key: {e}")))
+            .map_err(|e| TesieError::BadRequest(format!("invalid dpop private key: {e}")))
     }
 
     /// Builds a one-shot RFC 9449 DPoP proof header value.
@@ -227,16 +227,16 @@ impl Jwk {
             payload["ath"] = serde_json::Value::String(b64url(&digest));
         }
         let h = b64url(&serde_json::to_vec(&header).map_err(|e| {
-            TesRouteError::Internal(format!("encode dpop header: {e}"))
+            TesieError::Internal(format!("encode dpop header: {e}"))
         })?);
         let p = b64url(&serde_json::to_vec(&payload).map_err(|e| {
-            TesRouteError::Internal(format!("encode dpop payload: {e}"))
+            TesieError::Internal(format!("encode dpop payload: {e}"))
         })?);
         let signing_input = format!("{h}.{p}");
         let rng = SystemRandom::new();
         let sig = pair
             .sign(&rng, signing_input.as_bytes())
-            .map_err(|e| TesRouteError::Internal(format!("sign dpop proof: {e}")))?;
+            .map_err(|e| TesieError::Internal(format!("sign dpop proof: {e}")))?;
         Ok(format!("{signing_input}.{}", b64url(sig.as_ref())))
     }
 }

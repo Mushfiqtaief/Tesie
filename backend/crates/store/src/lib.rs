@@ -28,7 +28,7 @@ use sqlx::sqlite::{
 };
 use sqlx::{Row, SqlitePool};
 use tesie_core::{
-    ComboRecord, GatewaySettings, MultimodalBridgeConfig, ProviderConfig, Result, TesRouteError,
+    ComboRecord, GatewaySettings, MultimodalBridgeConfig, ProviderConfig, Result, TesieError,
     TokenSaverConfig,
 };
 
@@ -111,7 +111,7 @@ impl Store {
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)
-                .map_err(|e| TesRouteError::Store(format!("create db dir: {e}")))?;
+                .map_err(|e| TesieError::Store(format!("create db dir: {e}")))?;
         }
         let opts = SqliteConnectOptions::new()
             .filename(path)
@@ -1168,8 +1168,8 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-pub(crate) fn map_sqlx_err(err: sqlx::Error) -> TesRouteError {
-    TesRouteError::Store(err.to_string())
+pub(crate) fn map_sqlx_err(err: sqlx::Error) -> TesieError {
+    TesieError::Store(err.to_string())
 }
 
 /// Deserializes an optional nullable JSON field (`Some(Some(val))`, `Some(None)` on explicit

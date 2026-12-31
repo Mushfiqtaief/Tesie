@@ -1,0 +1,42 @@
+name: gost
+description: >-
+  Fetches the gost v2 and v3 releases the interop tests use (`.agents/benchmarking.md`, Gost peers), pinned by hash,
+  and sets CONCORD_GOST2 and CONCORD_GOST3 to them.
+
+runs:
+  using: composite
+  steps:
+    - name: Cache gost
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/gost-dl
+        key: gost-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/gost/action.yml') }}
+
+    - name: Fetch gost
+      shell: bash
+      env:
+        GOST2_VERSION: 2.12.0
+        GOST2_SHA256_X64: 1b6d47e6b850479b23fda484b3a8193c7bc0d5dc38fa5a02b4b4c57a77534d92
+        GOST3_VERSION: 3.3.3
+        GOST3_SHA256_X64: f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666
+      run: |
+        fetch() {
+          local repo=$1 version=$2 sum=$3
+          local asset=gost_${version}_linux_amd64.tar.gz
+          local download=$RUNNER_TEMP/gost-dl/$asset
+          if [ ! -f "$download" ]; then
+            mkdir -p "$RUNNER_TEMP/gost-dl"
+            curl -fsSL --retry 3 -o "$download" \
+              "https://github.com/$repo/releases/download/v$version/$asset"
+          fi
+          echo "$sum  $download" | sha256sum -c -
+          local dir=$RUNNER_TEMP/gost-$version
+          mkdir -p "$dir"
+          tar -xzf "$download" -C "$dir" gost
+          "$dir/gost" -V
+        }
+        fetch ginuerzh/gost "$GOST2_VERSION" "$GOST2_SHA256_X64"
+        fetch go-gost/gost "$GOST3_VERSION" "$GOST3_SHA256_X64"
+        echo "CONCORD_GOST2=$RUNNER_TEMP/gost-$GOST2_VERSION/gost" >> "$GITHUB_ENV"
+        echo "CONCORD_GOST3=$RUNNER_TEMP/gost-$GOST3_VERSION/gost" >> "$GITHUB_ENV"

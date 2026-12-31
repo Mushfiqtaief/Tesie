@@ -148,7 +148,6 @@ function setIfChanged<S, T extends S>(setter: Dispatch<SetStateAction<S>>, next:
 }
 
 const THEME_STORAGE_KEY = "tesie_theme";
-const LEGACY_THEME_STORAGE_KEY = "tesroute_theme";
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "tesie_sidebar_collapsed";
 
 function readInitialSidebarCollapsed(): boolean {
@@ -182,9 +181,7 @@ function normalizeRoutePath(pathname: string): RoutePath {
 
 function readInitialTheme(): ThemeMode {
   try {
-    const saved =
-      localStorage.getItem(THEME_STORAGE_KEY) ||
-      localStorage.getItem(LEGACY_THEME_STORAGE_KEY);
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === "light" || saved === "dark") {
       document.documentElement.classList.toggle("dark", saved === "dark");
       return saved;

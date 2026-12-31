@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
-use tesie_core::{ModelOverride, Result, TesRouteError};
+use tesie_core::{ModelOverride, Result, TesieError};
 
 use crate::{map_sqlx_err, now_ms};
 
@@ -102,7 +102,7 @@ impl ModelOverridesRepo {
         let pid = provider_id.trim().to_ascii_lowercase();
         let mid = input.model_id.trim().to_string();
         if pid.is_empty() || mid.is_empty() {
-            return Err(TesRouteError::BadRequest(
+            return Err(TesieError::BadRequest(
                 "provider_id and model_id are required".into(),
             ));
         }

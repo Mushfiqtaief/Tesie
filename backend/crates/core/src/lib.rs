@@ -16,7 +16,7 @@ pub use catalog::{
     CatalogModel, ParsedModel, FREEBUFF_MODEL_ROUTES, FREEBUFF_MODELS, FREECODE_MODELS,
     THINKING_LEVEL_NAMES,
 };
-pub use error::{extract_clean_context_message, is_context_length_error, Result, TesRouteError};
+pub use error::{extract_clean_context_message, is_context_length_error, Result, TesieError};
 pub use logfile::{LogFile, LogFileWriter};
 pub use system_log::{
     global_system_logs, record_core_log_line, record_system_log, SystemLogBuffer, SystemLogEntry,
