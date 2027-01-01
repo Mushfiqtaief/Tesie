@@ -124,7 +124,7 @@ jobs:
             bin_ext: ""
             archive: tesie-linux-x64.tar.gz
           - label: Linux ARM64
-            os: ubuntu-22.04
+            os: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
             goos: linux
             goarch: arm64
@@ -149,17 +149,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux ARM64 cross-compiler
-        if: matrix.rust_target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-
       - name: Install Linux Concord native build deps
         if: "startsWith(matrix.os, 'ubuntu-')"
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev nasm ninja-build pkg-config
+          sudo apt-get install -y build-essential cmake clang libclang-dev ninja-build pkg-config
+          if [ "$(uname -m)" = "x86_64" ]; then sudo apt-get install -y nasm; fi
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -198,9 +193,6 @@ jobs:
         working-directory: concord
         shell: bash
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
           mkdir -p ../stage/bin
@@ -217,9 +209,6 @@ jobs:
         working-directory: backend
         shell: bash
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           cargo build --release --bins --target "${{ matrix.rust_target }}"

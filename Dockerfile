@@ -16,9 +16,9 @@ RUN bun run build
 # ---------------------------------------------------------------------------
 # Stage 2 — TesieCore (the Concord Rust proxy engine)
 # ---------------------------------------------------------------------------
-FROM rust:1-slim-bookworm AS core
+FROM rust:1.100-slim-bookworm AS core
 RUN apt-get update \
- && apt-get install -y --no-install-recommends cmake clang libclang-dev nasm ninja-build pkg-config git ca-certificates \
+ && apt-get install -y --no-install-recommends build-essential cmake clang libclang-dev ninja-build pkg-config git ca-certificates $([ "$(uname -m)" = "x86_64" ] && echo nasm || true) \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src/concord
 COPY concord/ ./
@@ -33,7 +33,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # Runs for the real TARGETPLATFORM. rustls is used for all TLS, so no OpenSSL
 # headers are needed in the builder or the runtime.
 # ---------------------------------------------------------------------------
-FROM rust:1-slim-bookworm AS gateway
+FROM rust:1.100-slim-bookworm AS gateway
 WORKDIR /src
 COPY backend/ ./backend/
 # sharing=locked: the multi-platform build runs this stage concurrently for
